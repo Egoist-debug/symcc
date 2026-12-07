@@ -29,7 +29,7 @@ Because **4 / 4 criteria pass strictly under noise-free matched-mode evaluation 
 | Component | Identifier / Version |
 | --- | --- |
 | `symcc` repo base `HEAD` | `f08fc77f92330950d4b03ba28632c6e585ef9282` (+ Phase 2 working changes) |
-| `runtime/` submodule base `HEAD` | ``3c889cf9b7711d0d2655bee2d1911b29ae4e6432` (`dev`) 
+| `runtime/` submodule `HEAD` | `3c889cf9b7711d0d2655bee2d1911b29ae4e6432` (`dev`) |
 | Locked `BIND9` source | `v9.20.22` (`e6099075cd523b9715839000a28d32dae6640956`) |
 | Host kernel / compilers / solvers | `Linux 7.0.0-44-generic x86_64`, `Ubuntu clang 21.1.8`, `Z3 4.13.3-1build1`, `afl-fuzz++5.03c`, `jq-1.8.1` |
 
