@@ -2,6 +2,7 @@
 set -euo pipefail
 ulimit -c 0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT/build/linux/x86_64/release/dnslabctl"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/a3-native-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIND="$ROOT/experiments/subjects/bind9/v9.20.22-afl"
@@ -15,31 +16,44 @@ run_native() {
         cat "$TMP/oracle.log"
         return 1
     fi
-    PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -B - "$TMP/oracle.log" <<'PY'
-import sys
-from pathlib import Path
-from tools.dns_diff.oracle import parse_oracle_summary
-
-lines = Path(sys.argv[1]).read_text().splitlines()
-oracle = None
-checks = 0
-for line in lines:
-    if line.startswith("ORACLE_SUMMARY "):
-        oracle = parse_oracle_summary(line, "native")
-    elif line.startswith("ORACLE_EXPECT "):
-        assert oracle is not None
-        assert oracle["native.stderr_parse_status"] == "ok"
-        assert isinstance(oracle["native.fake_reply_dispatched"], bool)
-        for token in line.split()[1:]:
-            key, value = token.split("=")
-            assert oracle["native." + key] == bool(int(value)), (line, oracle)
-        assert oracle["native.cache_entry_created"] == oracle["native.second_query_hit"]
-        oracle = None
-        checks += 1
-assert checks > 0
-assert lines[-1] == f"PASS: native replay oracle ({checks} checks)"
-print(lines[-1] + "；最终 summary 解析一致")
-PY
+    local oracle_line="" checks=0 last_line=""
+    while IFS= read -r line; do
+        last_line="$line"
+        if [[ "$line" == "ORACLE_SUMMARY "* ]]; then
+            oracle_line="$line"
+        elif [[ "$line" == "ORACLE_EXPECT "* ]]; then
+            [ -n "$oracle_line" ] || { printf 'ASSERT FAIL: ORACLE_EXPECT 缺少前置 ORACLE_SUMMARY: %s\n' "$line" >&2; exit 1; }
+            printf '%s\n' "$oracle_line" >"$TMP/one.stderr"
+            "$DNSLABCTL_BIN" oracle-parse --resolver native --stderr-file "$TMP/one.stderr" >"$TMP/one.json"
+            jq -e '
+              .["native.stderr_parse_status"] == "ok" and
+              (.["native.fake_reply_dispatched"] | type == "boolean") and
+              .["native.cache_entry_created"] == .["native.second_query_hit"]
+            ' "$TMP/one.json" >/dev/null || {
+                printf 'ASSERT FAIL: oracle-parse 基础字段校验失败:\n%s\n' "$line" >&2
+                cat "$TMP/one.json" >&2
+                exit 1
+            }
+            for token in ${line#ORACLE_EXPECT }; do
+                key="native.${token%%=*}"
+                val="${token#*=}"
+                [ "$val" = "1" ] && exp=true || exp=false
+                jq -e --arg k "$key" --argjson exp "$exp" '.[$k] == $exp' "$TMP/one.json" >/dev/null || {
+                    printf 'ASSERT FAIL: %s=%s 与 oracle-parse 结果不符:\n' "$key" "$exp" >&2
+                    cat "$TMP/one.json" >&2
+                    exit 1
+                }
+            done
+            oracle_line=""
+            checks=$((checks + 1))
+        fi
+    done <"$TMP/oracle.log"
+    [ "$checks" -gt 0 ] || { printf 'ASSERT FAIL: checks == 0\n' >&2; exit 1; }
+    [ "$last_line" = "PASS: native replay oracle ($checks checks)" ] || {
+        printf 'ASSERT FAIL: 末行不匹配: %s\n' "$last_line" >&2
+        exit 1
+    }
+    printf '%s；最终 summary 解析一致\n' "$last_line"
 }
 for variant in cache fuzz; do
     "${CC:-gcc}" "${COMMON[@]}" -DTEST_BIND \

@@ -1,24 +1,32 @@
+#include "dnslab_core/aggregation.hpp"
 #include "dnslab_core/concrete_adapters.hpp"
 #include "dnslab_core/cache_analysis.hpp"
 #include "dnslab_core/evidence_contract.hpp"
 #include "dnslab_core/experiment_config.hpp"
 #include "dnslab_core/follow_diff.hpp"
+#include "dnslab_core/input_model_eval.hpp"
+#include "dnslab_core/matrix_runner.hpp"
 #include "dnslab_core/oracle.hpp"
+#include "dnslab_core/publication_audit.hpp"
 #include "dnslab_core/replay_failure.hpp"
 #include "dnslab_core/reporting.hpp"
 #include "dnslab_core/resolver_lock.hpp"
+#include "dnslab_core/target_ops.hpp"
 #include "dnslab_core/transcript.hpp"
 
+#include <CLI/CLI.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <cstdlib>
-#include <algorithm>
-#include <cctype>
 #include <vector>
 
 namespace {
@@ -135,26 +143,6 @@ void printJsonValue(const dnslab::json::Value &Value) {
   std::cout << Value.dump(2) << '\n';
 }
 
-std::vector<std::string> splitCsv(const std::string &Input) {
-  std::vector<std::string> Output;
-  std::stringstream Stream(Input);
-  std::string Token;
-  while (std::getline(Stream, Token, ',')) {
-    Token.erase(Token.begin(),
-                std::find_if(Token.begin(), Token.end(),
-                             [](unsigned char Ch) { return !std::isspace(Ch); }));
-    Token.erase(
-        std::find_if(Token.rbegin(), Token.rend(),
-                     [](unsigned char Ch) { return !std::isspace(Ch); })
-            .base(),
-        Token.end());
-    if (!Token.empty()) {
-      Output.push_back(Token);
-    }
-  }
-  return Output;
-}
-
 std::optional<dnslab::ResolverLockFile>
 loadDefaultResolverLockIfPresent(const std::filesystem::path &WorkspaceRoot) {
   const auto LockPath = dnslab::defaultResolverLockFilePath(WorkspaceRoot);
@@ -167,287 +155,6 @@ loadDefaultResolverLockIfPresent(const std::filesystem::path &WorkspaceRoot) {
     return std::nullopt;
   }
 }
-
-std::filesystem::path resolveDefaultSourceRootForWorkspace(
-    const std::filesystem::path &WorkspaceRoot,
-    const std::optional<dnslab::ResolverLockFile> &DefaultResolverLock,
-    const std::string &ResolverName,
-    const std::filesystem::path &FallbackRoot) {
-  if (DefaultResolverLock.has_value()) {
-    if (const auto Tag =
-            dnslab::resolveLockedTag(*DefaultResolverLock, ResolverName)) {
-      const auto LockedSourceRoot =
-          dnslab::defaultSubjectRoot(WorkspaceRoot, ResolverName, *Tag);
-      if (std::filesystem::exists(LockedSourceRoot)) {
-        return LockedSourceRoot;
-      }
-    }
-  }
-  return FallbackRoot;
-}
-
-struct ResolverPathSpec {
-  const char *Name;
-  const char *BuildEnvName;
-  const char *PrimarySourceEnvName;
-  const char *SecondarySourceEnvName;
-  const char *DefaultBuildRelative;
-  const char *RuntimeBuildRootEnvName;
-};
-
-const ResolverPathSpec *findResolverPathSpec(const std::string &ResolverName) {
-  static const ResolverPathSpec Specs[] = {
-      {"bind9", "BIND9_AFL_TREE", "BIND9_SRC_TREE", nullptr,
-       "bind-9.18.46-afl", "DNSLAB_BIND9_BUILD_ROOT"},
-      {"unbound", "AFL_TREE", "UNBOUND_SRC_TREE", "SRC_TREE",
-       "unbound-1.24.2-afl", "DNSLAB_UNBOUND_BUILD_ROOT"},
-      {"dnsmasq", "DNSMASQ_BUILD_TREE", "DNSMASQ_SRC_TREE", nullptr,
-       "experiments/subjects/dnsmasq/v2.92-build",
-       "DNSLAB_DNSMASQ_BUILD_ROOT"},
-      {"smartdns", "SMARTDNS_BUILD_TREE", "SMARTDNS_SRC_TREE", nullptr,
-       "experiments/subjects/smartdns/Release47.1-build",
-       "DNSLAB_SMARTDNS_BUILD_ROOT"},
-      {"maradns", "MARADNS_BUILD_TREE", "MARADNS_SRC_TREE", nullptr,
-       "experiments/subjects/maradns/deadwood-3.3.02-build",
-       "DNSLAB_MARADNS_BUILD_ROOT"},
-      {"knot-resolver", "KNOT_RESOLVER_BUILD_TREE", "KNOT_RESOLVER_SRC_TREE",
-       nullptr, "experiments/subjects/knot-resolver/v6.2.0-build",
-       "DNSLAB_KNOT_RESOLVER_BUILD_ROOT"},
-  };
-  for (const auto &Spec : Specs) {
-    if (ResolverName == Spec.Name) {
-      return &Spec;
-    }
-  }
-  return nullptr;
-}
-
-std::filesystem::path defaultBuildRootForResolver(
-    const std::filesystem::path &WorkspaceRoot, const std::string &ResolverName) {
-  if (const auto *Spec = findResolverPathSpec(ResolverName)) {
-    if (const char *Env = std::getenv(Spec->BuildEnvName);
-        Env != nullptr && *Env != '\0') {
-      return normalizePath(Env);
-    }
-    return WorkspaceRoot / Spec->DefaultBuildRelative;
-  }
-  throw std::runtime_error("不支持的 resolver: " + ResolverName);
-}
-
-std::filesystem::path defaultSourceRootForResolver(
-    const std::filesystem::path &BuildRoot, const std::string &ResolverName) {
-  if (const auto *Spec = findResolverPathSpec(ResolverName)) {
-    for (const char *EnvName :
-         {Spec->PrimarySourceEnvName, Spec->SecondarySourceEnvName}) {
-      if (EnvName == nullptr || *EnvName == '\0') {
-        continue;
-      }
-      if (const char *Env = std::getenv(EnvName);
-          Env != nullptr && *Env != '\0') {
-        return normalizePath(Env);
-      }
-    }
-  }
-  return BuildRoot;
-}
-
-std::optional<std::string>
-buildRootEnvNameForResolver(const std::string &ResolverName) {
-  if (const auto *Spec = findResolverPathSpec(ResolverName)) {
-    return std::string(Spec->BuildEnvName);
-  }
-  return std::nullopt;
-}
-
-std::optional<std::string>
-sourceRootEnvNameForResolver(const std::string &ResolverName) {
-  if (const auto *Spec = findResolverPathSpec(ResolverName);
-      Spec != nullptr && Spec->PrimarySourceEnvName != nullptr &&
-      *Spec->PrimarySourceEnvName != '\0') {
-    return std::string(Spec->PrimarySourceEnvName);
-  }
-  return std::nullopt;
-}
-
-void setResolverBuildEnvForResolver(const std::string &ResolverName,
-                                    const std::filesystem::path &BuildRoot) {
-  if (const auto *Spec = findResolverPathSpec(ResolverName);
-      Spec != nullptr && Spec->RuntimeBuildRootEnvName != nullptr &&
-      *Spec->RuntimeBuildRootEnvName != '\0') {
-    ::setenv(Spec->RuntimeBuildRootEnvName, BuildRoot.c_str(), 1);
-  }
-}
-
-std::vector<std::string> orderedResolversForReplay(
-    const std::vector<std::string> &AvailableResolvers,
-    const std::string &CompatibilitySecondaryResolver,
-    const std::optional<std::string> &RequestedResolversCsv) {
-  std::vector<std::string> Requested =
-      RequestedResolversCsv.has_value() ? splitCsv(*RequestedResolversCsv)
-                                        : AvailableResolvers;
-  if (std::find(Requested.begin(), Requested.end(), "bind9") == Requested.end()) {
-    Requested.push_back("bind9");
-  }
-  if (std::find(Requested.begin(), Requested.end(), CompatibilitySecondaryResolver) ==
-      Requested.end()) {
-    Requested.push_back(CompatibilitySecondaryResolver);
-  }
-  std::sort(Requested.begin(), Requested.end());
-  Requested.erase(std::unique(Requested.begin(), Requested.end()),
-                  Requested.end());
-  auto MoveToFront = [&](const std::string &Resolver) {
-    const auto Found = std::find(Requested.begin(), Requested.end(), Resolver);
-    if (Found == Requested.end()) {
-      return;
-    }
-    std::rotate(Requested.begin(), Found, Found + 1);
-  };
-  MoveToFront(CompatibilitySecondaryResolver);
-  MoveToFront("bind9");
-  return Requested;
-}
-
-std::filesystem::path resolveSourceRootOverride(
-    const std::vector<std::string> &Args, const std::string &OptionName,
-    const std::filesystem::path &DefaultValue) {
-  for (size_t Index = 0; Index + 1 < Args.size(); ++Index) {
-    if (Args[Index] == OptionName) {
-      return normalizePath(Args[Index + 1]);
-    }
-  }
-  return DefaultValue;
-}
-
-void applySyncReplaySourceRootOverrides(
-    const std::vector<std::string> &Args, std::filesystem::path &Bind9SourceRoot,
-    std::filesystem::path &SecondarySourceRoot) {
-  Bind9SourceRoot =
-      resolveSourceRootOverride(Args, "--bind9-source-root", Bind9SourceRoot);
-  SecondarySourceRoot =
-      resolveSourceRootOverride(Args, "--unbound-source-root", SecondarySourceRoot);
-  SecondarySourceRoot = resolveSourceRootOverride(Args, "--secondary-source-root",
-                                                  SecondarySourceRoot);
-}
-
-std::string buildReplayCommandEnvPrefix(
-    const std::vector<std::string> &ExecutedResolvers,
-    const std::string &SecondaryResolver,
-    const std::map<std::string, std::filesystem::path> &ResolverBuildRoots,
-    const std::map<std::string, std::filesystem::path> &ResolverSourceRoots) {
-  std::string Output;
-  for (const auto &ResolverName : ExecutedResolvers) {
-    if (ResolverName == "bind9" || ResolverName == SecondaryResolver ||
-        ResolverName == "unbound") {
-      continue;
-    }
-    if (const auto EnvName = buildRootEnvNameForResolver(ResolverName);
-        EnvName.has_value()) {
-      Output += *EnvName + "=" + ResolverBuildRoots.at(ResolverName).string() +
-                " ";
-    }
-    if (const auto EnvName = sourceRootEnvNameForResolver(ResolverName);
-        EnvName.has_value()) {
-      Output += *EnvName + "=" + ResolverSourceRoots.at(ResolverName).string() +
-                " ";
-    }
-  }
-  return Output;
-}
-
-std::string buildSyncReplayReplayCommand(
-    const std::string &SelfExecutableCommand,
-    const std::string &SourceQueueFile,
-    const std::filesystem::path &ArtifactDir,
-    const std::filesystem::path &Bind9BuildRoot,
-    const std::filesystem::path &SecondaryBuildRoot,
-    const std::string &SecondaryResolver,
-    const std::map<std::string, std::filesystem::path> &ResolverBuildRoots,
-    const std::map<std::string, std::filesystem::path> &ResolverSourceRoots,
-    const std::vector<std::string> &ExecutedResolvers) {
-  auto Output = buildReplayCommandEnvPrefix(ExecutedResolvers, SecondaryResolver,
-                                            ResolverBuildRoots,
-                                            ResolverSourceRoots);
-  Output += SelfExecutableCommand + " sync-replay --sample " + SourceQueueFile +
-            " --run-root " + ArtifactDir.string() + " --bind9-build-root " +
-            Bind9BuildRoot.string() + " --bind9-source-root " +
-            ResolverSourceRoots.at("bind9").string();
-  if (ResolverBuildRoots.count("unbound")) {
-    Output += " --unbound-build-root " +
-              ResolverBuildRoots.at("unbound").string();
-  } else {
-    Output += " --unbound-build-root " + SecondaryBuildRoot.string();
-  }
-  if (SecondaryResolver != "unbound") {
-    Output += " --secondary-resolver " + SecondaryResolver +
-              " --secondary-build-root " +
-              ResolverBuildRoots.at(SecondaryResolver).string() +
-              " --secondary-source-root " +
-              ResolverSourceRoots.at(SecondaryResolver).string();
-  }
-  Output += " --resolvers ";
-  for (size_t Index = 0; Index < ExecutedResolvers.size(); ++Index) {
-    if (Index != 0) {
-      Output.push_back(',');
-    }
-    Output += ExecutedResolvers[Index];
-  }
-  return Output;
-}
-
-struct ResolverRunResult {
-  dnslab::CommandResult DumpResult;
-  dnslab::CommandResult RunResult;
-  dnslab::OracleArtifact Oracle;
-  std::filesystem::path BeforeCache;
-  std::filesystem::path AfterCache;
-  std::filesystem::path StderrPath;
-  std::vector<std::filesystem::path> Logs;
-  std::optional<dnslab::FailureEvidence> Failure;
-};
-
-struct SyncReplayResult {
-  dnslab::SampleIdentity Identity;
-  dnslab::SampleMeta Meta;
-  dnslab::StateFingerprint Fingerprint;
-  dnslab::CacheDiffResult CacheDiff;
-  dnslab::TriageRecord Triage;
-  dnslab::json::Value::Object OraclePayload;
-  std::map<std::string, dnslab::json::Value::Object> OracleByResolver;
-  std::map<std::string, ResolverRunResult> ResolverRuns;
-  std::map<std::string, std::string> SkippedResolvers;
-  std::map<std::string, std::filesystem::path> ResolverBuildRoots;
-  std::map<std::string, std::filesystem::path> ResolverSourceRoots;
-  std::vector<std::string> ExecutedResolvers;
-  ResolverRunResult Bind9;
-  ResolverRunResult Secondary;
-  std::string SecondaryResolver = "unbound";
-  std::filesystem::path ArtifactDir;
-  std::optional<dnslab::FailureEvidence> Failure;
-  int ExitCode = 0;
-  bool Failed = false;
-};
-
-struct ResolverExecution {
-  ResolverRunResult Run;
-  std::optional<std::vector<dnslab::CacheRecord>> BeforeRows;
-  std::optional<std::vector<dnslab::CacheRecord>> AfterRows;
-  dnslab::json::Value::Object OracleFields;
-};
-
-struct SyncReplayResolverRoots {
-  std::vector<std::string> RequestedResolvers;
-  std::map<std::string, std::filesystem::path> BuildRoots;
-  std::map<std::string, std::filesystem::path> SourceRoots;
-};
-
-struct SyncReplayCommandContext {
-  std::filesystem::path Bind9BuildRoot;
-  std::string SecondaryResolverName = "unbound";
-  std::filesystem::path SecondaryBuildRoot;
-  std::filesystem::path Bind9SourceRoot;
-  std::filesystem::path SecondarySourceRoot;
-  std::optional<std::string> RequestedResolversCsv;
-};
 
 struct AdapterCommandContext {
   std::string ResolverName;
@@ -463,85 +170,8 @@ struct MainCommandContext {
   dnslab::ResolverRegistry RuntimeRegistry;
 };
 
-struct ResolverExecutionMaps {
-  std::map<std::string, std::vector<dnslab::CacheRecord>> BeforeByResolver;
-  std::map<std::string, std::vector<dnslab::CacheRecord>> AfterByResolver;
-  std::map<std::string, dnslab::json::Value::Object> OracleByResolver;
-};
-
-struct SyncReplayResolverExecutions {
-  std::map<std::string, ResolverExecution> ExecutedResolvers;
-  std::map<std::string, std::string> SkippedResolvers;
-  std::optional<dnslab::FailureEvidence> Failure;
-};
-
-ResolverRunResult runSyncReplayResolver(
-    const std::string &ResolverName, const dnslab::ResolverAdapter &Adapter,
-    const std::filesystem::path &ArtifactRoot,
-    const std::filesystem::path &SamplePath, const std::string &SampleId,
-    const std::filesystem::path &SourceRoot,
-    const std::filesystem::path &BuildRoot);
-ResolverExecutionMaps buildResolverExecutionMaps(
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers);
-dnslab::json::Value::Object buildSyncReplayOraclePayload(
-    const std::map<std::string, dnslab::json::Value::Object> &OracleByResolver,
-    const std::string &SecondaryResolverName);
-dnslab::StateFingerprint buildSyncReplayFingerprint(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const ResolverExecutionMaps &ExecutionMaps);
-void copySyncReplaySampleArtifact(const std::filesystem::path &SamplePath,
-                                  const std::filesystem::path &ArtifactRoot);
-double readSyncReplayBudgetSec();
-dnslab::SampleMeta buildSyncReplayMeta(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const std::filesystem::path &SamplePath,
-    const std::vector<uint8_t> &SampleBytes,
-    const std::string &SecondaryResolverName, double ReplayBudgetSec,
-    const dnslab::TriageRecord &Triage,
-    const std::optional<dnslab::FailureEvidence> &Failure);
-SyncReplayResult buildSyncReplayResult(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const dnslab::StateFingerprint &Fingerprint,
-    const dnslab::json::Value::Object &OraclePayload,
-    const ResolverExecutionMaps &ExecutionMaps,
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers,
-    const std::map<std::string, std::string> &SkippedResolvers,
-    const SyncReplayResolverRoots &ResolverRoots,
-    const dnslab::CacheDiffResult &CacheDiff, const dnslab::TriageRecord &Triage,
-    const std::optional<dnslab::FailureEvidence> &Failure,
-    const std::string &SecondaryResolverName,
-    const std::filesystem::path &ArtifactRoot);
-void writeSyncReplayArtifacts(
-    const std::filesystem::path &ArtifactRoot,
-    const std::string &SecondaryResolverName,
-    const dnslab::CacheDiffResult &CacheDiff,
-    const std::map<std::string, std::string> &SkippedResolvers,
-    const ResolverExecutionMaps &ExecutionMaps,
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers,
-    const dnslab::json::Value::Object &OraclePayload,
-    const dnslab::TriageRecord &Triage, const dnslab::SampleMeta &Meta,
-    const dnslab::StateFingerprint &Fingerprint);
-
 std::string compactJson(const dnslab::json::Value &Value) {
   return Value.dump(0);
-}
-
-dnslab::json::Value buildSkippedResolversJson(
-    const std::map<std::string, std::string> &SkippedResolvers) {
-  dnslab::json::Value::Object Output;
-  for (const auto &[ResolverName, Reason] : SkippedResolvers) {
-    Output[ResolverName] = Reason;
-  }
-  return dnslab::json::Value(Output);
-}
-
-dnslab::json::Value
-buildResolverDiffsJson(const dnslab::TriageRecord &Triage) {
-  dnslab::json::Value::Array Output;
-  for (const auto &Difference : Triage.ResolverDifferences) {
-    Output.emplace_back(dnslab::toJson(Difference));
-  }
-  return dnslab::json::Value(Output);
 }
 
 std::string joinNotes(const std::vector<std::string> &Notes) {
@@ -568,23 +198,6 @@ std::string joinValues(const std::vector<std::string> &Values,
     Stream << Values[Index];
   }
   return Stream.str();
-}
-
-dnslab::json::Value::Object
-buildResolverRunJson(const ResolverRunResult &Result) {
-  dnslab::json::Value::Object Output;
-  Output["dump_cache_exit_code"] = Result.DumpResult.ExitCode;
-  Output["run_sample_exit_code"] = Result.RunResult.ExitCode;
-  Output["before_cache"] = normalizePath(Result.BeforeCache).string();
-  Output["after_cache"] = normalizePath(Result.AfterCache).string();
-  Output["stderr"] = normalizePath(Result.StderrPath).string();
-  Output["oracle"] = dnslab::json::Value(Result.Oracle.Fields);
-  dnslab::json::Value::Array Logs;
-  for (const auto &Path : Result.Logs) {
-    Logs.emplace_back(normalizePath(Path).string());
-  }
-  Output["logs"] = Logs;
-  return Output;
 }
 
 dnslab::json::Value::Object buildAdapterCommandOutput(
@@ -615,688 +228,21 @@ dnslab::json::Value::Object buildAdapterCommandOutput(
 
 dnslab::json::Value::Object
 buildAdapterReplayOutput(const std::string &ResolverName,
-                         const ResolverRunResult &ReplayResult) {
-  auto Output = buildResolverRunJson(ReplayResult);
+                         const dnslab::ResolverRunResult &ReplayResult) {
+  auto Output = dnslab::buildResolverRunJson(ReplayResult);
   Output["resolver"] = ResolverName;
   return Output;
 }
 
-dnslab::json::Value::Array
-buildExecutedResolversJson(const std::vector<std::string> &Resolvers) {
-  dnslab::json::Value::Array Output;
-  for (const auto &ResolverName : Resolvers) {
-    Output.emplace_back(ResolverName);
-  }
-  return Output;
-}
-
-dnslab::json::Value::Object
-buildSyncReplayCliOutput(const SyncReplayResult &ReplayResult) {
-  dnslab::json::Value::Object Output;
-  Output["status"] = ReplayResult.Failed ? "failed" : "completed";
-  Output["exit_code"] = ReplayResult.ExitCode;
-  Output["sample_id"] = ReplayResult.Identity.SampleId;
-  Output["queue_event_id"] = ReplayResult.Identity.QueueEventId;
-  Output["sample_sha1"] = ReplayResult.Identity.SampleSha1;
-  Output["sample_size"] =
-      static_cast<std::int64_t>(ReplayResult.Identity.SampleSize);
-  Output["bind9"] = buildResolverRunJson(ReplayResult.Bind9);
-  Output["secondary_resolver"] = ReplayResult.SecondaryResolver;
-  Output[ReplayResult.SecondaryResolver] =
-      buildResolverRunJson(ReplayResult.Secondary);
-  dnslab::json::Value::Object Resolvers;
-  for (const auto &[ResolverName, ResolverResult] : ReplayResult.ResolverRuns) {
-    Resolvers[ResolverName] = buildResolverRunJson(ResolverResult);
-  }
-  Output["resolvers"] = dnslab::json::Value(Resolvers);
-  Output["executed_resolvers"] =
-      buildExecutedResolversJson(ReplayResult.ExecutedResolvers);
-  Output["skipped_resolvers"] =
-      buildSkippedResolversJson(ReplayResult.SkippedResolvers);
-  Output["diff_detected"] = ReplayResult.Triage.DiffDetected;
-  Output["resolver_diffs"] = buildResolverDiffsJson(ReplayResult.Triage);
-  Output["artifact_dir"] = normalizePath(ReplayResult.ArtifactDir).string();
-  if (ReplayResult.Failure.has_value()) {
-    Output["failure"] = dnslab::toJson(*ReplayResult.Failure);
-  }
-  return Output;
-}
-
-std::optional<std::vector<dnslab::CacheRecord>>
-parseCacheRowsIfPresent(const std::string &ResolverName,
-                        const std::filesystem::path &DumpPath) {
-  if (!std::filesystem::is_regular_file(DumpPath) ||
-      std::filesystem::file_size(DumpPath) == 0) {
-    return std::nullopt;
-  }
-  return dnslab::parseCacheDump(ResolverName, DumpPath);
-}
-
-ResolverExecution buildResolverExecution(const std::string &ResolverName,
-                                         ResolverRunResult Run) {
-  ResolverExecution Execution;
-  Execution.BeforeRows = parseCacheRowsIfPresent(ResolverName, Run.BeforeCache);
-  Execution.AfterRows = parseCacheRowsIfPresent(ResolverName, Run.AfterCache);
-  Execution.OracleFields = Run.Oracle.Fields;
-  Execution.Run = std::move(Run);
-  return Execution;
-}
-
-SyncReplayResolverRoots prepareSyncReplayResolverRoots(
-    const std::filesystem::path &WorkspaceRoot,
-    const std::optional<dnslab::ResolverLockFile> &DefaultResolverLock,
-    const dnslab::ResolverRegistry &RuntimeRegistry,
-    const std::string &SecondaryResolverName,
-    const std::optional<std::string> &RequestedResolversCsv,
-    const std::filesystem::path &Bind9BuildRoot,
-    const std::filesystem::path &SecondaryBuildRoot,
-    const std::filesystem::path &Bind9SourceRoot,
-    const std::filesystem::path &SecondarySourceRoot) {
-  SyncReplayResolverRoots Output;
-  Output.RequestedResolvers = orderedResolversForReplay(
-      RuntimeRegistry.names(), SecondaryResolverName, RequestedResolversCsv);
-  for (const auto &ResolverName : Output.RequestedResolvers) {
-    auto BuildRoot = defaultBuildRootForResolver(WorkspaceRoot, ResolverName);
-    if (ResolverName == "bind9") {
-      BuildRoot = Bind9BuildRoot;
-    } else if (ResolverName == SecondaryResolverName) {
-      BuildRoot = SecondaryBuildRoot;
-    }
-    Output.BuildRoots[ResolverName] = BuildRoot;
-    auto SourceRoot = resolveDefaultSourceRootForWorkspace(
-        WorkspaceRoot, DefaultResolverLock, ResolverName,
-        defaultSourceRootForResolver(BuildRoot, ResolverName));
-    if (ResolverName == "bind9") {
-      SourceRoot = Bind9SourceRoot;
-    } else if (ResolverName == SecondaryResolverName) {
-      SourceRoot = SecondarySourceRoot;
-    }
-    Output.SourceRoots[ResolverName] = SourceRoot;
-  }
-  return Output;
-}
-
-SyncReplayCommandContext
-resolveSyncReplayCommandContext(
-    const std::vector<std::string> &Args,
-    const std::filesystem::path &WorkspaceRoot,
-    const std::optional<dnslab::ResolverLockFile> &DefaultResolverLock) {
-  SyncReplayCommandContext Output;
-  Output.Bind9BuildRoot = requireCommandPath(Args, "--bind9-build-root");
-  Output.SecondaryResolverName =
-      optionalOption(Args, "--secondary-resolver").value_or("unbound");
-  const auto SecondaryBuildRootArg = optionalOption(Args, "--secondary-build-root");
-  const auto LegacyUnboundBuildRootArg = optionalOption(Args, "--unbound-build-root");
-  if (!SecondaryBuildRootArg.has_value() &&
-      !LegacyUnboundBuildRootArg.has_value()) {
-    throw std::runtime_error(
-        "缺少参数: --secondary-build-root 或 --unbound-build-root");
-  }
-  Output.SecondaryBuildRoot =
-      normalizePath(SecondaryBuildRootArg.value_or(*LegacyUnboundBuildRootArg));
-  Output.Bind9SourceRoot = resolveDefaultSourceRootForWorkspace(
-      WorkspaceRoot, DefaultResolverLock, "bind9", Output.Bind9BuildRoot);
-  Output.SecondarySourceRoot = resolveDefaultSourceRootForWorkspace(
-      WorkspaceRoot, DefaultResolverLock, Output.SecondaryResolverName,
-      Output.SecondaryBuildRoot);
-  Output.RequestedResolversCsv = optionalOption(Args, "--resolvers");
-  applySyncReplaySourceRootOverrides(Args, Output.Bind9SourceRoot,
-                                     Output.SecondarySourceRoot);
-  return Output;
-}
-
-SyncReplayResolverExecutions executeSyncReplayResolvers(
-    const dnslab::ResolverRegistry &RuntimeRegistry,
-    const std::vector<std::string> &RequestedResolvers,
-    const std::string &SecondaryResolverName,
-    const std::map<std::string, std::filesystem::path> &BuildRoots,
-    const std::map<std::string, std::filesystem::path> &SourceRoots,
-    const std::filesystem::path &ArtifactRoot,
-    const std::filesystem::path &SamplePath,
-    const dnslab::SampleIdentity &SampleIdentity) {
-  SyncReplayResolverExecutions Output;
-  for (const auto &ResolverName : RequestedResolvers) {
-    const bool RequiredResolver =
-        ResolverName == "bind9" || ResolverName == SecondaryResolverName;
-    try {
-      setResolverBuildEnvForResolver(ResolverName, BuildRoots.at(ResolverName));
-      const auto &Adapter = RuntimeRegistry.require(ResolverName);
-      auto Run = runSyncReplayResolver(ResolverName, Adapter, ArtifactRoot,
-                                       SamplePath, SampleIdentity.SampleId,
-                                       SourceRoots.at(ResolverName),
-                                       BuildRoots.at(ResolverName));
-      const auto Failure = Run.Failure;
-      if (Failure.has_value() && !RequiredResolver) {
-        Output.SkippedResolvers[ResolverName] =
-            Failure->Message.value_or("resolver replay 失败");
-        continue;
-      }
-      Output.ExecutedResolvers.emplace(
-          ResolverName, buildResolverExecution(ResolverName, std::move(Run)));
-      if (Failure.has_value()) {
-        Output.Failure = Failure;
-        break;
-      }
-    } catch (const dnslab::ResolverExecutableError &Error) {
-      if (RequiredResolver) {
-        Output.Failure = dnslab::buildMissingExecutableFailure(
-            ResolverName, Error.executablePath(), Error.what());
-        break;
-      }
-      Output.SkippedResolvers[ResolverName] = Error.what();
-    } catch (const std::exception &Error) {
-      if (RequiredResolver) {
-        dnslab::ReplayStageContext Context;
-        Context.Resolver = ResolverName;
-        Context.Stage = ResolverName + ".preflight";
-        Output.Failure = dnslab::buildReplayLaunchFailure(Context, Error.what());
-        break;
-      }
-      Output.SkippedResolvers[ResolverName] = Error.what();
-    }
-  }
-  return Output;
-}
-
-SyncReplayResult executeSyncReplay(
-    const std::filesystem::path &WorkspaceRoot,
-    const std::optional<dnslab::ResolverLockFile> &DefaultResolverLock,
-    const dnslab::ResolverRegistry &RuntimeRegistry,
-    const std::filesystem::path &SamplePath,
-    const std::filesystem::path &RunRoot, bool NestBySampleId,
-    const std::filesystem::path &Bind9BuildRoot,
-    const std::filesystem::path &SecondaryBuildRoot,
-    const std::filesystem::path &Bind9SourceRoot,
-    const std::filesystem::path &SecondarySourceRoot,
-    const std::string &SecondaryResolverName,
-    const std::optional<std::string> &RequestedResolversCsv = std::nullopt,
-    const std::optional<std::string> &QueueEventId = std::nullopt) {
-  const auto SampleBytes = readBinaryFile(SamplePath);
-  const auto SampleIdentity = dnslab::buildSampleIdentity(
-      QueueEventId.value_or("manual"), SampleBytes);
-  const auto ArtifactRoot =
-      NestBySampleId ? (RunRoot / SampleIdentity.SampleId) : RunRoot;
-
-  const auto ResolverRoots = prepareSyncReplayResolverRoots(
-      WorkspaceRoot, DefaultResolverLock, RuntimeRegistry,
-      SecondaryResolverName, RequestedResolversCsv, Bind9BuildRoot,
-      SecondaryBuildRoot, Bind9SourceRoot, SecondarySourceRoot);
-
-  auto ResolverExecutions = executeSyncReplayResolvers(
-      RuntimeRegistry, ResolverRoots.RequestedResolvers, SecondaryResolverName,
-      ResolverRoots.BuildRoots, ResolverRoots.SourceRoots, ArtifactRoot,
-      SamplePath, SampleIdentity);
-  auto &ExecutedResolvers = ResolverExecutions.ExecutedResolvers;
-  auto &SkippedResolvers = ResolverExecutions.SkippedResolvers;
-  auto Failure = ResolverExecutions.Failure;
-
-  const auto Bind9Found = ExecutedResolvers.find("bind9");
-  const auto SecondaryFound = ExecutedResolvers.find(SecondaryResolverName);
-  if (!Failure.has_value() &&
-      (Bind9Found == ExecutedResolvers.end() ||
-       SecondaryFound == ExecutedResolvers.end())) {
-    const std::string MissingResolver =
-        Bind9Found == ExecutedResolvers.end() ? "bind9" : SecondaryResolverName;
-    dnslab::ReplayStageContext Context;
-    Context.Resolver = MissingResolver;
-    Context.Stage = MissingResolver + ".preflight";
-    Failure = dnslab::buildReplayLaunchFailure(
-        Context, "缺少必要 resolver 执行结果: " + MissingResolver);
-  }
-
-  const auto ExecutionMaps = buildResolverExecutionMaps(ExecutedResolvers);
-
-  const auto PreliminaryCacheDiff = dnslab::buildCacheDiff(
-      SampleIdentity.SampleId, ExecutionMaps.BeforeByResolver,
-      ExecutionMaps.AfterByResolver, false, SecondaryResolverName);
-  bool Triggered = false;
-  for (const auto &[ResolverName, Diff] : PreliminaryCacheDiff.Resolvers) {
-    (void)ResolverName;
-    if (Diff.HasCacheDiff) {
-      Triggered = true;
-      break;
-    }
-  }
-  const auto CacheDiff = dnslab::buildCacheDiff(
-      SampleIdentity.SampleId, ExecutionMaps.BeforeByResolver,
-      ExecutionMaps.AfterByResolver, Triggered, SecondaryResolverName);
-
-  dnslab::json::Value::Object OraclePayload;
-  if (!Failure.has_value()) {
-    OraclePayload = buildSyncReplayOraclePayload(
-        ExecutionMaps.OracleByResolver, SecondaryResolverName);
-  }
-
-  const auto Fingerprint =
-      buildSyncReplayFingerprint(SampleIdentity, ExecutionMaps);
-  copySyncReplaySampleArtifact(SamplePath, ArtifactRoot);
-
-  const auto Triage = dnslab::buildTriageRecord(
-      SampleIdentity.SampleId, ExecutionMaps.OracleByResolver, CacheDiff,
-      Fingerprint, Failure);
-
-  const auto ReplayBudgetSec = readSyncReplayBudgetSec();
-
-  auto Meta = buildSyncReplayMeta(SampleIdentity, SamplePath, SampleBytes,
-                                  SecondaryResolverName, ReplayBudgetSec, Triage,
-                                  Failure);
-  writeSyncReplayArtifacts(ArtifactRoot, SecondaryResolverName, CacheDiff,
-                           SkippedResolvers, ExecutionMaps, ExecutedResolvers,
-                           OraclePayload, Triage, Meta, Fingerprint);
-  auto Result = buildSyncReplayResult(
-      SampleIdentity, Fingerprint, OraclePayload, ExecutionMaps,
-      ExecutedResolvers, SkippedResolvers, ResolverRoots, CacheDiff, Triage,
-      Failure, SecondaryResolverName, ArtifactRoot);
-  Result.Meta = Meta;
-  return Result;
-}
-
-ResolverExecutionMaps buildResolverExecutionMaps(
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers) {
-  ResolverExecutionMaps Output;
-  for (const auto &[ResolverName, Execution] : ExecutedResolvers) {
-    if (Execution.BeforeRows.has_value()) {
-      Output.BeforeByResolver[ResolverName] = *Execution.BeforeRows;
-    }
-    if (Execution.AfterRows.has_value()) {
-      Output.AfterByResolver[ResolverName] = *Execution.AfterRows;
-    }
-    Output.OracleByResolver[ResolverName] = Execution.OracleFields;
-  }
-  return Output;
-}
-
-dnslab::json::Value::Object buildSyncReplayOraclePayload(
-    const std::map<std::string, dnslab::json::Value::Object> &OracleByResolver,
-    const std::string &SecondaryResolverName) {
-  auto Output = OracleByResolver.at("bind9");
-  const auto &SecondaryOracle = OracleByResolver.at(SecondaryResolverName);
-  for (const auto &[Key, Value] : SecondaryOracle) {
-    Output[Key] = Value;
-    const std::string Prefix = SecondaryResolverName + ".";
-    if (SecondaryResolverName != "unbound" && Key.rfind(Prefix, 0) == 0) {
-      Output["unbound." + Key.substr(Prefix.size())] = Value;
-    }
-  }
-  return Output;
-}
-
-dnslab::json::Value::Object buildSyncReplayArtifactsPayload(
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers,
-    bool ReplayFailed) {
-  dnslab::json::Value::Object Artifacts;
-  Artifacts["sample_bin"] = "sample.bin";
-  if (!ReplayFailed) {
-    Artifacts["oracle"] = "oracle.json";
-  }
-  for (const auto &[ResolverName, Execution] : ExecutedResolvers) {
-    const auto ResolverPrefix = ResolverName + "/";
-    Artifacts[ResolverName + "_stderr"] =
-        ResolverPrefix + Execution.Run.StderrPath.filename().string();
-    Artifacts[ResolverName + "_before_cache"] =
-        ResolverPrefix + Execution.Run.BeforeCache.filename().string();
-    Artifacts[ResolverName + "_after_cache"] =
-        ResolverPrefix + Execution.Run.AfterCache.filename().string();
-  }
-  return Artifacts;
-}
-
-dnslab::json::Value::Object buildSyncReplayOracleProvenancePayload(
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers) {
-  dnslab::json::Value::Object Provenance;
-  Provenance["mode"] = "same_replay_after_cache";
-  for (const auto &[ResolverName, Execution] : ExecutedResolvers) {
-    dnslab::json::Value::Object ResolverProvenance;
-    const auto ResolverPrefix = ResolverName + "/";
-    ResolverProvenance["stderr"] =
-        ResolverPrefix + Execution.Run.StderrPath.filename().string();
-    ResolverProvenance["after_cache"] =
-        ResolverPrefix + Execution.Run.AfterCache.filename().string();
-    ResolverProvenance["stage_marker"] =
-        "===== " + ResolverName + ".after =====";
-    Provenance[ResolverName] = dnslab::json::Value(ResolverProvenance);
-  }
-  return Provenance;
-}
-
-void appendSyncReplayContractFields(
-    dnslab::json::Value::Object &Payload,
-    const std::string &SecondaryResolverName,
-    const std::vector<std::string> &ExecutedResolvers,
-    const std::map<std::string, std::string> &SkippedResolvers,
-    const dnslab::TriageRecord &Triage,
-    const std::optional<std::map<std::string, dnslab::json::Value::Object>>
-        &ResolverPayloads = std::nullopt) {
-  Payload["secondary_resolver"] = SecondaryResolverName;
-  Payload["executed_resolvers"] = buildExecutedResolversJson(ExecutedResolvers);
-  Payload["skipped_resolvers"] = buildSkippedResolversJson(SkippedResolvers);
-  Payload["diff_detected"] = Triage.DiffDetected;
-  Payload["resolver_diffs"] = buildResolverDiffsJson(Triage);
-  if (ResolverPayloads.has_value()) {
-    dnslab::json::Value::Object ResolverObjects;
-    for (const auto &[ResolverName, ResolverPayload] : *ResolverPayloads) {
-      ResolverObjects[ResolverName] = dnslab::json::Value(ResolverPayload);
-    }
-    Payload["resolvers"] = dnslab::json::Value(ResolverObjects);
-  }
-}
-
-dnslab::SampleMeta buildSyncReplayMeta(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const std::filesystem::path &SamplePath,
-    const std::vector<uint8_t> &SampleBytes,
-    const std::string &SecondaryResolverName, double ReplayBudgetSec,
-    const dnslab::TriageRecord &Triage,
-    const std::optional<dnslab::FailureEvidence> &Failure) {
-  auto Meta = dnslab::buildSampleMeta(SampleIdentity.SampleId);
-  Meta.QueueEventId = SampleIdentity.QueueEventId;
-  Meta.SourceQueueFile = SamplePath.string();
-  Meta.SourceResolver = "bind9";
-  Meta.SampleSha1 = SampleIdentity.SampleSha1;
-  Meta.SampleSize = static_cast<int>(SampleIdentity.SampleSize);
-  Meta.IsStateful = dnslab::parseTranscript(SampleBytes).has_value();
-  Meta.Status = Failure.has_value() ? "failed" : "completed";
-  Meta.State = dnslab::analysisStateFromString(Triage.AnalysisState);
-  Meta.ExcludeReason = Triage.ExcludeReason;
-  Meta.Aggregation.ResolverPair = "bind9_vs_" + SecondaryResolverName;
-  Meta.Aggregation.ProducerProfile = "poison-stateful";
-  Meta.Aggregation.InputModel = "DST1 transcript";
-  Meta.Aggregation.SourceQueueDir = SamplePath.parent_path().string();
-  Meta.Aggregation.BudgetSec = ReplayBudgetSec;
-  const auto Ablation = dnslab::resolveAblationConfig();
-  Meta.Aggregation.SeedTimeoutSec = dnslab::resolveSeedTimeoutSec();
-  Meta.Aggregation.VariantName = Ablation.variantName();
-  Meta.Aggregation.AblationStatus = Ablation.status();
-  Meta.BaselineCompare.ResolverPair = "bind9_vs_" + SecondaryResolverName;
-  Meta.BaselineCompare.ProducerProfile = "poison-stateful";
-  Meta.BaselineCompare.InputModel = "DST1 transcript";
-  Meta.BaselineCompare.SourceQueueDir = SamplePath.parent_path().string();
-  Meta.BaselineCompare.BudgetSec = ReplayBudgetSec;
-  Meta.BaselineCompare.SeedTimeoutSec = dnslab::resolveSeedTimeoutSec();
-  Meta.BaselineCompare.RepeatCount = 1;
-  Meta.Failure = Failure;
-  return Meta;
-}
-
-double readSyncReplayBudgetSec() {
-  if (const char *BudgetEnv = std::getenv("DNSLAB_SYNC_REPLAY_BUDGET_SEC")) {
-    try {
-      return std::stod(BudgetEnv);
-    } catch (const std::exception &) {
-      return 0.0;
-    }
-  }
-  return 0.0;
-}
-
-SyncReplayResult buildSyncReplayResult(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const dnslab::StateFingerprint &Fingerprint,
-    const dnslab::json::Value::Object &OraclePayload,
-    const ResolverExecutionMaps &ExecutionMaps,
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers,
-    const std::map<std::string, std::string> &SkippedResolvers,
-    const SyncReplayResolverRoots &ResolverRoots,
-    const dnslab::CacheDiffResult &CacheDiff, const dnslab::TriageRecord &Triage,
-    const std::optional<dnslab::FailureEvidence> &Failure,
-    const std::string &SecondaryResolverName,
-    const std::filesystem::path &ArtifactRoot) {
-  SyncReplayResult Result;
-  Result.Identity = SampleIdentity;
-  Result.Fingerprint = Fingerprint;
-  Result.OraclePayload = OraclePayload;
-  Result.OracleByResolver = ExecutionMaps.OracleByResolver;
-  for (const auto &[ResolverName, Execution] : ExecutedResolvers) {
-    Result.ResolverRuns.emplace(ResolverName, Execution.Run);
-  }
-  Result.SkippedResolvers = SkippedResolvers;
-  Result.ResolverBuildRoots = ResolverRoots.BuildRoots;
-  Result.ResolverSourceRoots = ResolverRoots.SourceRoots;
-  Result.ExecutedResolvers = CacheDiff.ExecutedResolvers;
-  if (const auto Found = ExecutedResolvers.find("bind9");
-      Found != ExecutedResolvers.end()) {
-    Result.Bind9 = Found->second.Run;
-  }
-  if (const auto Found = ExecutedResolvers.find(SecondaryResolverName);
-      Found != ExecutedResolvers.end()) {
-    Result.Secondary = Found->second.Run;
-  }
-  Result.SecondaryResolver = SecondaryResolverName;
-  Result.ArtifactDir = ArtifactRoot;
-  Result.Failure = Failure;
-  Result.ExitCode =
-      Failure.has_value() ? Failure->ExitCode.value_or(
-                                dnslab::kReplayExitRuntimeFailure)
-                          : 0;
-  Result.Failed = Failure.has_value();
-  Result.CacheDiff = CacheDiff;
-  Result.Triage = Triage;
-  return Result;
-}
-
-ResolverRunResult runSyncReplayResolver(
-    const std::string &ResolverName, const dnslab::ResolverAdapter &Adapter,
-    const std::filesystem::path &ArtifactRoot,
-    const std::filesystem::path &SamplePath, const std::string &SampleId,
-    const std::filesystem::path &SourceRoot,
-    const std::filesystem::path &BuildRoot) {
-  const auto ResolverRunRoot = ArtifactRoot / ResolverName;
-  std::filesystem::create_directories(ResolverRunRoot);
-  ResolverRunResult Result;
-  Result.BeforeCache =
-      ResolverRunRoot / (ResolverName + ".before.cache.txt");
-  Result.AfterCache = ResolverRunRoot / (ResolverName + ".after.cache.txt");
-  Result.StderrPath = ResolverRunRoot / (ResolverName + ".stderr");
-  const auto RootStderrPath = ArtifactRoot / (ResolverName + ".stderr");
-
-  std::error_code Error;
-  std::filesystem::remove(Result.BeforeCache, Error);
-  std::filesystem::remove(Result.AfterCache, Error);
-  std::filesystem::remove(Result.StderrPath, Error);
-  std::filesystem::remove(RootStderrPath, Error);
-
-  const auto MirrorStderr = [&]() {
-    std::error_code CopyError;
-    if (std::filesystem::is_regular_file(Result.StderrPath, CopyError)) {
-      std::filesystem::copy_file(
-          Result.StderrPath, RootStderrPath,
-          std::filesystem::copy_options::overwrite_existing, CopyError);
-    }
-  };
-  const auto BuildStageContext = [&](const std::string &Stage,
-                                     const std::filesystem::path &Artifact) {
-    dnslab::ReplayStageContext Context;
-    Context.Resolver = ResolverName;
-    Context.Stage = ResolverName + "." + Stage;
-    Context.StderrPath = RootStderrPath.filename();
-    Context.ArtifactPath = Artifact;
-    Context.TimeoutSec = dnslab::resolveSeedTimeoutSec();
-    Context.OkReturnCodes = ResolverName == "unbound"
-                                ? std::vector<int>{0, 1}
-                                : std::vector<int>{0};
-    return Context;
-  };
-
-  try {
-    Result.DumpResult = Adapter.dumpCache(ResolverRunRoot, Result.BeforeCache);
-  } catch (const dnslab::ResolverExecutableError &ExecutableError) {
-    Result.Failure = dnslab::buildMissingExecutableFailure(
-        ResolverName, ExecutableError.executablePath(), ExecutableError.what());
-    return Result;
-  } catch (const std::exception &Exception) {
-    auto Context = BuildStageContext("preflight", {});
-    Context.ArtifactPath.reset();
-    Result.Failure =
-        dnslab::buildReplayLaunchFailure(Context, Exception.what());
-    return Result;
-  }
-  MirrorStderr();
-  const auto BeforeContext = BuildStageContext("before", Result.BeforeCache);
-  Result.Failure =
-      dnslab::classifyReplayCommandResult(BeforeContext, Result.DumpResult);
-  if (!Result.Failure.has_value()) {
-    Result.Failure = dnslab::classifyMissingReplayArtifact(
-        BeforeContext, Result.DumpResult.ProcessStarted);
-  }
-  if (Result.Failure.has_value()) {
-    Result.Logs = Adapter.collectLogs(ResolverRunRoot);
-    return Result;
-  }
-
-  try {
-    Result.RunResult = Adapter.runSample(
-        {SourceRoot, BuildRoot, ResolverRunRoot, SamplePath, SampleId, {}});
-  } catch (const dnslab::ResolverExecutableError &ExecutableError) {
-    Result.Failure = dnslab::buildMissingExecutableFailure(
-        ResolverName, ExecutableError.executablePath(), ExecutableError.what());
-    return Result;
-  } catch (const std::exception &Exception) {
-    auto Context = BuildStageContext("after", Result.AfterCache);
-    Result.Failure =
-        dnslab::buildReplayLaunchFailure(Context, Exception.what());
-    return Result;
-  }
-  MirrorStderr();
-  const auto AfterContext = BuildStageContext("after", Result.AfterCache);
-  Result.Failure =
-      dnslab::classifyReplayCommandResult(AfterContext, Result.RunResult);
-  if (!Result.Failure.has_value()) {
-    Result.Failure = dnslab::classifyMissingReplayArtifact(
-        AfterContext, Result.RunResult.ProcessStarted);
-  }
-  if (Result.Failure.has_value()) {
-    Result.Logs = Adapter.collectLogs(ResolverRunRoot);
-    return Result;
-  }
-
-  Result.Oracle = Adapter.parseOracle(Result.StderrPath);
-  Result.Logs = Adapter.collectLogs(ResolverRunRoot);
-  return Result;
-}
-
-dnslab::StateFingerprint buildSyncReplayFingerprint(
-    const dnslab::SampleIdentity &SampleIdentity,
-    const ResolverExecutionMaps &ExecutionMaps) {
-  dnslab::StateFingerprint Fingerprint;
-  Fingerprint.SchemaVersion = dnslab::kSchemaVersion;
-  Fingerprint.GeneratedAt = dnslab::utcTimestampNow();
-  Fingerprint.SampleId = SampleIdentity.SampleId;
-
-  // 从 replay 后的 cache 记录提取可观测缓存状态信号。
-  const auto FillSignals =
-      [](const std::vector<dnslab::CacheRecord> &Rows, bool &MsgSeen,
-         bool &RrsetSeen, bool &NegativeSeen) {
-        for (const auto &Row : Rows) {
-          if (Row.Section == "MSG") {
-            MsgSeen = true;
-          }
-          if (Row.CacheType == "rrset") {
-            RrsetSeen = true;
-          }
-          if (Row.CacheType == "negative" || Row.Section == "SERVFAIL" ||
-              Row.CacheType == "servfail" || Row.CacheType == "badcache") {
-            NegativeSeen = true;
-          }
-        }
-      };
-
-  bool Bind9Msg = false;
-  bool Bind9Rrset = false;
-  bool Bind9Neg = false;
-  if (const auto It = ExecutionMaps.AfterByResolver.find("bind9");
-      It != ExecutionMaps.AfterByResolver.end()) {
-    FillSignals(It->second, Bind9Msg, Bind9Rrset, Bind9Neg);
-    Fingerprint.Bind9MsgCacheSeen = Bind9Msg;
-    Fingerprint.Bind9RrsetCacheSeen = Bind9Rrset;
-    Fingerprint.Bind9NegativeCacheSeen = Bind9Neg;
-  }
-  bool UnboundMsg = false;
-  bool UnboundRrset = false;
-  bool UnboundNeg = false;
-  if (const auto It = ExecutionMaps.AfterByResolver.find("unbound");
-      It != ExecutionMaps.AfterByResolver.end()) {
-    FillSignals(It->second, UnboundMsg, UnboundRrset, UnboundNeg);
-    Fingerprint.UnboundMsgCacheSeen = UnboundMsg;
-    Fingerprint.UnboundRrsetCacheSeen = UnboundRrset;
-    Fingerprint.UnboundNegativeCacheSeen = UnboundNeg;
-  }
-  // forwarding_path / retry_seen：当前 resolver stderr 无稳定信号源，
-  // 保持未设置（null），由上层 triage 的 partial_fingerprint 标签显式区分。
-  return Fingerprint;
-}
-
-void copySyncReplaySampleArtifact(const std::filesystem::path &SamplePath,
-                                  const std::filesystem::path &ArtifactRoot) {
-  std::filesystem::create_directories(ArtifactRoot);
-  std::filesystem::copy_file(
-      SamplePath, ArtifactRoot / "sample.bin",
-      std::filesystem::copy_options::overwrite_existing);
-}
-
-void writeSyncReplayArtifacts(
-    const std::filesystem::path &ArtifactRoot,
-    const std::string &SecondaryResolverName,
-    const dnslab::CacheDiffResult &CacheDiff,
-    const std::map<std::string, std::string> &SkippedResolvers,
-    const ResolverExecutionMaps &ExecutionMaps,
-    const std::map<std::string, ResolverExecution> &ExecutedResolvers,
-    const dnslab::json::Value::Object &OraclePayload, const dnslab::TriageRecord &Triage,
-    const dnslab::SampleMeta &Meta, const dnslab::StateFingerprint &Fingerprint) {
-  std::error_code CopyError;
-  for (const auto &[ResolverName, Execution] : ExecutedResolvers) {
-    // case study / audit 契约期望 <resolver>.before/after.cache.txt 位于
-    // 样本顶层；同时保留 resolver 子目录原始布局以兼容既有消费方。
-    if (std::filesystem::is_regular_file(Execution.Run.BeforeCache)) {
-      std::filesystem::copy_file(
-          Execution.Run.BeforeCache,
-          ArtifactRoot / (ResolverName + ".before.cache.txt"),
-          std::filesystem::copy_options::overwrite_existing, CopyError);
-    }
-    if (std::filesystem::is_regular_file(Execution.Run.AfterCache)) {
-      std::filesystem::copy_file(
-          Execution.Run.AfterCache,
-          ArtifactRoot / (ResolverName + ".after.cache.txt"),
-          std::filesystem::copy_options::overwrite_existing, CopyError);
-    }
-  }
-
-  if (!Meta.Failure.has_value()) {
-    dnslab::json::Value::Object OracleDocument = OraclePayload;
-    appendSyncReplayContractFields(
-        OracleDocument, SecondaryResolverName, CacheDiff.ExecutedResolvers,
-        SkippedResolvers, Triage, ExecutionMaps.OracleByResolver);
-    writeJsonFile(ArtifactRoot / "oracle.json",
-                  dnslab::json::Value(OracleDocument));
-  } else {
-    std::error_code Error;
-    std::filesystem::remove(ArtifactRoot / "oracle.json", Error);
-  }
-
-  auto MetaPayload =
-      std::get<dnslab::json::Value::Object>(dnslab::toJson(Meta).storage());
-  MetaPayload["artifacts"] = dnslab::json::Value(
-      buildSyncReplayArtifactsPayload(ExecutedResolvers,
-                                      Meta.Failure.has_value()));
-  MetaPayload["oracle_provenance"] =
-      dnslab::json::Value(buildSyncReplayOracleProvenancePayload(ExecutedResolvers));
-  MetaPayload["output_dir"] = ArtifactRoot.string();
-  appendSyncReplayContractFields(MetaPayload, SecondaryResolverName,
-                                 CacheDiff.ExecutedResolvers, SkippedResolvers,
-                                 Triage);
-  writeJsonFile(ArtifactRoot / "sample.meta.json", dnslab::json::Value(MetaPayload));
-  writeJsonFile(ArtifactRoot / "cache_diff.json", dnslab::toJson(CacheDiff));
-  writeJsonFile(ArtifactRoot / "state_fingerprint.json", dnslab::toJson(Fingerprint));
-  writeJsonFile(ArtifactRoot / "triage.json", dnslab::toJson(Triage));
-}
-
 void writeCaseStudyMarkdown(const std::filesystem::path &CaseStudyPath,
-                            const SyncReplayResult &Result,
+                            const dnslab::SyncReplayResult &Result,
                             const std::string &ReplayCommand) {
   const auto ExecutedResolversText =
       joinValues(Result.ExecutedResolvers, ",");
   const auto SkippedResolversJson =
-      buildSkippedResolversJson(Result.SkippedResolvers);
-  const auto ResolverDiffsJson = buildResolverDiffsJson(Result.Triage);
+      dnslab::buildSkippedResolversJson(Result.SkippedResolvers);
+  const auto ResolverDiffsJson =
+      dnslab::buildResolverDiffsJson(Result.Triage);
   std::ofstream CaseStudyFile(CaseStudyPath);
   CaseStudyFile << "# " << Result.Identity.SampleId << "\n\n";
   CaseStudyFile << "- semantic_outcome: " << Result.Triage.SemanticOutcome
@@ -1341,7 +287,7 @@ void writeCaseStudyMarkdown(const std::filesystem::path &CaseStudyPath,
 }
 
 void appendCaseStudyIndexRow(std::ostream &CaseStudyIndex,
-                             const SyncReplayResult &Result,
+                             const dnslab::SyncReplayResult &Result,
                              const std::filesystem::path &CaseStudyPath,
                              const std::string &ReplayCommand) {
   CaseStudyIndex << Result.Identity.SampleId << '\t'
@@ -1351,7 +297,7 @@ void appendCaseStudyIndexRow(std::ostream &CaseStudyIndex,
                  << joinValues(Result.ExecutedResolvers, ",") << '\t'
                  << (Result.Triage.DiffDetected ? "true" : "false")
                  << '\t'
-                 << compactJson(buildResolverDiffsJson(Result.Triage))
+                 << compactJson(dnslab::buildResolverDiffsJson(Result.Triage))
                  << '\n';
 }
 
@@ -1394,7 +340,7 @@ struct BatchReplayRowData {
   bool OracleEligible = false;
 };
 
-BatchReplayRowData buildBatchReplayRowData(const SyncReplayResult &Result) {
+BatchReplayRowData buildBatchReplayRowData(const dnslab::SyncReplayResult &Result) {
   const auto buildResolverBoolMap =
       [&](const std::string &FieldSuffix) {
         dnslab::json::Value::Object Output;
@@ -1422,8 +368,8 @@ BatchReplayRowData buildBatchReplayRowData(const SyncReplayResult &Result) {
       buildResolverBoolMap("cache_entry_created");
   Output.ExecutedResolversText = joinValues(Result.ExecutedResolvers, ",");
   Output.SkippedResolversJson =
-      buildSkippedResolversJson(Result.SkippedResolvers);
-  Output.ResolverDiffsJson = buildResolverDiffsJson(Result.Triage);
+      dnslab::buildSkippedResolversJson(Result.SkippedResolvers);
+  Output.ResolverDiffsJson = dnslab::buildResolverDiffsJson(Result.Triage);
   Output.ResponseAcceptedAny =
       anyResolverTrue(Output.ResponseAcceptedByResolver);
   Output.SecondQueryHitAny =
@@ -1473,7 +419,7 @@ void updateBatchReplaySignal(BatchReplayAccumulator &Accumulator,
 }
 
 void accumulateBatchReplayResult(BatchReplayAccumulator &Accumulator,
-                                 const SyncReplayResult &Result) {
+                                 const dnslab::SyncReplayResult &Result) {
   Accumulator.MetaRecords.push_back(Result.Meta);
   Accumulator.ClusterRecords.push_back({Result.Meta, Result.Fingerprint});
   if (Result.Failed) {
@@ -1511,7 +457,7 @@ void accumulateBatchReplayResult(BatchReplayAccumulator &Accumulator,
 }
 
 void writeOracleAuditRow(std::ostream &OracleAudit,
-                         const SyncReplayResult &Result,
+                         const dnslab::SyncReplayResult &Result,
                          const BatchReplayRowData &RowData) {
   OracleAudit << Result.Identity.SampleId << '\t'
               << Result.Triage.AnalysisState << '\t'
@@ -1536,7 +482,7 @@ void writeOracleAuditRow(std::ostream &OracleAudit,
 }
 
 void writeFailureTaxonomyRow(std::ostream &FailureTaxonomy,
-                             const SyncReplayResult &Result) {
+                             const dnslab::SyncReplayResult &Result) {
   FailureTaxonomy << Result.Identity.SampleId << '\t'
                   << Result.Triage.FailureBucketPrimary << '\t'
                   << Result.Triage.FailureBucketDetail << '\t'
@@ -1836,7 +782,7 @@ int runAdapterReplayCommand(const std::vector<std::string> &Args,
   const auto Oracle =
       Context.Adapter->parseOracle(RunRoot / (Context.ResolverName + ".stderr"));
 
-  ResolverRunResult ReplayResultRow;
+  dnslab::ResolverRunResult ReplayResultRow;
   ReplayResultRow.DumpResult = DumpResult;
   ReplayResultRow.RunResult = RunResult;
   ReplayResultRow.Oracle = Oracle;
@@ -1859,16 +805,16 @@ int runSyncReplayCliCommand(
   const auto RunRoot = requireCommandPath(Args, "--run-root");
   const auto QueueEventId = optionalOption(Args, "--queue-event-id");
   const auto Context =
-      resolveSyncReplayCommandContext(Args, WorkspaceRoot, DefaultResolverLock);
+      dnslab::resolveSyncReplayCommandContext(Args, WorkspaceRoot, DefaultResolverLock);
 
-  const auto ReplayResult = executeSyncReplay(
+  const auto ReplayResult = dnslab::executeSyncReplay(
       WorkspaceRoot, DefaultResolverLock, RuntimeRegistry, SamplePath, RunRoot,
       false, Context.Bind9BuildRoot, Context.SecondaryBuildRoot,
       Context.Bind9SourceRoot, Context.SecondarySourceRoot,
       Context.SecondaryResolverName, Context.RequestedResolversCsv,
       QueueEventId);
 
-  const auto Output = buildSyncReplayCliOutput(ReplayResult);
+  const auto Output = dnslab::buildSyncReplayCliOutput(ReplayResult);
   printJsonValue(dnslab::json::Value(Output));
   return ReplayResult.ExitCode;
 }
@@ -1882,7 +828,7 @@ int runBatchSyncReplayCommand(
   const auto SampleDir = requireCommandPath(Args, "--sample-dir");
   const auto RunRoot = requireCommandPath(Args, "--run-root");
   const auto Context =
-      resolveSyncReplayCommandContext(Args, WorkspaceRoot, DefaultResolverLock);
+      dnslab::resolveSyncReplayCommandContext(Args, WorkspaceRoot, DefaultResolverLock);
   std::optional<size_t> Limit;
   for (size_t Index = 0; Index + 1 < Args.size(); ++Index) {
     if (Args[Index] == "--limit") {
@@ -1908,10 +854,10 @@ int runBatchSyncReplayCommand(
   std::filesystem::create_directories(RunRoot / "samples");
   std::filesystem::create_directories(RunRoot / "case_studies");
 
-  std::vector<SyncReplayResult> Results;
+  std::vector<dnslab::SyncReplayResult> Results;
   Results.reserve(Samples.size());
   for (const auto &SamplePath : Samples) {
-    Results.push_back(executeSyncReplay(
+    Results.push_back(dnslab::executeSyncReplay(
         WorkspaceRoot, DefaultResolverLock, RuntimeRegistry, SamplePath,
         RunRoot / "samples", true, Context.Bind9BuildRoot,
         Context.SecondaryBuildRoot, Context.Bind9SourceRoot,
@@ -1945,7 +891,7 @@ int runBatchSyncReplayCommand(
       ++Accumulator.CaseStudyCount;
       const auto CaseStudyPath =
           RunRoot / "case_studies" / (Result.Identity.SampleId + ".md");
-      const auto ReplayCommand = buildSyncReplayReplayCommand(
+      const auto ReplayCommand = dnslab::buildSyncReplayReplayCommand(
           SelfExecutableCommand, Result.Meta.SourceQueueFile.value_or("_"),
           Result.ArtifactDir, Context.Bind9BuildRoot, Context.SecondaryBuildRoot,
           Result.SecondaryResolver, Result.ResolverBuildRoots,
@@ -2046,17 +992,51 @@ int runLockGenerateCommand(const std::vector<std::string> &Args) {
 
 int runLockResolvedTagCommand(const std::vector<std::string> &Args,
                               const std::filesystem::path &WorkspaceRoot) {
-  const auto ResolverName = requireOption(Args, "--resolver");
-  const auto LockPath = resolveCommandLockFilePath(
-      Args, dnslab::defaultResolverLockFilePath(WorkspaceRoot));
-  const auto LockFile = dnslab::loadResolverLockFileJson(LockPath);
-  const auto Tag = dnslab::resolveLockedTag(LockFile, ResolverName);
-  if (!Tag.has_value()) {
-    std::cerr << "resolver 未在 lock 中找到或缺少 tag\n";
-    return 1;
+  std::string ResolverName;
+  std::string LockFileArg;
+  std::string Fallback;
+  const CLI::Option *FallbackOpt = nullptr;
+  CLI::App App{"查询 resolvers.lock.json 中锁定的 tag", "lock-resolved-tag"};
+  App.add_option("--resolver", ResolverName, "resolver 名称")->required();
+  App.add_option("--lock-file", LockFileArg, "可选 lock 文件路径");
+  FallbackOpt = App.add_option("--fallback", Fallback, "缺失时回退 tag");
+  std::vector<const char *> Argv = {"lock-resolved-tag"};
+  for (const auto &Arg : Args) {
+    Argv.push_back(Arg.c_str());
   }
-  std::cout << *Tag << '\n';
-  return 0;
+  try {
+    App.parse(static_cast<int>(Argv.size()), Argv.data());
+  } catch (const CLI::CallForHelp &) {
+    std::cout << App.help();
+    return 0;
+  } catch (const CLI::ParseError &Err) {
+    std::cerr << App.get_name() << ": " << Err.what() << '\n';
+    return 2;
+  }
+  const auto LockPath =
+      LockFileArg.empty()
+          ? dnslab::defaultResolverLockFilePath(WorkspaceRoot)
+          : normalizePath(LockFileArg);
+  try {
+    const auto LockFile = dnslab::loadResolverLockFileJson(LockPath);
+    if (const auto Tag = dnslab::resolveLockedTag(LockFile, ResolverName);
+        Tag.has_value() && !Tag->empty()) {
+      std::cout << *Tag << '\n';
+      return 0;
+    }
+  } catch (const std::exception &) {
+    if (FallbackOpt != nullptr && FallbackOpt->count() > 0U) {
+      std::cout << Fallback << '\n';
+      return 0;
+    }
+    throw;
+  }
+  if (FallbackOpt != nullptr && FallbackOpt->count() > 0U) {
+    std::cout << Fallback << '\n';
+    return 0;
+  }
+  std::cerr << "resolver 未在 lock 中找到或缺少 tag\n";
+  return 1;
 }
 
 std::filesystem::path resolveCommandWorkspaceRoot(
@@ -2101,10 +1081,10 @@ std::filesystem::path resolveAdapterSourceRootForWorkspace(
     const std::optional<dnslab::ResolverLockFile> &DefaultResolverLock,
     const std::string &ResolverName,
     const std::filesystem::path &BuildRoot) {
-  return resolveSourceRootOverride(
+  return dnslab::resolveSourceRootOverride(
       CommandArgs, "--source-root",
-      resolveDefaultSourceRootForWorkspace(WorkspaceRoot, DefaultResolverLock,
-                                          ResolverName, BuildRoot));
+      dnslab::resolveDefaultSourceRootForWorkspace(
+          WorkspaceRoot, DefaultResolverLock, ResolverName, BuildRoot));
 }
 
 AdapterCommandContext buildAdapterCommandContext(
@@ -2426,24 +1406,6 @@ int runFollowDiffOnceCommand() {
   return Artifacts.ExitCode;
 }
 
-int runFollowDiffWindowCommand(const std::vector<std::string> &Args) {
-  const double BudgetSec = std::stod(requireOption(Args, "--budget-sec"));
-  const bool RetryFailed =
-      std::find(Args.begin(), Args.end(), "--retry-failed") != Args.end();
-  const auto QueueTailId = optionalOption(Args, "--queue-tail-id");
-  const auto Artifacts =
-      dnslab::runFollowDiffWindow(BudgetSec, RetryFailed, QueueTailId);
-  printJsonValue(dnslab::toJson(Artifacts));
-  return Artifacts.ExitCode;
-}
-
-int runCampaignCloseCommand(const std::vector<std::string> &Args) {
-  const double BudgetSec = std::stod(requireOption(Args, "--budget-sec"));
-  const auto Artifacts = dnslab::runCampaignClose(BudgetSec);
-  printJsonValue(dnslab::toJson(Artifacts));
-  return Artifacts.ExitCode;
-}
-
 MainCommandContext buildMainCommandContext(const char *Argv0) {
   MainCommandContext Context;
   Context.WorkspaceRoot = std::filesystem::current_path();
@@ -2460,8 +1422,279 @@ MainCommandContext buildMainCommandContext(const char *Argv0) {
   return Context;
 }
 
+template <typename ConfigureFn>
+int parseCliSubcommand(const std::string &Name, const std::string &Description,
+                       const std::vector<std::string> &Args,
+                       ConfigureFn Configure,
+                       const std::function<int()> &Execute) {
+  CLI::App App{Description, Name};
+  Configure(App);
+  std::vector<const char *> Argv;
+  Argv.reserve(Args.size() + 1U);
+  Argv.push_back(Name.c_str());
+  for (const auto &Arg : Args) {
+    Argv.push_back(Arg.c_str());
+  }
+  try {
+    App.parse(static_cast<int>(Argv.size()), Argv.data());
+  } catch (const CLI::CallForHelp &) {
+    std::cout << App.help();
+    return 0;
+  } catch (const CLI::ParseError &Err) {
+    std::cerr << App.get_name() << ": " << Err.what() << '\n';
+    return 2;
+  }
+  return Execute();
+}
+
+int runFollowDiffWindowCommand(const std::vector<std::string> &Args) {
+  double BudgetSec = 0.0;
+  bool RetryFailed = false;
+  std::string QueueTailId;
+  CLI::Option *QueueTailOpt = nullptr;
+  return parseCliSubcommand(
+      "follow-diff-window", "在有限预算窗口内执行 bounded follow-diff", Args,
+      [&](CLI::App &App) {
+        App.add_option("--budget-sec", BudgetSec, "时间预算秒数")->required();
+        App.add_flag("--retry-failed", RetryFailed, "重试此前失败的样本");
+        QueueTailOpt = App.add_option("--queue-tail-id", QueueTailId,
+                                      "可选队列尾部截断事件 ID");
+      },
+      [&]() {
+        const std::optional<std::string> EffectiveQueueTail =
+            (QueueTailOpt != nullptr && QueueTailOpt->count() > 0 &&
+             !QueueTailId.empty())
+                ? std::optional<std::string>(QueueTailId)
+                : std::nullopt;
+        const auto Artifacts = dnslab::runFollowDiffWindow(
+            BudgetSec, RetryFailed, EffectiveQueueTail);
+        printJsonValue(dnslab::toJson(Artifacts));
+        return Artifacts.ExitCode;
+      });
+}
+
+int runCampaignCloseCommand(const std::vector<std::string> &Args) {
+  double BudgetSec = 0.0;
+  return parseCliSubcommand(
+      "campaign-close", "收尾 bounded follow-diff 并导出 triage/campaign 工件",
+      Args,
+      [&](CLI::App &App) {
+        App.add_option("--budget-sec", BudgetSec, "时间预算秒数")->required();
+      },
+      [&]() {
+        const auto Artifacts = dnslab::runCampaignClose(BudgetSec);
+        printJsonValue(dnslab::toJson(Artifacts));
+        return Artifacts.ExitCode;
+      });
+}
+
 int dispatchCommand(const MainCommandContext &Context, const std::string &Command,
                     const std::vector<std::string> &Args) {
+  if (Command == "follow-diff") {
+    return parseCliSubcommand(
+        "follow-diff", "跟随 queue 进行持续差分消费", Args,
+        [](CLI::App &) {},
+        []() { return dnslab::runFollowDiffLoop(); });
+  }
+
+  if (Command == "triage") {
+    std::string Root;
+    bool Rewrite = false;
+    return parseCliSubcommand(
+        "triage", "离线重写 triage 标签与 cluster key", Args,
+        [&](CLI::App &App) {
+          App.add_option("--root", Root, "follow_diff 根目录")->required();
+          App.add_flag("--rewrite", Rewrite,
+                       "扫描根目录并重写 triage.json");
+        },
+        [&]() {
+          if (!Rewrite) {
+            std::cerr << "dns-diff: triage 当前仅实现 --rewrite 离线重写模式\n";
+            return 2;
+          }
+          return dnslab::rewriteTriageRoot(Root);
+        });
+  }
+
+  if (Command == "triage-report") {
+    std::string Root;
+    std::string HighValueManifest;
+    return parseCliSubcommand(
+        "triage-report", "执行 triage rewrite 并汇总 report", Args,
+        [&](CLI::App &App) {
+          App.add_option("--root", Root, "可选 follow_diff 根目录");
+          App.add_option("--high-value-manifest", HighValueManifest,
+                         "可选高价值样本清单输出路径");
+        },
+        [&]() {
+          const auto EffectiveRoot =
+              Root.empty() ? dnslab::defaultFollowDiffRoot()
+                           : normalizePath(Root);
+          std::filesystem::create_directories(EffectiveRoot);
+          const int RewriteRc = dnslab::rewriteTriageRoot(EffectiveRoot);
+          if (RewriteRc != 0) {
+            return RewriteRc;
+          }
+          std::optional<std::filesystem::path> ManifestPath;
+          if (!HighValueManifest.empty()) {
+            ManifestPath = normalizePath(HighValueManifest);
+          } else if (const char *Env =
+                         std::getenv("SYMCC_HIGH_VALUE_MANIFEST");
+                     Env != nullptr && *Env != '\0') {
+            ManifestPath = std::filesystem::path(Env);
+          }
+          const auto Artifacts =
+              dnslab::generateTriageReportArtifacts(EffectiveRoot, ManifestPath);
+          printJsonValue(dnslab::toJson(Artifacts));
+          return 0;
+        });
+  }
+
+  if (Command == "parse-cache") {
+    std::string ResolverOpt;
+    std::string DumpOpt;
+    std::string OutputOpt;
+    std::vector<std::string> PosArgs;
+    return parseCliSubcommand(
+        "parse-cache", "解析 resolver cache dump", Args,
+        [&](CLI::App &App) {
+          App.add_option("--resolver", ResolverOpt, "resolver 名称");
+          App.add_option("--dump-file", DumpOpt, "cache dump 文件路径");
+          App.add_option("--output-file", OutputOpt, "可选输出 TSV 路径");
+          App.add_option("args", PosArgs,
+                         "<resolver> <dump_file> [output_file]");
+        },
+        [&]() {
+          if (PosArgs.size() > 3U) {
+            std::cerr << "parse-cache: 位置参数过多\n";
+            return 2;
+          }
+          const std::string Resolver =
+              !ResolverOpt.empty() ? ResolverOpt
+                                   : (PosArgs.size() >= 1U ? PosArgs[0] : "");
+          const std::string DumpFile =
+              !DumpOpt.empty() ? DumpOpt
+                               : (PosArgs.size() >= 2U ? PosArgs[1] : "");
+          const std::string OutFile =
+              !OutputOpt.empty() ? OutputOpt
+                                 : (PosArgs.size() >= 3U ? PosArgs[2] : "");
+          if (Resolver.empty() || DumpFile.empty()) {
+            std::cerr << "parse-cache: 需要 <resolver> 与 <dump_file>\n";
+            return 2;
+          }
+          std::optional<std::filesystem::path> OutPath;
+          if (!OutFile.empty()) {
+            OutPath = std::filesystem::path(OutFile);
+          }
+          dnslab::runParseCache(Resolver, DumpFile, OutPath);
+          return 0;
+        });
+  }
+
+  if (Command == "dump-cache") {
+    std::string Target = "unbound";
+    std::string SampleOpt;
+    std::string OutputOpt;
+    std::vector<std::string> PosArgs;
+    return parseCliSubcommand(
+        "dump-cache", "直接调用目标并导出 cache dump", Args,
+        [&](CLI::App &App) {
+          App.add_option("--target", Target, "目标名称（默认 unbound）");
+          App.add_option("--sample", SampleOpt, "可选输入样本路径");
+          App.add_option("--output-file", OutputOpt, "可选输出文件路径");
+          App.add_option("args", PosArgs, "[sample] [output_file]");
+        },
+        [&]() {
+          if (PosArgs.size() > 2U) {
+            std::cerr << "dump-cache: 位置参数过多\n";
+            return 2;
+          }
+          const std::string SampleStr =
+              !SampleOpt.empty() ? SampleOpt
+                                 : (PosArgs.size() >= 1U ? PosArgs[0] : "");
+          const std::string OutStr =
+              !OutputOpt.empty() ? OutputOpt
+                                 : (PosArgs.size() >= 2U ? PosArgs[1] : "");
+          std::optional<std::filesystem::path> SamplePath;
+          std::optional<std::filesystem::path> OutputPath;
+          if (!SampleStr.empty()) SamplePath = std::filesystem::path(SampleStr);
+          if (!OutStr.empty()) OutputPath = std::filesystem::path(OutStr);
+          return dnslab::runDumpCache(Context.WorkspaceRoot, Target, SamplePath,
+                                      OutputPath);
+        });
+  }
+
+  if (Command == "fetch") {
+    std::string Target = "unbound";
+    return parseCliSubcommand(
+        "fetch", "获取并准备 resolver 源码", Args,
+        [&](CLI::App &App) {
+          App.add_option("--target", Target, "目标名称（默认 unbound）");
+        },
+        [&]() { return dnslab::runFetchTarget(Context.WorkspaceRoot, Target); });
+  }
+
+  if (Command == "replay-diff-cache") {
+    std::string SampleOpt;
+    std::string OutDirOpt;
+    std::vector<std::string> PosArgs;
+    return parseCliSubcommand(
+        "replay-diff-cache", "执行 paired replay/cache 对比", Args,
+        [&](CLI::App &App) {
+          App.add_option("--sample", SampleOpt, "输入样本路径");
+          App.add_option("--output-dir", OutDirOpt, "可选输出目录");
+          App.add_option("args", PosArgs, "<sample> [output_dir]");
+        },
+        [&]() {
+          if (PosArgs.size() > 2U) {
+            std::cerr << "replay-diff-cache: 位置参数过多\n";
+            return 2;
+          }
+          const std::string SampleStr =
+              !SampleOpt.empty() ? SampleOpt
+                                 : (PosArgs.size() >= 1U ? PosArgs[0] : "");
+          const std::string OutStr =
+              !OutDirOpt.empty() ? OutDirOpt
+                                 : (PosArgs.size() >= 2U ? PosArgs[1] : "");
+          if (SampleStr.empty()) {
+            std::cerr << "replay-diff-cache: 缺少 <sample>\n";
+            return 2;
+          }
+          std::optional<std::filesystem::path> OutDir;
+          if (!OutStr.empty()) OutDir = std::filesystem::path(OutStr);
+          const auto Result =
+              dnslab::runReplayDiffCache(Context.WorkspaceRoot, SampleStr, OutDir);
+          printJsonValue(dnslab::json::Value(
+              dnslab::buildSyncReplayCliOutput(Result)));
+          return Result.ExitCode;
+        });
+  }
+
+  if (Command == "transcript-validate") {
+    std::string InputOpt;
+    std::vector<std::string> PosArgs;
+    return parseCliSubcommand(
+        "transcript-validate", "校验 DST1 两段式 transcript 布局", Args,
+        [&](CLI::App &App) {
+          App.add_option("--input", InputOpt, "样本路径");
+          App.add_option("args", PosArgs, "<sample>");
+        },
+        [&]() {
+          if (PosArgs.size() > 1U) {
+            std::cerr << "transcript-validate: 位置参数过多\n";
+            return 2;
+          }
+          const std::string SampleStr =
+              !InputOpt.empty() ? InputOpt
+                                : (!PosArgs.empty() ? PosArgs[0] : "");
+          if (SampleStr.empty()) {
+            std::cerr << "transcript-validate: 缺少样本路径\n";
+            return 2;
+          }
+          return dnslab::runTranscriptValidate(SampleStr);
+        });
+  }
+
   if (Command == "transcript-summary") {
     return runTranscriptSummaryCommand(Args);
   }
@@ -2506,7 +1739,7 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
         Args, Context.WorkspaceRoot, Context.DefaultResolverLock,
         Context.RuntimeRegistry);
     return runAdapterDumpCacheCommand(Args, AdapterContext,
-                                      setResolverBuildEnvForResolver);
+                                      dnslab::setResolverBuildEnvForResolver);
   }
 
   if (Command == "adapter-replay") {
@@ -2514,7 +1747,7 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
         Args, Context.WorkspaceRoot, Context.DefaultResolverLock,
         Context.RuntimeRegistry);
     return runAdapterReplayCommand(Args, AdapterContext,
-                                   setResolverBuildEnvForResolver);
+                                   dnslab::setResolverBuildEnvForResolver);
   }
 
   if (Command == "sync-replay") {
@@ -2562,6 +1795,448 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
     return runEvidenceBundleCommand(Args);
   }
 
+  if (Command == "campaign-aggregate") {
+    std::string ReportsRoot;
+    std::string OutputDir;
+    return parseCliSubcommand(
+        "campaign-aggregate", "汇总多次独立 run 的指标均值、标准差与 95% 置信区间",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--reports-root", ReportsRoot,
+                         "campaign_reports 根目录")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "可选输出根目录");
+        },
+        [&]() {
+          std::optional<std::filesystem::path> OutOpt;
+          if (!OutputDir.empty()) OutOpt = std::filesystem::path(OutputDir);
+          return dnslab::runCampaignAggregate(ReportsRoot, OutOpt);
+        });
+  }
+
+  if (Command == "resolver-matrix-aggregate") {
+    std::vector<std::string> MatrixRoots;
+    std::string OutputDir;
+    return parseCliSubcommand(
+        "resolver-matrix-aggregate", "汇总多个 resolver matrix 根目录", Args,
+        [&](CLI::App &App) {
+          App.add_option("--matrix-root", MatrixRoots,
+                         "matrix 根目录（可重复）")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "可选输出目录");
+        },
+        [&]() {
+          std::vector<std::filesystem::path> Roots;
+          Roots.reserve(MatrixRoots.size());
+          for (const auto &Item : MatrixRoots) {
+            Roots.emplace_back(Item);
+          }
+          std::optional<std::filesystem::path> OutOpt;
+          if (!OutputDir.empty()) OutOpt = std::filesystem::path(OutputDir);
+          return dnslab::runResolverMatrixAggregate(Roots, OutOpt);
+        });
+  }
+
+  if (Command == "rq3-snapshot") {
+    std::string VariantSummaryTsv;
+    std::string OutputDir;
+    return parseCliSubcommand(
+        "rq3-snapshot", "归一化生成 RQ3 消融快照表", Args,
+        [&](CLI::App &App) {
+          App.add_option("--resolver-variant-summary-tsv", VariantSummaryTsv,
+                         "输入 resolver_variant_summary.tsv 路径")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "输出目录")->required();
+        },
+        [&]() { return dnslab::runRq3Snapshot(VariantSummaryTsv, OutputDir); });
+  }
+
+  if (Command == "resolver-capability-report") {
+    std::string ReplayMatrixDir;
+    std::string MatrixBatchDir;
+    std::string OutputDir;
+    return parseCliSubcommand(
+        "resolver-capability-report", "生成多 resolver 能力矩阵与成本报告",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--replay-matrix-dir", ReplayMatrixDir,
+                         "replay matrix 目录")
+              ->required();
+          App.add_option("--matrix-batch-dir", MatrixBatchDir,
+                         "matrix batch 目录")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "可选输出目录");
+        },
+        [&]() {
+          std::optional<std::filesystem::path> OutOpt;
+          if (!OutputDir.empty()) OutOpt = std::filesystem::path(OutputDir);
+          return dnslab::runResolverCapabilityReport(ReplayMatrixDir,
+                                                     MatrixBatchDir, OutOpt);
+        });
+  }
+
+  if (Command == "replay-matrix-manifest") {
+    std::string MatrixTsv;
+    std::string OutputJson;
+    std::string OutputDir;
+    return parseCliSubcommand(
+        "replay-matrix-manifest", "将 matrix.tsv 转换为 manifest.json", Args,
+        [&](CLI::App &App) {
+          App.add_option("--matrix-tsv", MatrixTsv, "输入 matrix.tsv 路径")
+              ->required();
+          App.add_option("--output-json", OutputJson, "输出 manifest.json 路径")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "记录于 manifest 的目录")
+              ->required();
+        },
+        [&]() {
+          return dnslab::runReplayMatrixManifest(MatrixTsv, OutputJson,
+                                                 OutputDir);
+        });
+  }
+
+  if (Command == "batch-summary-rollup") {
+    std::string Mode;
+    std::string BaseDir;
+    std::string QueueLimit;
+    std::string BudgetSec;
+    return parseCliSubcommand(
+        "batch-summary-rollup", "汇总批量 multi-resolver 实验结果", Args,
+        [&](CLI::App &App) {
+          App.add_option("--mode", Mode, "模式: full-stack 或 rq3-ablation")
+              ->required();
+          App.add_option("--base-dir", BaseDir, "实验结果根目录")->required();
+          App.add_option("--queue-limit", QueueLimit, "队列限制")->required();
+          App.add_option("--budget-sec", BudgetSec, "实验预算秒数")->required();
+        },
+        [&]() {
+          return dnslab::runBatchSummaryRollup(Mode, BaseDir, QueueLimit,
+                                               BudgetSec);
+        });
+  }
+
+  if (Command == "input-model-eval") {
+    dnslab::InputModelEvalOptions Opts;
+    std::string OutputDir;
+    std::string Bind9Tree;
+    std::string NamedConfTemplate;
+    std::string Dst1Input;
+    std::string QueryOnlyInput;
+    std::string RandomInput;
+    std::string LegacyInput;
+    std::string LegacyResponseDir;
+    return parseCliSubcommand(
+        "input-model-eval",
+        "对比 DST1/query-only/random/legacy-response-tail 输入模型有效性", Args,
+        [&](CLI::App &App) {
+          App.add_option("--output-dir", OutputDir, "输出目录")->required();
+          App.add_option("--bind9-tree", Bind9Tree, "bind9 AFL 构建树")
+              ->required();
+          App.add_option("--named-conf-template", NamedConfTemplate,
+                         "named.conf 模板路径")
+              ->required();
+          App.add_option("--dst1-input", Dst1Input, "DST1 transcript 路径")
+              ->required();
+          App.add_option("--query-only-input", QueryOnlyInput,
+                         "query-only 输入路径")
+              ->required();
+          App.add_option("--random-input", RandomInput, "random packet 输入路径")
+              ->required();
+          App.add_option("--legacy-input", LegacyInput,
+                         "legacy-response-tail query 输入路径")
+              ->required();
+          App.add_option("--legacy-response-dir", LegacyResponseDir,
+                         "legacy-response-tail response 目录")
+              ->required();
+          App.add_option("--seed-timeout-sec", Opts.SeedTimeoutSec,
+                         "单样本超时秒数");
+          App.add_option("--reply-timeout-ms", Opts.ReplyTimeoutMs,
+                         "reply 超时毫秒数");
+        },
+        [&]() {
+          Opts.OutputDir = OutputDir;
+          Opts.Bind9Tree = Bind9Tree;
+          Opts.NamedConfTemplate = NamedConfTemplate;
+          Opts.Dst1Input = Dst1Input;
+          Opts.QueryOnlyInput = QueryOnlyInput;
+          Opts.RandomInput = RandomInput;
+          Opts.LegacyInput = LegacyInput;
+          Opts.LegacyResponseDir = LegacyResponseDir;
+          return dnslab::runInputModelEval(Opts);
+        });
+  }
+
+  if (Command == "campaign-matrix") {
+    std::string MatrixFile;
+    double BudgetSec = 0.0;
+    int Repeat = 0;
+    std::string WorkRoot;
+    return parseCliSubcommand(
+        "campaign-matrix", "运行固定 3 变体 poison-stateful ablation 矩阵",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--matrix-file", MatrixFile, "矩阵配置 JSON")
+              ->required();
+          App.add_option("--budget-sec", BudgetSec, "单 run 预算秒数")
+              ->required();
+          App.add_option("--repeat", Repeat, "重复次数")->required();
+          App.add_option("--work-root", WorkRoot, "输出工作根目录")->required();
+        },
+        [&]() {
+          return dnslab::runCampaignMatrix(MatrixFile, BudgetSec, Repeat,
+                                           WorkRoot);
+        });
+  }
+
+  if (Command == "queue-snapshot-digest") {
+    bool PrepareSharedQueue = false;
+    bool PrepareWorkRoot = false;
+    std::string SourceDir;
+    std::string QueueDir;
+    std::string WorkRoot;
+    int Limit = 0;
+    std::string Mode = "rq3";
+    return parseCliSubcommand(
+        "queue-snapshot-digest",
+        "计算 v2 队列内容摘要或准备共享队列/工作目录", Args,
+        [&](CLI::App &App) {
+          App.add_option("--queue-dir", QueueDir, "队列目录");
+          App.add_flag("--prepare-shared-queue", PrepareSharedQueue,
+                       "准备共享种子队列及 seed provenance");
+          App.add_option("--source-dir", SourceDir, "源队列目录");
+          App.add_option("--limit", Limit, "最多拷贝种子数（0=不限制）");
+          App.add_option("--mode", Mode, "模式: rq3 或 full-stack");
+          App.add_flag("--prepare-work-root", PrepareWorkRoot,
+                       "准备 matrix work root（从环境变量读取源目录）");
+          App.add_option("--work-root", WorkRoot, "matrix 工作根目录");
+        },
+        [&]() {
+          if (PrepareSharedQueue && PrepareWorkRoot) {
+            throw dnslab::MatrixRunnerError(
+                "--prepare-shared-queue 与 --prepare-work-root 不能同时指定");
+          }
+          if (PrepareSharedQueue) {
+            if (SourceDir.empty() || QueueDir.empty()) {
+              throw dnslab::MatrixRunnerError(
+                  "--prepare-shared-queue 需要 --source-dir 与 --queue-dir");
+            }
+            const std::optional<std::filesystem::path> WorkRootOverride =
+                WorkRoot.empty()
+                    ? std::nullopt
+                    : std::optional<std::filesystem::path>(WorkRoot);
+            return dnslab::runPrepareSharedQueue(SourceDir, QueueDir, Limit,
+                                                 Mode, WorkRootOverride);
+          }
+          if (PrepareWorkRoot) {
+            if (WorkRoot.empty()) {
+              throw dnslab::MatrixRunnerError(
+                  "--prepare-work-root 需要 --work-root");
+            }
+            return dnslab::runPrepareWorkRoot(WorkRoot);
+          }
+          if (QueueDir.empty()) {
+            throw dnslab::MatrixRunnerError("缺少 --queue-dir");
+          }
+          return dnslab::runQueueSnapshotDigestCommand(QueueDir);
+        });
+  }
+
+  if (Command == "producer-manifest") {
+    std::string ValidateSeedStr;
+    const CLI::Option *ValidateSeedOpt = nullptr;
+    bool InitIdentity = false;
+    std::string SeedStr;
+    bool WriteFlag = false;
+    bool CheckRunning = false;
+    std::string ManifestPath;
+    bool SeedProvWrite = false;
+    bool SeedProvShow = false;
+    std::string SeedProvFile;
+    return parseCliSubcommand(
+        "producer-manifest",
+        "管理 producer seed 校验、运行身份、execution manifest 与 seed "
+        "provenance",
+        Args,
+        [&](CLI::App &App) {
+          ValidateSeedOpt = App.add_option("--validate-seed", ValidateSeedStr,
+                                           "校验十进制 PRODUCER_RANDOM_SEED")
+                                ->expected(0, 1);
+          App.add_flag("--init-identity", InitIdentity,
+                       "初始化 UUIDv4 run_id 与随机 seed");
+          App.add_option("--seed", SeedStr, "配合 --init-identity 的指定 seed")
+              ->expected(0, 1);
+          App.add_flag("--write", WriteFlag,
+                       "从 EXECUTION_MANIFEST_* 环境变量写出 manifest");
+          App.add_flag("--check-running", CheckRunning,
+                       "检查 manifest 是否处于 independent running 状态");
+          App.add_option("--manifest", ManifestPath, "manifest 文件路径");
+          App.add_flag("--seed-provenance-write", SeedProvWrite,
+                       "从 SEED_PROVENANCE_* 环境变量写出 seed provenance");
+          App.add_flag("--seed-provenance-show", SeedProvShow,
+                       "打印 seed provenance 摘要");
+          App.add_option("--file", SeedProvFile, "seed provenance 文件路径");
+        },
+        [&]() {
+          const int ModeCount =
+              (ValidateSeedOpt != nullptr && ValidateSeedOpt->count() > 0U ? 1
+                                                                           : 0) +
+              (InitIdentity ? 1 : 0) + (WriteFlag ? 1 : 0) +
+              (CheckRunning ? 1 : 0) + (SeedProvWrite ? 1 : 0) +
+              (SeedProvShow ? 1 : 0);
+          if (ModeCount != 1) {
+            throw dnslab::MatrixRunnerError(
+                "producer-manifest 必须精确指定一种操作模式");
+          }
+          if (ValidateSeedOpt != nullptr && ValidateSeedOpt->count() > 0U) {
+            return dnslab::runProducerManifestValidateSeed(ValidateSeedStr);
+          }
+          if (InitIdentity) {
+            return dnslab::runProducerManifestInitIdentity(SeedStr);
+          }
+          if (WriteFlag) {
+            return dnslab::runProducerManifestWriteFromEnv();
+          }
+          if (CheckRunning) {
+            if (ManifestPath.empty()) {
+              throw dnslab::MatrixRunnerError(
+                  "--check-running 需要 --manifest");
+            }
+            return dnslab::runProducerManifestCheckRunning(ManifestPath);
+          }
+          if (SeedProvWrite) {
+            return dnslab::runProducerManifestSeedProvenanceWriteFromEnv();
+          }
+          if (SeedProvFile.empty()) {
+            throw dnslab::MatrixRunnerError("--seed-provenance-show 需要 --file");
+          }
+          return dnslab::runProducerManifestSeedProvenanceShow(SeedProvFile);
+        });
+  }
+
+  if (Command == "live-seed-sync") {
+    std::string ManifestPath;
+    std::string SourceQueue;
+    std::string SourceProv;
+    std::string TargetQueue;
+    std::string TargetProv;
+    return parseCliSubcommand(
+        "live-seed-sync", "原子同步 producer live queue 到下游重放队列", Args,
+        [&](CLI::App &App) {
+          App.add_option("--manifest", ManifestPath, "live_seed_manifest.json")
+              ->required();
+          App.add_option("--source-queue", SourceQueue, "源队列目录")
+              ->required();
+          App.add_option("--source-provenance", SourceProv, "源 provenance 文件")
+              ->required();
+          App.add_option("--target-queue", TargetQueue, "目标队列目录")
+              ->required();
+          App.add_option("--target-provenance", TargetProv, "目标 provenance 文件")
+              ->required();
+        },
+        [&]() {
+          return dnslab::runLiveSeedSync(ManifestPath, SourceQueue, SourceProv,
+                                         TargetQueue, TargetProv);
+        });
+  }
+
+  if (Command == "frontier-sync") {
+    std::string FeedbackRoot;
+    std::string TextManifest;
+    std::string JsonManifest;
+    std::string ProducerRoot;
+    bool InitOnly = false;
+    return parseCliSubcommand(
+        "frontier-sync",
+        "初始化或聚合下游 semantic_frontier_manifest 反馈到 producer", Args,
+        [&](CLI::App &App) {
+          App.add_option("--feedback-root", FeedbackRoot, "反馈根目录");
+          App.add_option("--text-manifest", TextManifest,
+                         "高价值样本文本清单路径");
+          App.add_option("--json-manifest", JsonManifest,
+                         "semantic frontier JSON 清单路径")
+              ->required();
+          App.add_option("--producer-root", ProducerRoot, "producer 工作根目录")
+              ->required();
+          App.add_flag("--init-only", InitOnly, "仅初始化空 frontier manifest");
+        },
+        [&]() {
+          if (!InitOnly && (FeedbackRoot.empty() || TextManifest.empty())) {
+            throw dnslab::MatrixRunnerError(
+                "frontier-sync 非 --init-only 模式需要 --feedback-root 与 "
+                "--text-manifest");
+          }
+          return dnslab::runFrontierSync(FeedbackRoot, TextManifest, JsonManifest,
+                                         ProducerRoot, InitOnly);
+        });
+  }
+
+  if (Command == "publication-audit") {
+    std::vector<std::string> MatrixRoots;
+    std::string OutputDir;
+    std::string MinimumRunsText = "5";
+    std::string MinimumCaseStudiesText = "2";
+    return parseCliSubcommand(
+        "publication-audit",
+        "严格审计 matrix 论文发表证据就绪度（3 canonical 变体 / >=5 runs / >=2 单审人 case studies）",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--matrix-root", MatrixRoots,
+                         "campaign matrix 根目录（可重复指定）");
+          App.add_option("--output-dir", OutputDir, "审计输出目录（可选）");
+          App.add_option("--minimum-runs", MinimumRunsText,
+                         "每变体最小独立 run 数（不得低于 5）");
+          App.add_option("--minimum-case-studies", MinimumCaseStudiesText,
+                         "最小唯一有效案例研究数（不得低于 2）");
+        },
+        [&]() {
+          if (MatrixRoots.empty()) {
+            throw dnslab::PublicationAuditError("至少提供一个 --matrix-root");
+          }
+          auto parseThreshold = [](const std::string &Text,
+                                   const char *ErrMsg) -> int {
+            if (Text.empty()) {
+              throw dnslab::PublicationAuditError(ErrMsg);
+            }
+            for (const unsigned char Ch : Text) {
+              if (Ch < '0' || Ch > '9') {
+                throw dnslab::PublicationAuditError(ErrMsg);
+              }
+            }
+            char *EndPtr = nullptr;
+            const long long Val = std::strtoll(Text.c_str(), &EndPtr, 10);
+            if (EndPtr == nullptr || *EndPtr != '\0' || Val > 2147483647LL) {
+              throw dnslab::PublicationAuditError(ErrMsg);
+            }
+            return static_cast<int>(Val);
+          };
+          const int MinRuns = parseThreshold(
+              MinimumRunsText, "--minimum-runs 不得低于论文硬门槛 5");
+          if (MinRuns < 5) {
+            throw dnslab::PublicationAuditError(
+                "--minimum-runs 不得低于论文硬门槛 5");
+          }
+          const int MinCaseStudies = parseThreshold(
+              MinimumCaseStudiesText,
+              "--minimum-case-studies 不得低于论文硬门槛 2");
+          if (MinCaseStudies < 2) {
+            throw dnslab::PublicationAuditError(
+                "--minimum-case-studies 不得低于论文硬门槛 2");
+          }
+
+          std::vector<std::filesystem::path> RootPaths;
+          RootPaths.reserve(MatrixRoots.size());
+          for (const auto &Raw : MatrixRoots) {
+            RootPaths.emplace_back(Raw);
+          }
+          std::optional<std::filesystem::path> OutOpt;
+          if (!OutputDir.empty()) {
+            OutOpt = std::filesystem::path(OutputDir);
+          }
+          return dnslab::runPublicationAudit(RootPaths, OutOpt, MinRuns,
+                                             MinCaseStudies);
+        });
+  }
+
   printUsage();
   return 2;
 }
@@ -2570,9 +2245,11 @@ void printUsage() {
   std::cerr
       << "用法:\n"
       << "  dnslabctl transcript-summary --input <path>\n"
+      << "  dnslabctl transcript-validate <path> | --input <path>\n"
       << "  dnslabctl sample-id --input <path> --queue-event-id <id>\n"
       << "  dnslabctl lock-generate --manifest <path> --output <path>\n"
-      << "  dnslabctl lock-resolved-tag --resolver <name> [--lock-file <path>]\n"
+      << "  dnslabctl lock-resolved-tag --resolver <name> [--lock-file <path>]"
+         " [--fallback <tag>]\n"
       << "  dnslabctl prepare-subject --resolver <name> [--tag <tag>]"
          " [--lock-file <path>] [--workspace-root <path>]\n"
       << "  dnslabctl prepare-subjects [--lock-file <path>]"
@@ -2580,6 +2257,10 @@ void printUsage() {
       << "  dnslabctl export-patch --resolver <name> --purpose <name>"
          " [--tag <tag>] [--source-root <path>] [--output <path>]"
          " [--lock-file <path>] [--workspace-root <path>]\n"
+      << "  dnslabctl fetch [--target <name>]\n"
+      << "  dnslabctl dump-cache [--target <name>] [sample] [output_file]\n"
+      << "  dnslabctl parse-cache <resolver> <dump_file> [output_file]\n"
+      << "  dnslabctl replay-diff-cache <sample> [output_dir]\n"
       << "  dnslabctl adapter-list\n"
       << "  dnslabctl adapter-build --resolver <name> --build-root <path>"
          " [--source-root <path>]\n"
@@ -2601,9 +2282,12 @@ void printUsage() {
          " [--bind9-source-root <path>] [--unbound-source-root <path>]"
          " [--secondary-source-root <path>] [--resolvers <csv>]"
          " [--limit <n>]\n"
+      << "  dnslabctl follow-diff\n"
       << "  dnslabctl follow-diff-once\n"
       << "  dnslabctl follow-diff-window --budget-sec <sec>"
          " [--retry-failed] [--queue-tail-id <id>]\n"
+      << "  dnslabctl triage --root <path> --rewrite\n"
+      << "  dnslabctl triage-report [--root <path>] [--high-value-manifest <path>]\n"
       << "  dnslabctl campaign-close --budget-sec <sec>\n"
       << "  dnslabctl campaign-report --root <path> [--output-dir <path>]\n"
       << "  dnslabctl case-study-export --root <path>"
@@ -2614,7 +2298,42 @@ void printUsage() {
          " --oracle-audit <path> --failure-taxonomy <path> --cluster <path>"
          " --case-index <path> [--summary-cmd <cmd>] [--oracle-audit-cmd <cmd>]"
          " [--failure-taxonomy-cmd <cmd>] [--cluster-cmd <cmd>]"
-         " [--case-index-cmd <cmd>] [--run-id <id>]\n";
+         " [--case-index-cmd <cmd>] [--run-id <id>]\n"
+      << "  dnslabctl campaign-aggregate --reports-root <path>"
+         " [--output-dir <path>]\n"
+      << "  dnslabctl resolver-matrix-aggregate --matrix-root <path>..."
+         " [--output-dir <path>]\n"
+      << "  dnslabctl rq3-snapshot --resolver-variant-summary-tsv <path>"
+         " --output-dir <path>\n"
+      << "  dnslabctl resolver-capability-report --replay-matrix-dir <path>"
+         " --matrix-batch-dir <path> [--output-dir <path>]\n"
+      << "  dnslabctl replay-matrix-manifest --matrix-tsv <path>"
+         " --output-json <path> --output-dir <path>\n"
+      << "  dnslabctl batch-summary-rollup --mode <full-stack|rq3-ablation>"
+         " --base-dir <path> --queue-limit <n> --budget-sec <sec>\n"
+      << "  dnslabctl input-model-eval --output-dir <path> --bind9-tree <path>"
+         " --named-conf-template <path> --dst1-input <path>"
+         " --query-only-input <path> --random-input <path>"
+         " --legacy-input <path> --legacy-response-dir <path>"
+         " [--seed-timeout-sec <sec>] [--reply-timeout-ms <ms>]\n"
+      << "  dnslabctl campaign-matrix --matrix-file <path> --budget-sec <sec>"
+         " --repeat <n> --work-root <path>\n"
+      << "  dnslabctl queue-snapshot-digest (--queue-dir <path> |"
+         " --prepare-shared-queue --source-dir <path> --queue-dir <path>"
+         " [--work-root <path>] [--limit <n>] [--mode rq3|full-stack] |"
+         " --prepare-work-root --work-root <path>)\n"
+      << "  dnslabctl producer-manifest (--validate-seed <seed> |"
+         " --init-identity [--seed <seed>] | --write |"
+         " --check-running --manifest <path> | --seed-provenance-write |"
+         " --seed-provenance-show --file <path>)\n"
+      << "  dnslabctl live-seed-sync --manifest <path> --source-queue <dir>"
+         " --source-provenance <path> --target-queue <dir>"
+         " --target-provenance <path>\n"
+      << "  dnslabctl frontier-sync --json-manifest <path> --producer-root <dir>"
+         " [--init-only | --feedback-root <dir> --text-manifest <path>]\n"
+      << "  dnslabctl publication-audit --matrix-root <path>..."
+         " [--output-dir <path>] [--minimum-runs <n>]"
+         " [--minimum-case-studies <n>]\n";
 }
 
 } // namespace
@@ -2628,8 +2347,30 @@ int main(int argc, char **argv) {
 
     const std::string Command = argv[1];
     const std::vector<std::string> Args(argv + 2, argv + argc);
+    if (Command == "--help" || Command == "-h" || Command == "help") {
+      printUsage();
+      return 0;
+    }
     const auto Context = buildMainCommandContext(argv[0]);
     return dispatchCommand(Context, Command, Args);
+  } catch (const dnslab::TriageError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::TargetOpsError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::AggregationError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::InputModelEvalError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::MatrixRunnerError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::PublicationAuditError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
   } catch (const std::exception &Error) {
     std::cerr << Error.what() << '\n';
     return 1;

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-replay-unbound-real.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/lib/real_experiment_paths.sh"
 
@@ -23,31 +23,7 @@ assert_file_exists() {
 SAMPLE_FILE="$WORKDIR/rootns.dst1"
 OUTPUT_DIR="$WORKDIR/out"
 
-python3 - "$SAMPLE_FILE" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-qname = b'\x00'
-query = bytes.fromhex('123401000001000000000000') + qname + bytes.fromhex('00020001')
-rdata = b'\x01a\x0croot-servers\x03net\x00'
-response = (
-    bytes.fromhex('567881800001000100000000')
-    + qname
-    + bytes.fromhex('00020001')
-    + bytes.fromhex('c00c000200010000003c')
-    + len(rdata).to_bytes(2, 'big')
-    + rdata
-)
-post = bytes.fromhex('9abc01000001000000000000') + qname + bytes.fromhex('00020001')
-wire = bytearray(b'DST1')
-wire += bytes([1, 0])
-wire += len(query).to_bytes(2, 'little')
-wire += len(post).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-path.write_bytes(wire)
-PY
+printf 'DST1\x01\x00\x11\x00\x11\x00\x2c\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x56\x78\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x02\x00\x01\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x14\x01a\x0croot-servers\x03net\x00\x9a\xbc\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01' >"$SAMPLE_FILE"
 
 env \
 	ROOT_DIR="$ROOT_DIR" \
@@ -58,7 +34,7 @@ env \
 	UNBOUND_SRC_TREE="$(resolver_src_root unbound)" \
 	RESPONSE_CORPUS_DIR="$(default_response_corpus_dir)" \
 	BIND9_NAMED_CONF_TEMPLATE="$ROOT_DIR/named_experiment/runtime/named.conf" \
-	python3 -m tools.dns_diff.cli replay-diff-cache "$SAMPLE_FILE" "$OUTPUT_DIR" >/dev/null
+	"$DNSLABCTL_BIN" replay-diff-cache "$SAMPLE_FILE" "$OUTPUT_DIR" >/dev/null
 
 assert_file_exists "$OUTPUT_DIR/oracle.json"
 assert_file_exists "$OUTPUT_DIR/sample.meta.json"
@@ -67,30 +43,26 @@ assert_file_exists "$OUTPUT_DIR/bind9.after.cache.txt"
 assert_file_exists "$OUTPUT_DIR/unbound.before.cache.txt"
 assert_file_exists "$OUTPUT_DIR/unbound.after.cache.txt"
 
-python3 - "$OUTPUT_DIR/oracle.json" "$OUTPUT_DIR/unbound.stderr" <<'PY'
-import json
-import pathlib
-import sys
+jq -e '
+  .["bind9.parse_ok"] == true and
+  .["bind9.resolver_fetch_started"] == true and
+  .["bind9.response_accepted"] == true and
+  .["bind9.second_query_hit"] == true and
+  .["bind9.cache_entry_created"] == true and
+  .["unbound.parse_ok"] == true and
+  .["unbound.resolver_fetch_started"] == true and
+  .["unbound.response_accepted"] == true and
+  .["unbound.second_query_hit"] == true and
+  .["unbound.cache_entry_created"] == true
+' "$OUTPUT_DIR/oracle.json" >/dev/null || {
+	printf 'ASSERT FAIL: oracle.json 校验失败\n' >&2
+	cat "$OUTPUT_DIR/oracle.json" >&2
+	exit 1
+}
 
-oracle = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-stderr_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-
-for field in (
-    "bind9.parse_ok",
-    "bind9.resolver_fetch_started",
-    "bind9.response_accepted",
-    "bind9.second_query_hit",
-    "bind9.cache_entry_created",
-    "unbound.parse_ok",
-    "unbound.resolver_fetch_started",
-    "unbound.response_accepted",
-    "unbound.second_query_hit",
-    "unbound.cache_entry_created",
-):
-    if oracle.get(field) is not True:
-        raise SystemExit(f"ASSERT FAIL: {field}={oracle.get(field)!r} != True")
-if "ORACLE_SUMMARY parse_ok=1" not in stderr_text:
-    raise SystemExit("ASSERT FAIL: unbound.stderr 缺少 ORACLE_SUMMARY parse_ok=1")
-PY
+grep -Fq 'ORACLE_SUMMARY parse_ok=1' "$OUTPUT_DIR/unbound.stderr" || {
+	printf 'ASSERT FAIL: unbound.stderr 缺少 ORACLE_SUMMARY parse_ok=1\n' >&2
+	exit 1
+}
 
 printf 'PASS: real bind9+unbound replay smoke test passed\n'

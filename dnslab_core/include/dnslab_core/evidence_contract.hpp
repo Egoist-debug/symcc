@@ -2,9 +2,11 @@
 
 #include "dnslab_core/json_value.hpp"
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dnslab {
@@ -150,6 +152,8 @@ struct RunComparabilityPayload {
 };
 
 std::string utcTimestampNow();
+std::optional<std::int64_t> parseIso8601UtcMicros(std::string_view Input,
+                                                  bool RequireTimezone = true);
 std::string toString(AnalysisState Input);
 AnalysisState analysisStateFromString(const std::optional<std::string> &Input);
 
@@ -158,6 +162,12 @@ SampleMeta applySampleMetaContractDefaults(const SampleMeta &Input);
 std::vector<std::string> validateSeedProvenance(const SeedProvenance &Input);
 std::vector<std::string> validateSampleMeta(const SampleMeta &Input);
 std::vector<std::string> validateStateFingerprint(const StateFingerprint &Input);
+std::vector<std::string>
+validateSeedProvenanceJson(const json::Value::Object &Data);
+std::vector<std::string>
+validateSampleMetaJson(const json::Value::Object &Data);
+std::vector<std::string>
+validateStateFingerprintJson(const json::Value::Object &Data);
 RunComparabilityPayload
 buildRunComparabilityPayload(const std::vector<SampleMeta> &Records);
 

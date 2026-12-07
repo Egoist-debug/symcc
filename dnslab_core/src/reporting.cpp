@@ -1,6 +1,7 @@
 #include "dnslab_core/reporting.hpp"
 
 #include "dnslab_core/experiment_config.hpp"
+#include "dnslab_core/json_parser.hpp"
 #include "dnslab_core/transcript.hpp"
 
 #include <algorithm>
@@ -202,270 +203,6 @@ int semanticOutcomeRank(const std::string &Value) {
   return 3;
 }
 
-class JsonParser {
-public:
-  explicit JsonParser(const std::string &Input) : Input_(Input) {}
-
-  json::Value parse() {
-    auto Value = parseValue();
-    skipWhitespace();
-    if (Position_ != Input_.size()) {
-      fail("存在多余尾随字符");
-    }
-    return Value;
-  }
-
-private:
-  const std::string &Input_;
-  size_t Position_ = 0;
-
-  [[noreturn]] void fail(const std::string &Reason) const {
-    throw std::runtime_error("JSON 解析失败: byte=" +
-                             std::to_string(Position_) + " reason=" + Reason);
-  }
-
-  void skipWhitespace() {
-    while (Position_ < Input_.size() &&
-           std::isspace(static_cast<unsigned char>(Input_[Position_]))) {
-      ++Position_;
-    }
-  }
-
-  bool consumeIf(char Expected) {
-    skipWhitespace();
-    if (Position_ < Input_.size() && Input_[Position_] == Expected) {
-      ++Position_;
-      return true;
-    }
-    return false;
-  }
-
-  void expect(char Expected) {
-    if (!consumeIf(Expected)) {
-      fail(std::string("期望字符 ") + Expected);
-    }
-  }
-
-  void expectLiteral(const std::string &Literal) {
-    skipWhitespace();
-    if (Input_.compare(Position_, Literal.size(), Literal) != 0) {
-      fail("期望字面量 " + Literal);
-    }
-    Position_ += Literal.size();
-  }
-
-  static void appendUtf8(std::string &Output, std::uint32_t CodePoint) {
-    if (CodePoint <= 0x7F) {
-      Output.push_back(static_cast<char>(CodePoint));
-      return;
-    }
-    if (CodePoint <= 0x7FF) {
-      Output.push_back(static_cast<char>(0xC0U | ((CodePoint >> 6) & 0x1FU)));
-      Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-      return;
-    }
-    if (CodePoint <= 0xFFFF) {
-      Output.push_back(static_cast<char>(0xE0U | ((CodePoint >> 12) & 0x0FU)));
-      Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 6) & 0x3FU)));
-      Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-      return;
-    }
-    Output.push_back(static_cast<char>(0xF0U | ((CodePoint >> 18) & 0x07U)));
-    Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 12) & 0x3FU)));
-    Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 6) & 0x3FU)));
-    Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-  }
-
-  std::string parseString() {
-    skipWhitespace();
-    if (Position_ >= Input_.size() || Input_[Position_] != '"') {
-      fail("期望字符串");
-    }
-
-    ++Position_;
-    std::string Output;
-    while (Position_ < Input_.size()) {
-      const char Current = Input_[Position_++];
-      if (Current == '"') {
-        return Output;
-      }
-      if (Current != '\\') {
-        Output.push_back(Current);
-        continue;
-      }
-
-      if (Position_ >= Input_.size()) {
-        fail("转义序列不完整");
-      }
-      const char Escaped = Input_[Position_++];
-      switch (Escaped) {
-      case '"':
-      case '\\':
-      case '/':
-        Output.push_back(Escaped);
-        break;
-      case 'b':
-        Output.push_back('\b');
-        break;
-      case 'f':
-        Output.push_back('\f');
-        break;
-      case 'n':
-        Output.push_back('\n');
-        break;
-      case 'r':
-        Output.push_back('\r');
-        break;
-      case 't':
-        Output.push_back('\t');
-        break;
-      case 'u': {
-        if (Position_ + 4 > Input_.size()) {
-          fail("Unicode 转义不完整");
-        }
-        std::uint32_t CodePoint = 0;
-        for (int Index = 0; Index < 4; ++Index) {
-          const char Hex = Input_[Position_++];
-          CodePoint <<= 4;
-          if (Hex >= '0' && Hex <= '9') {
-            CodePoint |= static_cast<std::uint32_t>(Hex - '0');
-          } else if (Hex >= 'a' && Hex <= 'f') {
-            CodePoint |= static_cast<std::uint32_t>(10 + Hex - 'a');
-          } else if (Hex >= 'A' && Hex <= 'F') {
-            CodePoint |= static_cast<std::uint32_t>(10 + Hex - 'A');
-          } else {
-            fail("Unicode 转义非法");
-          }
-        }
-        appendUtf8(Output, CodePoint);
-        break;
-      }
-      default:
-        fail(std::string("不支持的转义序列 \\") + Escaped);
-      }
-    }
-
-    fail("字符串缺少结束引号");
-  }
-
-  json::Value parseNumber() {
-    skipWhitespace();
-    const auto Begin = Position_;
-    if (Position_ < Input_.size() && Input_[Position_] == '-') {
-      ++Position_;
-    }
-    if (Position_ >= Input_.size() ||
-        !std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-      fail("数字格式非法");
-    }
-    while (Position_ < Input_.size() &&
-           std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-      ++Position_;
-    }
-    bool IsDouble = false;
-    if (Position_ < Input_.size() && Input_[Position_] == '.') {
-      IsDouble = true;
-      ++Position_;
-      if (Position_ >= Input_.size() ||
-          !std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        fail("小数格式非法");
-      }
-      while (Position_ < Input_.size() &&
-             std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        ++Position_;
-      }
-    }
-    if (Position_ < Input_.size() &&
-        (Input_[Position_] == 'e' || Input_[Position_] == 'E')) {
-      IsDouble = true;
-      ++Position_;
-      if (Position_ < Input_.size() &&
-          (Input_[Position_] == '+' || Input_[Position_] == '-')) {
-        ++Position_;
-      }
-      if (Position_ >= Input_.size() ||
-          !std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        fail("指数格式非法");
-      }
-      while (Position_ < Input_.size() &&
-             std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        ++Position_;
-      }
-    }
-    const auto Token = Input_.substr(Begin, Position_ - Begin);
-    if (IsDouble) {
-      return json::Value(std::stod(Token));
-    }
-    return json::Value(static_cast<std::int64_t>(std::stoll(Token)));
-  }
-
-  json::Value parseArray() {
-    expect('[');
-    json::Value::Array Items;
-    skipWhitespace();
-    if (consumeIf(']')) {
-      return json::Value(std::move(Items));
-    }
-    while (true) {
-      Items.emplace_back(parseValue());
-      skipWhitespace();
-      if (consumeIf(']')) {
-        return json::Value(std::move(Items));
-      }
-      expect(',');
-    }
-  }
-
-  json::Value parseObject() {
-    expect('{');
-    json::Value::Object Output;
-    skipWhitespace();
-    if (consumeIf('}')) {
-      return json::Value(std::move(Output));
-    }
-    while (true) {
-      const auto Key = parseString();
-      expect(':');
-      Output[Key] = parseValue();
-      skipWhitespace();
-      if (consumeIf('}')) {
-        return json::Value(std::move(Output));
-      }
-      expect(',');
-    }
-  }
-
-  json::Value parseValue() {
-    skipWhitespace();
-    if (Position_ >= Input_.size()) {
-      fail("意外结束");
-    }
-    switch (Input_[Position_]) {
-    case '{':
-      return parseObject();
-    case '[':
-      return parseArray();
-    case '"':
-      return json::Value(parseString());
-    case 't':
-      expectLiteral("true");
-      return json::Value(true);
-    case 'f':
-      expectLiteral("false");
-      return json::Value(false);
-    case 'n':
-      expectLiteral("null");
-      return json::Value();
-    default:
-      if (Input_[Position_] == '-' ||
-          std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        return parseNumber();
-      }
-      fail(std::string("未知值起始字符 ") + Input_[Position_]);
-    }
-  }
-};
-
 std::string readTextFile(const std::filesystem::path &InputPath) {
   std::ifstream Input(InputPath);
   if (!Input) {
@@ -473,56 +210,6 @@ std::string readTextFile(const std::filesystem::path &InputPath) {
   }
   return std::string((std::istreambuf_iterator<char>(Input)),
                      std::istreambuf_iterator<char>());
-}
-
-std::optional<std::string> validateUtf8(const std::string &Input) {
-  size_t Position = 0;
-  while (Position < Input.size()) {
-    const auto Lead = static_cast<unsigned char>(Input[Position]);
-    if (Lead <= 0x7F) {
-      ++Position;
-      continue;
-    }
-
-    size_t ExpectedContinuation = 0;
-    std::uint32_t CodePoint = 0;
-    if (Lead >= 0xC2 && Lead <= 0xDF) {
-      ExpectedContinuation = 1;
-      CodePoint = Lead & 0x1FU;
-    } else if (Lead >= 0xE0 && Lead <= 0xEF) {
-      ExpectedContinuation = 2;
-      CodePoint = Lead & 0x0FU;
-    } else if (Lead >= 0xF0 && Lead <= 0xF4) {
-      ExpectedContinuation = 3;
-      CodePoint = Lead & 0x07U;
-    } else {
-      return "byte=" + std::to_string(Position);
-    }
-
-    if (Position + ExpectedContinuation >= Input.size()) {
-      return "byte=" + std::to_string(Position);
-    }
-
-    for (size_t Offset = 1; Offset <= ExpectedContinuation; ++Offset) {
-      const auto Continuation =
-          static_cast<unsigned char>(Input[Position + Offset]);
-      if ((Continuation & 0xC0U) != 0x80U) {
-        return "byte=" + std::to_string(Position + Offset);
-      }
-      CodePoint = (CodePoint << 6U) | (Continuation & 0x3FU);
-    }
-
-    if ((ExpectedContinuation == 1 && CodePoint < 0x80U) ||
-        (ExpectedContinuation == 2 && CodePoint < 0x800U) ||
-        (ExpectedContinuation == 3 && CodePoint < 0x10000U) ||
-        (CodePoint >= 0xD800U && CodePoint <= 0xDFFFU) ||
-        CodePoint > 0x10FFFFU) {
-      return "byte=" + std::to_string(Position);
-    }
-
-    Position += ExpectedContinuation + 1U;
-  }
-  return std::nullopt;
 }
 
 void writeTextFile(const std::filesystem::path &OutputPath,
@@ -682,13 +369,13 @@ loadOptionalObject(const std::filesystem::path &ArtifactPath,
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "文件读取失败",
                                 Error.what());
   }
-  if (const auto Utf8Error = validateUtf8(Text)) {
+  if (const auto Utf8Error = json::validateUtf8(Text)) {
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "UTF-8 解码失败",
                                 *Utf8Error);
   }
   json::Value Payload;
   try {
-    Payload = JsonParser(Text).parse();
+    Payload = json::parse(Text);
   } catch (const std::exception &Error) {
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "JSON 损坏",
                                 Error.what());
@@ -734,14 +421,14 @@ json::Value::Object loadRequiredObject(const std::filesystem::path &SampleDir,
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "文件读取失败",
                                 Error.what());
   }
-  if (const auto Utf8Error = validateUtf8(Text)) {
+  if (const auto Utf8Error = json::validateUtf8(Text)) {
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "UTF-8 解码失败",
                                 *Utf8Error);
   }
 
   json::Value Payload;
   try {
-    Payload = JsonParser(Text).parse();
+    Payload = json::parse(Text);
   } catch (const std::exception &Error) {
     throw buildTruthSourceError(SampleDir, ArtifactPath, Label, "JSON 损坏",
                                 Error.what());
@@ -2336,8 +2023,7 @@ buildRegenerationCommands(const std::filesystem::path &Root,
   const auto DnslabctlBin = resolveSelfExecutablePath().string();
   std::map<std::string, std::string> Commands;
   Commands["triage_rewrite"] =
-      "python3 -m tools.dns_diff.cli triage --root " + Root.string() +
-      " --rewrite";
+      DnslabctlBin + " triage --root " + Root.string() + " --rewrite";
   Commands["triage_report"] =
       DnslabctlBin + " report --root " + Root.string();
   Commands["campaign_report"] =

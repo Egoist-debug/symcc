@@ -12,6 +12,10 @@
 
 namespace dnslab::json {
 
+namespace detail {
+std::string formatDouble(double Input);
+} // namespace detail
+
 class Value {
 public:
   using Array = std::vector<Value>;
@@ -97,9 +101,7 @@ private:
           } else if constexpr (std::is_same_v<ItemType, std::int64_t>) {
             Output += std::to_string(Item);
           } else if constexpr (std::is_same_v<ItemType, double>) {
-            std::ostringstream Stream;
-            Stream << Item;
-            Output += Stream.str();
+            Output += detail::formatDouble(Item);
           } else if constexpr (std::is_same_v<ItemType, std::string>) {
             Output.push_back('"');
             Output += escapeString(Item);

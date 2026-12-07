@@ -103,7 +103,7 @@ int main() {
       BindBuildRoot / "bind9-afl" / "bin" / "named" / ".libs" / "named";
   const auto KnotBuildRoot = Root / "knot-build";
   const auto KnotBinary = KnotBuildRoot / "knot-build" / "daemon" / "kresd";
-  const auto KnotHarness = Root / "knot-harness.py";
+  const auto KnotHarness = Root / "knot-harness.sh";
   const auto ResponseCorpusDir = Root / "response-corpus";
   const auto SampleDir = Root / "samples";
   const auto RunRoot = Root / "run";
@@ -117,33 +117,29 @@ int main() {
       "response_accepted=1 second_query_hit=0 cache_entry_created=1 timeout=0\\n' >&2\n"
       "printf 'bind9-after\\n' > \"$NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH\"\n");
   writeExecutable(KnotBinary, "#!/bin/sh\nexit 0\n");
-  writeTextFile(
+  writeExecutable(
       KnotHarness,
-      "#!/usr/bin/env python3\n"
-      "import argparse\n"
-      "from pathlib import Path\n"
-      "p=argparse.ArgumentParser()\n"
-      "p.add_argument('--kresd-bin', required=True)\n"
-      "p.add_argument('--mode', required=True)\n"
-      "p.add_argument('--cache-dump-path', required=True)\n"
-      "p.add_argument('--kresd-log-path', required=True)\n"
-      "p.add_argument('--transcript')\n"
-      "a=p.parse_args()\n"
-      "cache_path = Path(a.cache_dump_path)\n"
-      "cache_path.parent.mkdir(parents=True, exist_ok=True)\n"
-      "if a.mode == 'run':\n"
-      "    cache_path.write_text('KNOT_RESOLVER_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n', encoding='utf-8')\n"
-      "    print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')\n"
-      "else:\n"
-      "    cache_path.write_text('KNOT_RESOLVER_CACHE_DUMP\\n', encoding='utf-8')\n"
-      "    print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0')\n"
-      "Path(a.kresd_log_path).write_text('knot-native\\n', encoding='utf-8')\n");
-  std::filesystem::permissions(
-      KnotHarness,
-      std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read |
-          std::filesystem::perms::owner_write |
-          std::filesystem::perms::group_exec | std::filesystem::perms::group_read,
-      std::filesystem::perm_options::add);
+      "#!/bin/sh\n"
+      "mode=''\n"
+      "cache_dump=''\n"
+      "log_path=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --mode) mode=\"$2\"; shift 2 ;;\n"
+      "    --cache-dump-path) cache_dump=\"$2\"; shift 2 ;;\n"
+      "    --kresd-log-path) log_path=\"$2\"; shift 2 ;;\n"
+      "    *) shift 1 ;;\n"
+      "  esac\n"
+      "done\n"
+      "mkdir -p \"$(dirname \"$cache_dump\")\"\n"
+      "if [ \"$mode\" = 'run' ]; then\n"
+      "  printf 'KNOT_RESOLVER_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n' > \"$cache_dump\"\n"
+      "  printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'\n"
+      "else\n"
+      "  printf 'KNOT_RESOLVER_CACHE_DUMP\\n' > \"$cache_dump\"\n"
+      "  printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0\\n'\n"
+      "fi\n"
+      "printf 'knot-native\\n' > \"$log_path\"\n");
 
   writeDst1Sample(SampleDir / "sample-1.dst1");
   std::filesystem::create_directories(ResponseCorpusDir);

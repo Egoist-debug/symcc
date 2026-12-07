@@ -7,10 +7,22 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace dnslab {
+
+class TriageError : public std::runtime_error {
+public:
+  explicit TriageError(const std::string &Message, int ExitCode = 2)
+      : std::runtime_error(Message), ExitCode_(ExitCode) {}
+
+  int exitCode() const { return ExitCode_; }
+
+private:
+  int ExitCode_ = 2;
+};
 
 struct CacheRecord {
   std::string Resolver;
@@ -25,6 +37,7 @@ struct CacheRecord {
   std::string Flags;
 
   std::vector<std::string> toFields() const;
+  std::string toTsv() const;
 };
 
 struct CacheDeltaItem {
@@ -102,6 +115,14 @@ struct TriageRecord {
 
 std::vector<CacheRecord> parseCacheDump(const std::string &Resolver,
                                         const std::filesystem::path &DumpPath);
+std::optional<std::vector<CacheRecord>>
+tryParseCacheDump(const std::string &Resolver,
+                  const std::filesystem::path &DumpPath);
+std::filesystem::path
+writeCacheTsv(const std::string &Resolver,
+              const std::filesystem::path &DumpPath,
+              const std::optional<std::filesystem::path> &OutputPath =
+                  std::nullopt);
 CacheDiffResult buildCacheDiff(const std::string &SampleId,
                                const std::vector<CacheRecord> &Bind9Before,
                                const std::vector<CacheRecord> &Bind9After,
@@ -131,5 +152,20 @@ json::Value toJson(const ResolverPairCacheDifference &Input);
 json::Value toJson(const ResolverPairDifference &Input);
 json::Value toJson(const CacheDiffResult &Input);
 json::Value toJson(const TriageRecord &Input);
+
+json::Value::Object
+buildTriageJson(const std::string &SampleId,
+                const json::Value::Object &OraclePayload,
+                const json::Value::Object &CacheDiffPayload,
+                const json::Value::Object &FingerprintPayload,
+                const json::Value::Object *SampleMetaPayload = nullptr);
+json::Value::Object rewriteTriagePayload(
+    const std::filesystem::path &SampleDir,
+    const json::Value::Object *OracleOverride = nullptr,
+    const json::Value::Object *CacheDiffOverride = nullptr,
+    const json::Value::Object *FingerprintOverride = nullptr,
+    const json::Value::Object *SampleMetaOverride = nullptr,
+    const json::Value::Object *ExistingTriageOverride = nullptr);
+int rewriteTriageRoot(const std::filesystem::path &Root);
 
 } // namespace dnslab

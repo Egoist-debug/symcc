@@ -4,21 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 resolve_helper_bin() {
-	python3 - "$ROOT_DIR" <<'PY'
-import pathlib
-import os
-import sys
-
-root = pathlib.Path(sys.argv[1])
-candidates = [
-    root / "build/linux/x86_64/release/symcc_fuzzing_helper",
-    root / "util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper",
-]
-existing = [path for path in candidates if path.is_file() and path.stat().st_mode & 0o111]
-if not existing:
-    raise SystemExit(1)
-print(max(existing, key=lambda path: path.stat().st_mtime))
-PY
+	find \
+		"$ROOT_DIR/build/linux/x86_64/release/symcc_fuzzing_helper" \
+		"$ROOT_DIR/util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper" \
+		-maxdepth 0 -type f -executable 2>/dev/null | xargs -r ls -1t | head -n 1 | grep .
 }
 
 ensure_helper_bin() {
@@ -74,21 +63,10 @@ while [ "$#" -gt 0 ]; do
 	shift
 done
 printf '%s\n' "$last" >>"$SHOWMAP_LOG"
-python3 - "$bitmap_out" "$last" <<'PY'
-import os
-import pathlib
-import sys
-
-bitmap_path = pathlib.Path(sys.argv[1])
-testcase_path = pathlib.Path(sys.argv[2])
-data = testcase_path.read_bytes()
-response_tail_path = os.environ.get("TEST_RESPONSE_TAIL", "")
-if response_tail_path:
-    data = pathlib.Path(response_tail_path).read_bytes()
-bitmap = bytearray(64)
-bitmap[sum(data) % len(bitmap)] = 1
-bitmap_path.write_bytes(bitmap)
-PY
+src_file="${TEST_RESPONSE_TAIL:-$last}"
+idx="$(od -An -t u1 -v "$src_file" | awk '{for(i=1;i<=NF;i++) s+=$i} END{print (s+0)%64}')"
+dd if=/dev/zero of="$bitmap_out" bs=1 count=64 status=none
+printf '\x01' | dd of="$bitmap_out" bs=1 seek="$idx" count=1 conv=notrunc status=none
 EOF
 	cat >"$bin_dir/symcc-target" <<'EOF'
 #!/usr/bin/env bash
@@ -111,36 +89,14 @@ EOF
 
 write_valid_dst1() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import struct
-import sys
-
-
-def question(name: str, flags: int) -> bytes:
-    encoded_name = b"".join(
-        bytes([len(label)]) + label.encode("ascii") for label in name.split(".")
-    ) + b"\0"
-    return (
-        struct.pack(">HHHHHH", 0x1234, flags, 1, 0, 0, 0)
-        + encoded_name
-        + struct.pack(">HH", 1, 1)
-    )
-
-
-query = question("cache.example.test", 0x0100)
-response = question("cache.example.test", 0x8180)
-post_check = query
-transcript = (
-    b"DST1"
-    + bytes([1, 0])
-    + struct.pack("<HHH", len(query), len(post_check), len(response))
-    + query
-    + response
-    + post_check
-)
-pathlib.Path(sys.argv[1]).write_bytes(transcript)
-PY
+	{
+		qname='\x05cache\x07example\x04test\x00'
+		query='\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'"$qname"'\x00\x01\x00\x01'
+		response='\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00'"$qname"'\x00\x01\x00\x01'
+		# length(query)=36 (0x0024)
+		printf 'DST1\x01\x00\x24\x00\x24\x00\x24\x00'
+		printf '%b%b%b' "$query" "$response" "$query"
+	} >"$path"
 }
 
 run_helper_poison_contract() {

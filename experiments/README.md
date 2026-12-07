@@ -104,15 +104,15 @@
 ```
 
 ```bash
-python3 -m tools.dns_diff.cli campaign-matrix \
-  --matrix-file tools/dns_diff/config/poison_stateful_knot_matrix.json \
+./build/linux/x86_64/release/dnslabctl campaign-matrix \
+  --matrix-file experiments/matrices/poison_stateful_knot_matrix.json \
   --budget-sec 3600 \
   --repeat 5 \
   --work-root experiments/matrix_runs/knot
 ```
 
 ```bash
-python3 -m tools.dns_diff.cli resolver-matrix-aggregate \
+./build/linux/x86_64/release/dnslabctl resolver-matrix-aggregate \
   --matrix-root experiments/matrix_runs/unbound \
   --matrix-root experiments/matrix_runs/dnsmasq \
   --matrix-root experiments/matrix_runs/smartdns \
@@ -143,7 +143,7 @@ bash test/test_real_campaign_matrix_multi_resolver.sh
 - `_resolver_summary/resolver_variant_summary.tsv`
 
 ```bash
-python3 -m tools.dns_diff.cli resolver-capability-report \
+./build/linux/x86_64/release/dnslabctl resolver-capability-report \
   --replay-matrix-dir /home/ubuntu/tmp/real_resolver_replay_matrix/<timestamp> \
   --matrix-batch-dir /home/ubuntu/tmp/real_campaign_matrix_batch/<timestamp> \
   --output-dir /home/ubuntu/tmp/real_campaign_matrix_batch/<timestamp>/_resolver_capability
@@ -157,26 +157,13 @@ python3 -m tools.dns_diff.cli resolver-capability-report \
 - `_resolver_capability/resolver_build_replay_matrix.tsv`
 - `_resolver_capability/resolver_semantic_distribution.tsv`
 
-```bash
-python3 -m tools.dns_diff.cli resolver-backend-matrix-compare \
-  --baseline-batch-dir /home/ubuntu/tmp/real_campaign_matrix_batch/<timestamp> \
-  --candidate-batch-dir /home/ubuntu/tmp/real_campaign_matrix_batch_dnslabctl/<timestamp> \
-  --baseline-label python \
-  --candidate-label dnslabctl \
-  --output-dir /home/ubuntu/tmp/real_campaign_matrix_batch_dnslabctl/<timestamp>/_backend_compare
-```
-
-```bash
-bash test/test_real_campaign_matrix_multi_resolver_dnslabctl.sh
-```
-
 可直接复用的 resolver matrix 配置：
 
-- `tools/dns_diff/config/poison_stateful_longbudget_matrix.json`：`bind9_vs_unbound`
-- `tools/dns_diff/config/poison_stateful_dnsmasq_matrix.json`：`bind9_vs_dnsmasq`
-- `tools/dns_diff/config/poison_stateful_smartdns_matrix.json`：`bind9_vs_smartdns`
-- `tools/dns_diff/config/poison_stateful_maradns_matrix.json`：`bind9_vs_maradns`
-- `tools/dns_diff/config/poison_stateful_knot_matrix.json`：`bind9_vs_knot-resolver`
+- `experiments/matrices/poison_stateful_longbudget_matrix.json`：`bind9_vs_unbound`
+- `experiments/matrices/poison_stateful_dnsmasq_matrix.json`：`bind9_vs_dnsmasq`
+- `experiments/matrices/poison_stateful_smartdns_matrix.json`：`bind9_vs_smartdns`
+- `experiments/matrices/poison_stateful_maradns_matrix.json`：`bind9_vs_maradns`
+- `experiments/matrices/poison_stateful_knot_matrix.json`：`bind9_vs_knot-resolver`
 
 ```bash
 ./build/linux/x86_64/release/dnslabctl adapter-list

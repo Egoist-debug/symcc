@@ -47,111 +47,93 @@ case "$CASE" in
 		;;
 esac
 
-python3 - "$SOURCE_FILE" "$WORKDIR/harness.c" <<'PY'
-import pathlib
-import re
-import sys
+assert_file_contains "$SOURCE_FILE" "header_len = 10 + transcript->response_count * 2"
+assert_file_contains "$SOURCE_FILE" "transcript->post_check_query_len = read_u16le(input + 8)"
+assert_file_contains "$SOURCE_FILE" "transcript->post_check_query = input + cursor"
+assert_file_not_contains "$SOURCE_FILE" "NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_VERSION"
 
-source_path = pathlib.Path(sys.argv[1])
-harness_path = pathlib.Path(sys.argv[2])
-source = source_path.read_text(encoding="utf-8")
-
-# 现行 DST1 契约：10-byte header + 显式 post-check，reserved byte 不是版本字段。
-required_snippets = [
-    "header_len = 10 + transcript->response_count * 2",
-    "transcript->post_check_query_len = read_u16le(input + 8)",
-    "transcript->post_check_query = input + cursor",
-]
-for snippet in required_snippets:
-    if snippet not in source:
-        raise SystemExit(f"ASSERT FAIL: orchestrator 缺少显式 post-check 解析片段: {snippet}")
-
-# v2 迁移曾把 reserved byte 当版本字段并要求 ==2，且删除 wire post-check，
-# 与 producer 的 10-byte 显式 post-check 格式脱节，必须回归拒绝。
-for forbidden in ("NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_VERSION",):
-    if forbidden in source:
-        raise SystemExit(f"ASSERT FAIL: orchestrator 仍残留 v2 版本字段校验: {forbidden}")
-
-def extract_define(name: str) -> str:
-    pattern = re.compile(rf"^#define\s+{re.escape(name)}\s+.+$", re.MULTILINE)
-    match = pattern.search(source)
-    if match is None:
-        raise SystemExit(f"ASSERT FAIL: 缺少宏 {name}")
-    return match.group(0)
-
-def extract_block(start_marker: str, end_marker: str) -> str:
-    start = source.find(start_marker)
-    if start == -1:
-        raise SystemExit(f"ASSERT FAIL: 缺少块起点 {start_marker}")
-    end = source.find(end_marker, start)
-    if end == -1:
-        raise SystemExit(f"ASSERT FAIL: 缺少块终点 {end_marker}")
-    end += len(end_marker)
-    return source[start:end]
-
-def extract_function(signature: str) -> str:
-    start = source.find(signature)
-    if start == -1:
-        raise SystemExit(f"ASSERT FAIL: 缺少函数签名 {signature}")
-    brace_start = source.find("{", start)
-    if brace_start == -1:
-        raise SystemExit(f"ASSERT FAIL: 函数 {signature} 缺少函数体")
-    depth = 1
-    index = brace_start + 1
-    while index < len(source) and depth > 0:
-        char = source[index]
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-        index += 1
-    if depth != 0:
-        raise SystemExit(f"ASSERT FAIL: 函数 {signature} 大括号不匹配")
-    return source[start:index]
-
-defines = "\n".join([
-    extract_define("NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAGIC"),
-    extract_define("NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES"),
-])
-
-transcript_struct = extract_block(
-    "typedef struct named_resolver_afl_symcc_transcript {",
-    "} named_resolver_afl_symcc_transcript_t;",
-)
-
-functions = "\n\n".join([
-    extract_function("static uint16_t\nread_u16le"),
-    extract_function("static bool\nlooks_like_transcript"),
-    extract_function("static bool\nparse_transcript_input"),
-])
-
-harness = f'''#include <stdbool.h>
+cat >"$WORKDIR/harness.c" <<'C'
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+C
 
-{defines}
+awk '
+  /^#define[ \t]+NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAGIC[ \t]+/ { d1 = $0 }
+  /^#define[ \t]+NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES[ \t]+/ { d2 = $0 }
+  END {
+    if (!d1) { print "ASSERT FAIL: 缺少宏 NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAGIC" > "/dev/stderr"; exit 1 }
+    if (!d2) { print "ASSERT FAIL: 缺少宏 NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES" > "/dev/stderr"; exit 1 }
+    print ""
+    print d1
+    print d2
+  }
+' "$SOURCE_FILE" >>"$WORKDIR/harness.c"
 
-{transcript_struct}
+awk '
+  $0 ~ /^typedef struct named_resolver_afl_symcc_transcript \{/ { in_blk = 1; found = 1 }
+  in_blk { print }
+  in_blk && $0 ~ /^\} named_resolver_afl_symcc_transcript_t;/ { in_blk = 0 }
+  END {
+    if (!found || in_blk) {
+      print "ASSERT FAIL: 缺少结构体 named_resolver_afl_symcc_transcript_t" > "/dev/stderr"
+      exit 1
+    }
+  }
+' "$SOURCE_FILE" >>"$WORKDIR/harness.c"
 
-{functions}
+extract_c_fn() {
+	local ret_line="$1" fn_prefix="$2"
+	awk -v rl="$ret_line" -v fp="$fn_prefix" '
+	  {
+	    if (!started && prev == rl && index($0, fp) == 1) {
+	      started = 1
+	      print ""
+	      print prev
+	    }
+	    if (started && !done) {
+	      print $0
+	      tmp = $0
+	      o = gsub(/\{/, "{", tmp)
+	      c = gsub(/\}/, "}", tmp)
+	      if (!seen_brace && o > 0) seen_brace = 1
+	      depth += o - c
+	      if (seen_brace && depth == 0) done = 1
+	    }
+	    prev = $0
+	  }
+	  END {
+	    if (!done) {
+	      printf "ASSERT FAIL: 缺少或未闭合函数 %s %s\n", rl, fp > "/dev/stderr"
+	      exit 1
+	    }
+	  }
+	' "$SOURCE_FILE" >>"$WORKDIR/harness.c"
+}
 
-static void require_true(bool value, const char *message) {{
-    if (!value) {{
-        fprintf(stderr, "ASSERT FAIL: %s\\n", message);
+extract_c_fn "static uint16_t" "read_u16le"
+extract_c_fn "static bool" "looks_like_transcript"
+extract_c_fn "static bool" "parse_transcript_input"
+
+cat >>"$WORKDIR/harness.c" <<'C'
+
+static void require_true(bool value, const char *message) {
+    if (!value) {
+        fprintf(stderr, "ASSERT FAIL: %s\n", message);
         exit(1);
-    }}
-}}
+    }
+}
 
-static void print_hex_bytes(const uint8_t *bytes, size_t len) {{
-    for (size_t index = 0; index < len; ++index) {{
+static void print_hex_bytes(const uint8_t *bytes, size_t len) {
+    for (size_t index = 0; index < len; ++index) {
         printf("%02x", bytes[index]);
-    }}
-}}
+    }
+}
 
-static void test_happy(void) {{
-    static const uint8_t transcript_bytes[] = {{
+static void test_happy(void) {
+    static const uint8_t transcript_bytes[] = {
         'D', 'S', 'T', '1',
         1,
         0,
@@ -161,10 +143,10 @@ static void test_happy(void) {{
         0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd,
         0x56, 0x78,
         0x9a, 0xbc, 0x01,
-    }};
-    static const uint8_t expected_client_query[] = {{0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd}};
-    static const uint8_t expected_response[] = {{0x56, 0x78}};
-    static const uint8_t expected_post_check[] = {{0x9a, 0xbc, 0x01}};
+    };
+    static const uint8_t expected_client_query[] = {0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd};
+    static const uint8_t expected_response[] = {0x56, 0x78};
+    static const uint8_t expected_post_check[] = {0x9a, 0xbc, 0x01};
     named_resolver_afl_symcc_transcript_t transcript;
 
     require_true(parse_transcript_input(transcript_bytes, sizeof(transcript_bytes), &transcript),
@@ -190,12 +172,12 @@ static void test_happy(void) {{
     print_hex_bytes(transcript.client_query, transcript.client_query_len);
     printf(" post_check_hex=");
     print_hex_bytes(transcript.post_check_query, transcript.post_check_query_len);
-    putchar('\\n');
+    putchar('\n');
     puts("PASS: happy path 显式 post-check 解析通过");
-}}
+}
 
-static void test_empty_postcheck(void) {{
-    static const uint8_t transcript_bytes[] = {{
+static void test_empty_postcheck(void) {
+    static const uint8_t transcript_bytes[] = {
         'D', 'S', 'T', '1',
         1,
         0,
@@ -204,7 +186,7 @@ static void test_empty_postcheck(void) {{
         0x01, 0x00,
         0xaa, 0xbb,
         0xcc,
-    }};
+    };
     named_resolver_afl_symcc_transcript_t transcript;
 
     require_true(parse_transcript_input(transcript_bytes, sizeof(transcript_bytes), &transcript),
@@ -214,31 +196,28 @@ static void test_empty_postcheck(void) {{
     require_true(transcript.post_check_query_len == 0, "post_check_query 长度应为 0");
     require_true(transcript.post_check_query == NULL, "空 post-check 时 post_check_query 应为 NULL");
     require_true(transcript.response_lens[0] == 1, "第一个 response 长度错误");
-    printf("EVIDENCE_T2 case=empty-postcheck client_query_len=%zu post_check_len=%zu\\n",
+    printf("EVIDENCE_T2 case=empty-postcheck client_query_len=%zu post_check_len=%zu\n",
            transcript.client_query_len, transcript.post_check_query_len);
     puts("PASS: empty-postcheck 被安全解析为无 post-check");
-}}
+}
 
-int main(int argc, char **argv) {{
-    if (argc != 2) {{
-        fprintf(stderr, "用法: %s <happy|empty-postcheck>\\n", argv[0]);
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "用法: %s <happy|empty-postcheck>\n", argv[0]);
         return 1;
-    }}
-    if (strcmp(argv[1], "happy") == 0) {{
+    }
+    if (strcmp(argv[1], "happy") == 0) {
         test_happy();
         return 0;
-    }}
-    if (strcmp(argv[1], "empty-postcheck") == 0) {{
+    }
+    if (strcmp(argv[1], "empty-postcheck") == 0) {
         test_empty_postcheck();
         return 0;
-    }}
-    fprintf(stderr, "未知 case: %s\\n", argv[1]);
+    }
+    fprintf(stderr, "未知 case: %s\n", argv[1]);
     return 1;
-}}
-'''
-
-harness_path.write_text(harness, encoding="utf-8")
-PY
+}
+C
 
 cc -std=c11 -Wall -Wextra -Werror "$WORKDIR/harness.c" -o "$WORKDIR/harness"
 

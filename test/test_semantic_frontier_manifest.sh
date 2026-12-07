@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-semantic-frontier.XXXXXX")"
 FOLLOW_ROOT="$WORKDIR/follow_diff"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -40,14 +40,12 @@ assert_file_contains() {
 
 run_cli() {
 	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 		ROOT_DIR="$ROOT_DIR" \
 		ENABLE_DST1_MUTATOR=0 \
 		ENABLE_CACHE_DELTA=1 \
 		ENABLE_TRIAGE=1 \
 		ENABLE_SYMCC=1 \
-		python3 -m tools.dns_diff.cli "$@"
+		"$DNSLABCTL_BIN" "$@"
 }
 
 assert_report_fail_closed() {
@@ -60,7 +58,7 @@ assert_report_fail_closed() {
 		exit 1
 	fi
 
-	assert_file_contains "$stderr_path" 'dns-diff: report 失败: 样本 semantic truth-source 无效:'
+	assert_file_contains "$stderr_path" '样本 semantic truth-source 无效:'
 	for expected in "$@"; do
 		assert_file_contains "$stderr_path" "$expected"
 	done
@@ -68,118 +66,46 @@ assert_report_fail_closed() {
 	assert_file_not_exists "$root/semantic_frontier_manifest.json"
 }
 
-python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
+write_sample() {
+	local sid="$1" ast="$2" sem="$3" cand="$4" rev="$5" art="$6"
+	local sdir="$FOLLOW_ROOT/$sid"
+	mkdir -p "$sdir"
+	jq -n --arg id "$sid" '{sample_id:$id}' >"$sdir/sample.meta.json"
+	jq -n --arg id "$sid" --arg ast "$ast" --arg sem "$sem" --argjson cand "$cand" --argjson rev "$rev" '{
+	  schema_version: 1,
+	  generated_at: "2026-03-25T00:00:00Z",
+	  sample_id: $id,
+	  status: "completed",
+	  diff_class: $sem,
+	  analysis_state: $ast,
+	  exclude_reason: null,
+	  semantic_outcome: $sem,
+	  failure_taxonomy_version: 1,
+	  failure_bucket_primary: "semantic_diff",
+	  failure_bucket_detail: $sem,
+	  oracle_audit_candidate: $cand,
+	  case_study_candidate: ($cand and $rev),
+	  manual_truth_status: (if $cand then "not_started" else "not_applicable" end),
+	  filter_labels: [],
+	  cluster_key: $id,
+	  cache_delta_triggered: ($sem == "cache_diff_interesting"),
+	  interesting_delta_count: (if $sem == "cache_diff_interesting" then 1 else 0 end),
+	  needs_manual_review: $rev,
+	  notes: []
+	}' >"$sdir/triage.json"
+	if [ -n "$art" ]; then
+		printf '%s' "$sid" >"$sdir/$art"
+	fi
+}
 
-root = pathlib.Path(sys.argv[1])
-root.mkdir(parents=True, exist_ok=True)
-
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def write_sample(
-    sample_id: str,
-    *,
-    analysis_state: str,
-    semantic_outcome: str,
-    oracle_audit_candidate: bool,
-    needs_manual_review: bool,
-    artifact_name,
-) -> None:
-    sample_dir = root / sample_id
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    write_json(sample_dir / "sample.meta.json", {"sample_id": sample_id})
-    write_json(
-        sample_dir / "triage.json",
-        {
-            "schema_version": 1,
-            "generated_at": "2026-03-25T00:00:00Z",
-            "sample_id": sample_id,
-            "status": "completed",
-            "diff_class": semantic_outcome,
-            "analysis_state": analysis_state,
-            "exclude_reason": None,
-            "semantic_outcome": semantic_outcome,
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": "semantic_diff",
-            "failure_bucket_detail": semantic_outcome,
-            "oracle_audit_candidate": oracle_audit_candidate,
-            "case_study_candidate": oracle_audit_candidate and needs_manual_review,
-            "manual_truth_status": "not_started" if oracle_audit_candidate else "not_applicable",
-            "filter_labels": [],
-            "cluster_key": sample_id,
-            "cache_delta_triggered": semantic_outcome == "cache_diff_interesting",
-            "interesting_delta_count": 1 if semantic_outcome == "cache_diff_interesting" else 0,
-            "needs_manual_review": needs_manual_review,
-            "notes": [],
-        },
-    )
-    if artifact_name is not None:
-        (sample_dir / artifact_name).write_bytes(sample_id.encode("utf-8"))
-
-
-write_sample(
-    "sample-t3-oracle-cache",
-    analysis_state="included",
-    semantic_outcome="oracle_and_cache_diff",
-    oracle_audit_candidate=True,
-    needs_manual_review=True,
-    artifact_name="sample.bin",
-)
-write_sample(
-    "sample-t3-oracle",
-    analysis_state="included",
-    semantic_outcome="oracle_diff",
-    oracle_audit_candidate=True,
-    needs_manual_review=True,
-    artifact_name="transcript",
-)
-write_sample(
-    "sample-t3-cache",
-    analysis_state="included",
-    semantic_outcome="cache_diff_interesting",
-    oracle_audit_candidate=False,
-    needs_manual_review=True,
-    artifact_name="sample.bin",
-)
-write_sample(
-    "sample-t2-audit",
-    analysis_state="excluded",
-    semantic_outcome="no_diff",
-    oracle_audit_candidate=True,
-    needs_manual_review=False,
-    artifact_name="sample.bin",
-)
-write_sample(
-    "sample-t1-review",
-    analysis_state="excluded",
-    semantic_outcome="no_diff",
-    oracle_audit_candidate=False,
-    needs_manual_review=True,
-    artifact_name="sample.bin",
-)
-write_sample(
-    "sample-t0-other",
-    analysis_state="included",
-    semantic_outcome="no_diff",
-    oracle_audit_candidate=False,
-    needs_manual_review=False,
-    artifact_name="sample.bin",
-)
-write_sample(
-    "sample-missing",
-    analysis_state="included",
-    semantic_outcome="oracle_diff",
-    oracle_audit_candidate=True,
-    needs_manual_review=True,
-    artifact_name=None,
-)
-PY
+mkdir -p "$FOLLOW_ROOT"
+write_sample "sample-t3-oracle-cache" "included" "oracle_and_cache_diff" true true "sample.bin"
+write_sample "sample-t3-oracle" "included" "oracle_diff" true true "transcript"
+write_sample "sample-t3-cache" "included" "cache_diff_interesting" false true "sample.bin"
+write_sample "sample-t2-audit" "excluded" "no_diff" true false "sample.bin"
+write_sample "sample-t1-review" "excluded" "no_diff" false true "sample.bin"
+write_sample "sample-t0-other" "included" "no_diff" false false "sample.bin"
+write_sample "sample-missing" "included" "oracle_diff" true true ""
 
 CORRUPT_TRIAGE_ROOT="$WORKDIR/corrupt-triage"
 CORRUPT_META_ROOT="$WORKDIR/corrupt-meta"
@@ -188,220 +114,77 @@ MISSING_META_ROOT="$WORKDIR/missing-meta"
 INVALID_UTF8_META_ROOT="$WORKDIR/invalid-utf8-meta"
 DIRECTORY_META_ROOT="$WORKDIR/directory-meta"
 
-python3 - "$CORRUPT_TRIAGE_ROOT" "$CORRUPT_META_ROOT" "$TYPE_INVALID_TRIAGE_ROOT" "$MISSING_META_ROOT" "$INVALID_UTF8_META_ROOT" "$DIRECTORY_META_ROOT" <<'PY'
-import json
-import pathlib
-import sys
+valid_triage_json() {
+	jq -n --arg id "$1" '{
+	  schema_version: 1, generated_at: "2026-03-25T00:00:00Z", sample_id: $id,
+	  status: "completed", diff_class: "oracle_diff", analysis_state: "included", exclude_reason: null,
+	  semantic_outcome: "oracle_diff", failure_taxonomy_version: 1, failure_bucket_primary: "semantic_diff",
+	  failure_bucket_detail: "oracle_diff", oracle_audit_candidate: true, case_study_candidate: true,
+	  manual_truth_status: "not_started", filter_labels: [], cluster_key: $id,
+	  cache_delta_triggered: false, interesting_delta_count: 0, needs_manual_review: true, notes: []
+	}'
+}
 
-corrupt_triage_root = pathlib.Path(sys.argv[1])
-corrupt_meta_root = pathlib.Path(sys.argv[2])
-type_invalid_triage_root = pathlib.Path(sys.argv[3])
-missing_meta_root = pathlib.Path(sys.argv[4])
-invalid_utf8_meta_root = pathlib.Path(sys.argv[5])
-directory_meta_root = pathlib.Path(sys.argv[6])
+mkdir -p "$CORRUPT_TRIAGE_ROOT/sample-corrupt-triage"
+jq -n '{sample_id:"sample-corrupt-triage"}' >"$CORRUPT_TRIAGE_ROOT/sample-corrupt-triage/sample.meta.json"
+printf 'A' >"$CORRUPT_TRIAGE_ROOT/sample-corrupt-triage/sample.bin"
+printf '{"broken":' >"$CORRUPT_TRIAGE_ROOT/sample-corrupt-triage/triage.json"
 
+mkdir -p "$CORRUPT_META_ROOT/sample-corrupt-meta"
+valid_triage_json "sample-corrupt-meta" >"$CORRUPT_META_ROOT/sample-corrupt-meta/triage.json"
+printf 'B' >"$CORRUPT_META_ROOT/sample-corrupt-meta/sample.bin"
+printf '{"broken":' >"$CORRUPT_META_ROOT/sample-corrupt-meta/sample.meta.json"
 
-def write_json(path: pathlib.Path, payload) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+mkdir -p "$TYPE_INVALID_TRIAGE_ROOT/sample-type-invalid-triage"
+jq -n '{sample_id:"sample-type-invalid-triage"}' >"$TYPE_INVALID_TRIAGE_ROOT/sample-type-invalid-triage/sample.meta.json"
+printf 'C' >"$TYPE_INVALID_TRIAGE_ROOT/sample-type-invalid-triage/sample.bin"
+printf '["not-an-object"]\n' >"$TYPE_INVALID_TRIAGE_ROOT/sample-type-invalid-triage/triage.json"
 
+mkdir -p "$MISSING_META_ROOT/sample-missing-meta"
+valid_triage_json "sample-missing-meta" >"$MISSING_META_ROOT/sample-missing-meta/triage.json"
+printf 'D' >"$MISSING_META_ROOT/sample-missing-meta/sample.bin"
 
-def write_valid_triage(sample_dir: pathlib.Path, sample_id: str) -> None:
-    write_json(
-        sample_dir / "triage.json",
-        {
-            "schema_version": 1,
-            "generated_at": "2026-03-25T00:00:00Z",
-            "sample_id": sample_id,
-            "status": "completed",
-            "diff_class": "oracle_diff",
-            "analysis_state": "included",
-            "exclude_reason": None,
-            "semantic_outcome": "oracle_diff",
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": "semantic_diff",
-            "failure_bucket_detail": "oracle_diff",
-            "oracle_audit_candidate": True,
-            "case_study_candidate": True,
-            "manual_truth_status": "not_started",
-            "filter_labels": [],
-            "cluster_key": sample_id,
-            "cache_delta_triggered": False,
-            "interesting_delta_count": 0,
-            "needs_manual_review": True,
-            "notes": [],
-        },
-    )
+mkdir -p "$INVALID_UTF8_META_ROOT/sample-invalid-utf8-meta"
+valid_triage_json "sample-invalid-utf8-meta" >"$INVALID_UTF8_META_ROOT/sample-invalid-utf8-meta/triage.json"
+printf 'E' >"$INVALID_UTF8_META_ROOT/sample-invalid-utf8-meta/sample.bin"
+printf '\xff\xfe{not-utf8}' >"$INVALID_UTF8_META_ROOT/sample-invalid-utf8-meta/sample.meta.json"
 
-
-def write_valid_meta(sample_dir: pathlib.Path, sample_id: str) -> None:
-    write_json(sample_dir / "sample.meta.json", {"sample_id": sample_id})
-
-
-sample_dir = corrupt_triage_root / "sample-corrupt-triage"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_meta(sample_dir, "sample-corrupt-triage")
-(sample_dir / "sample.bin").write_bytes(b"A")
-(sample_dir / "triage.json").write_text('{"broken":', encoding="utf-8")
-
-sample_dir = corrupt_meta_root / "sample-corrupt-meta"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_triage(sample_dir, "sample-corrupt-meta")
-(sample_dir / "sample.bin").write_bytes(b"B")
-(sample_dir / "sample.meta.json").write_text('{"broken":', encoding="utf-8")
-
-sample_dir = type_invalid_triage_root / "sample-type-invalid-triage"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_meta(sample_dir, "sample-type-invalid-triage")
-(sample_dir / "sample.bin").write_bytes(b"C")
-(sample_dir / "triage.json").write_text('["not-an-object"]\n', encoding="utf-8")
-
-sample_dir = missing_meta_root / "sample-missing-meta"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_triage(sample_dir, "sample-missing-meta")
-(sample_dir / "sample.bin").write_bytes(b"D")
-
-sample_dir = invalid_utf8_meta_root / "sample-invalid-utf8-meta"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_triage(sample_dir, "sample-invalid-utf8-meta")
-(sample_dir / "sample.bin").write_bytes(b"E")
-(sample_dir / "sample.meta.json").write_bytes(b"\xff\xfe{not-utf8}")
-
-sample_dir = directory_meta_root / "sample-directory-meta"
-sample_dir.mkdir(parents=True, exist_ok=True)
-write_valid_triage(sample_dir, "sample-directory-meta")
-(sample_dir / "sample.bin").write_bytes(b"F")
-(sample_dir / "sample.meta.json").mkdir(parents=True, exist_ok=True)
-PY
+mkdir -p "$DIRECTORY_META_ROOT/sample-directory-meta/sample.meta.json"
+valid_triage_json "sample-directory-meta" >"$DIRECTORY_META_ROOT/sample-directory-meta/triage.json"
+printf 'F' >"$DIRECTORY_META_ROOT/sample-directory-meta/sample.bin"
 
 run_cli report --root "$FOLLOW_ROOT" >/dev/null
 
 assert_file_exists "$FOLLOW_ROOT/high_value_samples.txt"
 assert_file_exists "$FOLLOW_ROOT/semantic_frontier_manifest.json"
 
-python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1]).resolve()
-payload = json.loads((root / "semantic_frontier_manifest.json").read_text(encoding="utf-8"))
-expected_top_level_fields = {
-    "contract_name",
-    "contract_version",
-    "generated_at",
-    "root",
-    "entries",
+FOLLOW_ROOT_REAL="$(cd "$FOLLOW_ROOT" && pwd -P)"
+jq -e --arg r "$FOLLOW_ROOT_REAL" '
+  (keys | sort) == ["contract_name","contract_version","entries","generated_at","root"] and
+  .contract_name == "semantic_frontier_manifest" and
+  .contract_version == 1 and
+  (.generated_at | type == "string" and length > 0) and
+  .root == $r and
+  .entries == [
+    {sample_path:($r+"/sample-t3-oracle-cache/sample.bin"),sample_id:"sample-t3-oracle-cache",analysis_state:"included",semantic_outcome:"oracle_and_cache_diff",oracle_audit_candidate:true,needs_manual_review:true,priority_tier:3},
+    {sample_path:($r+"/sample-t3-oracle/transcript"),sample_id:"sample-t3-oracle",analysis_state:"included",semantic_outcome:"oracle_diff",oracle_audit_candidate:true,needs_manual_review:true,priority_tier:3},
+    {sample_path:($r+"/sample-t3-cache/sample.bin"),sample_id:"sample-t3-cache",analysis_state:"included",semantic_outcome:"cache_diff_interesting",oracle_audit_candidate:false,needs_manual_review:true,priority_tier:3},
+    {sample_path:($r+"/sample-t2-audit/sample.bin"),sample_id:"sample-t2-audit",analysis_state:"excluded",semantic_outcome:"no_diff",oracle_audit_candidate:true,needs_manual_review:false,priority_tier:2},
+    {sample_path:($r+"/sample-t1-review/sample.bin"),sample_id:"sample-t1-review",analysis_state:"excluded",semantic_outcome:"no_diff",oracle_audit_candidate:false,needs_manual_review:true,priority_tier:1},
+    {sample_path:($r+"/sample-t0-other/sample.bin"),sample_id:"sample-t0-other",analysis_state:"included",semantic_outcome:"no_diff",oracle_audit_candidate:false,needs_manual_review:false,priority_tier:0}
+  ]
+' "$FOLLOW_ROOT/semantic_frontier_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: semantic_frontier_manifest.json 校验失败\n' >&2
+	cat "$FOLLOW_ROOT/semantic_frontier_manifest.json" >&2
+	exit 1
 }
-if set(payload.keys()) != expected_top_level_fields:
-    raise SystemExit(
-        "ASSERT FAIL: semantic_frontier_manifest 顶层字段不符合预期:\n"
-        f"actual={set(payload.keys())!r}\nexpected={expected_top_level_fields!r}"
-    )
-if payload.get("contract_name") != "semantic_frontier_manifest":
-    raise SystemExit(
-        f"ASSERT FAIL: contract_name={payload.get('contract_name')!r} != 'semantic_frontier_manifest'"
-    )
-if payload.get("contract_version") != 1:
-    raise SystemExit(
-        f"ASSERT FAIL: contract_version={payload.get('contract_version')!r} != 1"
-    )
-generated_at = payload.get("generated_at")
-if not isinstance(generated_at, str) or not generated_at:
-    raise SystemExit(
-        f"ASSERT FAIL: generated_at 应为非空字符串，实际 {generated_at!r}"
-    )
-if payload.get("root") != str(root):
-    raise SystemExit(
-        f"ASSERT FAIL: root={payload.get('root')!r} != {str(root)!r}"
-    )
-entries = payload.get("entries")
-if not isinstance(entries, list):
-    raise SystemExit("ASSERT FAIL: semantic_frontier_manifest.entries 应为数组")
 
-expected_entries = [
-    {
-        "sample_path": str((root / "sample-t3-oracle-cache" / "sample.bin").resolve()),
-        "sample_id": "sample-t3-oracle-cache",
-        "analysis_state": "included",
-        "semantic_outcome": "oracle_and_cache_diff",
-        "oracle_audit_candidate": True,
-        "needs_manual_review": True,
-        "priority_tier": 3,
-    },
-    {
-        "sample_path": str((root / "sample-t3-oracle" / "transcript").resolve()),
-        "sample_id": "sample-t3-oracle",
-        "analysis_state": "included",
-        "semantic_outcome": "oracle_diff",
-        "oracle_audit_candidate": True,
-        "needs_manual_review": True,
-        "priority_tier": 3,
-    },
-    {
-        "sample_path": str((root / "sample-t3-cache" / "sample.bin").resolve()),
-        "sample_id": "sample-t3-cache",
-        "analysis_state": "included",
-        "semantic_outcome": "cache_diff_interesting",
-        "oracle_audit_candidate": False,
-        "needs_manual_review": True,
-        "priority_tier": 3,
-    },
-    {
-        "sample_path": str((root / "sample-t2-audit" / "sample.bin").resolve()),
-        "sample_id": "sample-t2-audit",
-        "analysis_state": "excluded",
-        "semantic_outcome": "no_diff",
-        "oracle_audit_candidate": True,
-        "needs_manual_review": False,
-        "priority_tier": 2,
-    },
-    {
-        "sample_path": str((root / "sample-t1-review" / "sample.bin").resolve()),
-        "sample_id": "sample-t1-review",
-        "analysis_state": "excluded",
-        "semantic_outcome": "no_diff",
-        "oracle_audit_candidate": False,
-        "needs_manual_review": True,
-        "priority_tier": 1,
-    },
-    {
-        "sample_path": str((root / "sample-t0-other" / "sample.bin").resolve()),
-        "sample_id": "sample-t0-other",
-        "analysis_state": "included",
-        "semantic_outcome": "no_diff",
-        "oracle_audit_candidate": False,
-        "needs_manual_review": False,
-        "priority_tier": 0,
-    },
-]
-
-if entries != expected_entries:
-    raise SystemExit(
-        "ASSERT FAIL: semantic_frontier_manifest entries 不符合预期:\n"
-        f"actual={entries!r}\nexpected={expected_entries!r}"
-    )
-
-for entry in entries:
-    sample_path = pathlib.Path(entry["sample_path"])
-    if not sample_path.is_absolute():
-        raise SystemExit(f"ASSERT FAIL: sample_path 不是绝对路径: {entry!r}")
-    if sample_path != sample_path.resolve():
-        raise SystemExit(f"ASSERT FAIL: sample_path 未规范化到 resolve() 结果: {entry!r}")
-
-if any(entry["sample_id"] == "sample-missing" for entry in entries):
-    raise SystemExit("ASSERT FAIL: 缺失物理样本的条目应被跳过")
-
-manifest_lines = (root / "high_value_samples.txt").read_text(encoding="utf-8").splitlines()
-expected_manifest_lines = [
-    entry["sample_path"] for entry in expected_entries if entry["priority_tier"] > 0
-]
-if manifest_lines != expected_manifest_lines:
-    raise SystemExit(
-        "ASSERT FAIL: high_value_samples.txt 与 semantic_frontier_manifest Tier1-3 子集不一致:\n"
-        f"actual={manifest_lines!r}\nexpected={expected_manifest_lines!r}"
-    )
-PY
+expected_txt="$(jq -r '.entries[] | select(.priority_tier > 0) | .sample_path' "$FOLLOW_ROOT/semantic_frontier_manifest.json")"
+actual_txt="$(cat "$FOLLOW_ROOT/high_value_samples.txt")"
+[ "$actual_txt" = "$expected_txt" ] || {
+	printf 'ASSERT FAIL: high_value_samples.txt 不一致\n' >&2
+	exit 1
+}
 
 assert_report_fail_closed \
 	"$CORRUPT_TRIAGE_ROOT" \

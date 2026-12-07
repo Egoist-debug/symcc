@@ -2,124 +2,82 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-resolver-capability-report.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 cleanup() {
 	rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
 
-python3 - "$WORKDIR" <<'PY'
-import json
-import pathlib
-import subprocess
-import sys
+REPLAY_DIR="$WORKDIR/replay"
+BATCH_DIR="$WORKDIR/batch"
+OUT_DIR="$WORKDIR/out"
+mkdir -p "$REPLAY_DIR" "$BATCH_DIR/_resolver_summary"
 
-root = pathlib.Path(sys.argv[1]).resolve()
-replay_dir = root / "replay"
-batch_dir = root / "batch"
-out_dir = root / "out"
-replay_dir.mkdir(parents=True, exist_ok=True)
-(batch_dir / "_resolver_summary").mkdir(parents=True, exist_ok=True)
+cat >"$REPLAY_DIR/matrix.tsv" <<'EOF'
+resolver	capability	status	started_at	finished_at	script
+unbound	replay_real	pass	2026-05-14T07:03:00Z	2026-05-14T07:03:01Z	test_unbound.sh
+smartdns	build_real	pass	2026-05-14T07:03:02Z	2026-05-14T07:03:04Z	test_smartdns_build.sh
+smartdns	replay_real	pass	2026-05-14T07:03:04Z	2026-05-14T07:03:07Z	test_smartdns_replay.sh
+EOF
 
-(replay_dir / "matrix.tsv").write_text(
-    "\n".join(
-        [
-            "resolver\tcapability\tstatus\tstarted_at\tfinished_at\tscript",
-            "unbound\treplay_real\tpass\t2026-05-14T07:03:00Z\t2026-05-14T07:03:01Z\ttest_unbound.sh",
-            "smartdns\tbuild_real\tpass\t2026-05-14T07:03:02Z\t2026-05-14T07:03:04Z\ttest_smartdns_build.sh",
-            "smartdns\treplay_real\tpass\t2026-05-14T07:03:04Z\t2026-05-14T07:03:07Z\ttest_smartdns_replay.sh",
-        ]
-    )
-    + "\n",
-    encoding="utf-8",
-)
+cat >"$BATCH_DIR/matrix_run_status.tsv" <<'EOF'
+resolver	status	work_root	matrix_file
+unbound	pass	/tmp/unbound	cfg-unbound.json
+smartdns	pass	/tmp/smartdns	cfg-smartdns.json
+EOF
 
-(batch_dir / "matrix_run_status.tsv").write_text(
-    "\n".join(
-        [
-            "resolver\tstatus\twork_root\tmatrix_file",
-            "unbound\tpass\t/tmp/unbound\tcfg-unbound.json",
-            "smartdns\tpass\t/tmp/smartdns\tcfg-smartdns.json",
-        ]
-    )
-    + "\n",
-    encoding="utf-8",
-)
+cat >"$BATCH_DIR/_resolver_summary/resolver_full_stack.tsv" <<'EOF'
+matrix_name	matrix_root	resolver_pair	secondary_resolver	producer_profile	input_model	variant_name	run_count	variance_status	mutator	cache-delta	triage	symcc	aggregation_key	baseline_compare_key	runtime_env_json	total_samples_mean	total_samples_stddev	included_samples_mean	included_samples_stddev	excluded_samples_mean	excluded_samples_stddev	unknown_samples_mean	unknown_samples_stddev	needs_review_count_mean	needs_review_count_stddev	cluster_count_mean	cluster_count_stddev	repro_rate_mean	repro_rate_stddev	oracle_audit_candidate_count_mean	oracle_audit_candidate_count_stddev	semantic_diff_count_mean	semantic_diff_count_stddev
+poison_stateful_longbudget	/tmp/unbound	bind9_vs_unbound	unbound	poison-stateful	DST1 transcript	full_stack	2	ok	on	on	on	on	agg1	base1	{}	1.000000	0.000000	1.000000	0.000000	0.000000	0.000000	0.000000	0.000000	1.000000	0.000000	1.000000	0.000000	0.000000	0.000000	1.000000	0.000000	1.000000	0.000000
+poison_stateful_smartdns_longbudget	/tmp/smartdns	bind9_vs_smartdns	smartdns	poison-stateful	DST1 transcript	full_stack	2	ok	on	on	on	on	agg2	base2	{"DNS_DIFF_SECONDARY_RESOLVER":"smartdns"}	1.000000	0.000000	0.000000	0.000000	0.000000	0.000000	1.000000	0.000000	1.000000	0.000000	1.000000	0.000000	0.000000	0.000000	0.000000	0.000000	0.000000	0.000000
+EOF
 
-(batch_dir / "_resolver_summary" / "resolver_full_stack.tsv").write_text(
-    "\n".join(
-        [
-            "matrix_name\tmatrix_root\tresolver_pair\tsecondary_resolver\tproducer_profile\tinput_model\tvariant_name\trun_count\tvariance_status\tmutator\tcache-delta\ttriage\tsymcc\taggregation_key\tbaseline_compare_key\truntime_env_json\ttotal_samples_mean\ttotal_samples_stddev\tincluded_samples_mean\tincluded_samples_stddev\texcluded_samples_mean\texcluded_samples_stddev\tunknown_samples_mean\tunknown_samples_stddev\tneeds_review_count_mean\tneeds_review_count_stddev\tcluster_count_mean\tcluster_count_stddev\trepro_rate_mean\trepro_rate_stddev\toracle_audit_candidate_count_mean\toracle_audit_candidate_count_stddev\tsemantic_diff_count_mean\tsemantic_diff_count_stddev",
-            "poison_stateful_longbudget\t/tmp/unbound\tbind9_vs_unbound\tunbound\tpoison-stateful\tDST1 transcript\tfull_stack\t2\tok\ton\ton\ton\ton\tagg1\tbase1\t{}\t1.000000\t0.000000\t1.000000\t0.000000\t0.000000\t0.000000\t0.000000\t0.000000\t1.000000\t0.000000\t1.000000\t0.000000\t0.000000\t0.000000\t1.000000\t0.000000\t1.000000\t0.000000",
-            "poison_stateful_smartdns_longbudget\t/tmp/smartdns\tbind9_vs_smartdns\tsmartdns\tpoison-stateful\tDST1 transcript\tfull_stack\t2\tok\ton\ton\ton\ton\tagg2\tbase2\t{\"DNS_DIFF_SECONDARY_RESOLVER\":\"smartdns\"}\t1.000000\t0.000000\t0.000000\t0.000000\t0.000000\t0.000000\t1.000000\t0.000000\t1.000000\t0.000000\t1.000000\t0.000000\t0.000000\t0.000000\t0.000000\t0.000000\t0.000000\t0.000000",
-        ]
-    )
-    + "\n",
-    encoding="utf-8",
-)
+mkdir -p "$BATCH_DIR/unbound/matrix_runs/full_stack/run-01/campaign_reports/report-01"
+jq -n '{semantic_counts:{oracle_and_cache_diff:1}}' >"$BATCH_DIR/unbound/matrix_runs/full_stack/run-01/campaign_reports/report-01/summary.json"
+mkdir -p "$BATCH_DIR/smartdns/matrix_runs/full_stack/run-01/campaign_reports/report-01"
+jq -n '{semantic_counts:{runtime_or_parse_failure:1}}' >"$BATCH_DIR/smartdns/matrix_runs/full_stack/run-01/campaign_reports/report-01/summary.json"
 
-for resolver, payload in {
-    "unbound": {"oracle_and_cache_diff": 1},
-    "smartdns": {"runtime_or_parse_failure": 1},
-}.items():
-    report_dir = batch_dir / resolver / "matrix_runs" / "full_stack" / "run-01" / "campaign_reports" / "report-01"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "summary.json").write_text(
-        json.dumps({"semantic_counts": payload}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+"$DNSLABCTL_BIN" resolver-capability-report \
+	--replay-matrix-dir "$REPLAY_DIR" \
+	--matrix-batch-dir "$BATCH_DIR" \
+	--output-dir "$OUT_DIR" >/dev/null
 
-cmd = [
-    "python3",
-    "-m",
-    "tools.dns_diff.cli",
-    "resolver-capability-report",
-    "--replay-matrix-dir",
-    str(replay_dir),
-    "--matrix-batch-dir",
-    str(batch_dir),
-    "--output-dir",
-    str(out_dir),
-]
-completed = subprocess.run(cmd, cwd=pathlib.Path.cwd(), check=False, capture_output=True, text=True)
-if completed.returncode != 0:
-    raise SystemExit(
-        f"ASSERT FAIL: resolver-capability-report 返回 {completed.returncode}\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
-    )
+SUMMARY_TSV="$OUT_DIR/resolver_capability_summary.tsv"
+SUMMARY_JSON="$OUT_DIR/resolver_capability_summary.json"
+for p in \
+	"$SUMMARY_TSV" \
+	"$SUMMARY_JSON" \
+	"$OUT_DIR/resolver_adapter_cost.tsv" \
+	"$OUT_DIR/resolver_build_replay_matrix.tsv" \
+	"$OUT_DIR/resolver_semantic_distribution.tsv"
+do
+	[ -f "$p" ] || { printf 'ASSERT FAIL: 缺少文件 %s\n' "$p" >&2; exit 1; }
+done
 
-summary_tsv = out_dir / "resolver_capability_summary.tsv"
-summary_json = out_dir / "resolver_capability_summary.json"
-adapter_cost_tsv = out_dir / "resolver_adapter_cost.tsv"
-availability_tsv = out_dir / "resolver_build_replay_matrix.tsv"
-semantic_tsv = out_dir / "resolver_semantic_distribution.tsv"
-if not summary_tsv.is_file() or not summary_json.is_file():
-    raise SystemExit("ASSERT FAIL: resolver capability 报告文件缺失")
-for path in (adapter_cost_tsv, availability_tsv, semantic_tsv):
-    if not path.is_file():
-        raise SystemExit(f"ASSERT FAIL: 缺少派生 TSV {path}")
+grep -Fq $'unbound\tbind9_vs_unbound\tnative_orchestrator\thigh\tobservable\tpass\t' "$SUMMARY_TSV" || {
+	printf 'ASSERT FAIL: summary.tsv 缺少 unbound 行\n' >&2
+	cat "$SUMMARY_TSV" >&2
+	exit 1
+}
+grep -Fq $'smartdns\tbind9_vs_smartdns\tnative_cpp_harness\tlow\tobservable\tpass\tpass\t2.000000\tpass\t3.000000' "$SUMMARY_TSV" || {
+	printf 'ASSERT FAIL: summary.tsv 缺少 smartdns native_cpp_harness 或 build/replay duration\n' >&2
+	cat "$SUMMARY_TSV" >&2
+	exit 1
+}
+grep -Fq 'oracle_and_cache_diff' "$SUMMARY_TSV" || {
+	printf 'ASSERT FAIL: summary.tsv 缺少 semantic_counts 快照\n' >&2
+	exit 1
+}
 
-tsv_text = summary_tsv.read_text(encoding="utf-8")
-if "unbound\tbind9_vs_unbound\tnative_orchestrator\thigh\tobservable\tpass\t" not in tsv_text:
-    raise SystemExit("ASSERT FAIL: summary.tsv 缺少 unbound 行")
-if "smartdns\tbind9_vs_smartdns\tpython_harness\tlow\tobservable\tpass\tpass\t2.000000\tpass\t3.000000" not in tsv_text:
-    raise SystemExit("ASSERT FAIL: summary.tsv 缺少 smartdns build/replay duration")
-if 'oracle_and_cache_diff' not in tsv_text:
-    raise SystemExit("ASSERT FAIL: summary.tsv 缺少 semantic_counts 快照")
-
-payload = json.loads(summary_json.read_text(encoding="utf-8"))
-if payload.get("record_count") != 2:
-    raise SystemExit(f"ASSERT FAIL: record_count={payload.get('record_count')!r} != 2")
-outputs = payload.get("outputs", {})
-for key in (
-    "resolver_adapter_cost_tsv",
-    "resolver_build_replay_matrix_tsv",
-    "resolver_semantic_distribution_tsv",
-):
-    if key not in outputs:
-        raise SystemExit(f"ASSERT FAIL: outputs 缺少键 {key}")
-PY
+jq -e '
+  .record_count == 2 and
+  (.outputs | has("resolver_adapter_cost_tsv") and has("resolver_build_replay_matrix_tsv") and has("resolver_semantic_distribution_tsv"))
+' "$SUMMARY_JSON" >/dev/null || {
+	printf 'ASSERT FAIL: summary.json 校验失败\n' >&2
+	cat "$SUMMARY_JSON" >&2
+	exit 1
+}
 
 printf 'PASS: resolver capability report smoke test passed\n'

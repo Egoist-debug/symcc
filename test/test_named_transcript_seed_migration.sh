@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAMED_WRAPPER="$ROOT_DIR/named_experiment/run_named_afl_symcc.sh"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-named-transcript-migration.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -30,35 +29,11 @@ LOG_FILE="$WORKDIR/filter-seeds.log"
 mkdir -p "$SOURCE_DIR" "$RESPONSE_DIR"
 printf '\x00' >"$RESPONSE_DIR/id_000000_dummy"
 
-python3 - "$SOURCE_DIR/legacy-v0-three-part" <<'PY'
-from pathlib import Path
-import struct
-import sys
-
-output = Path(sys.argv[1])
-magic = b"DST1"
-response_count = 1
-version = 0
-client_query = b"\x12\x34\x00\x01"
-response = b"\xaa\xbb\xcc"
-post_check = b"\xde\xad"
-
-payload = bytearray()
-payload += magic
-payload += bytes([response_count])
-payload += bytes([version])
-payload += struct.pack("<H", len(client_query))
-payload += struct.pack("<H", len(response))
-payload += client_query
-payload += response
-payload += post_check
-
-output.write_bytes(bytes(payload))
-PY
+# Legacy v0 three-part: "DST1" + count(1) + version(0) + qlen(4=0x0004) + rlen(3=0x0003) + q + r + post_check
+printf 'DST1\x01\x00\x04\x00\x03\x00\x12\x34\x00\x01\xaa\xbb\xcc\xde\xad' >"$SOURCE_DIR/legacy-v0-three-part"
 
 set +e
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$SCENARIO_WORK" \
 	FUZZ_PROFILE=poison-stateful \
 	REGEN_SEEDS=0 \

@@ -17,7 +17,7 @@ LEGACY_BIND9_AFL_TREE="$ROOT_DIR/bind-9.18.46-afl"
 SRC_TREE="${SRC_TREE:-}"
 AFL_TREE="${AFL_TREE:-}"
 UNBOUND_TAG="${UNBOUND_TAG:-}"
-DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
+DNSLABCTL_BIN="${DNSLABCTL_BIN:-$ROOT_DIR/build/linux/x86_64/release/dnslabctl}"
 
 FUZZ_PROFILE="${FUZZ_PROFILE:-legacy-response-tail}"
 SEED_TIMEOUT_SEC="${SEED_TIMEOUT_SEC:-5}"
@@ -41,21 +41,21 @@ usage() {
 		'用法:' \
 		'  unbound_experiment/run_unbound_afl_symcc.sh <命令>' \
 		'' \
-		'兼容转发命令（真实语义统一由 python3 -m tools.dns_diff.cli 持有）:' \
+		'兼容转发命令（真实语义统一由 dnslabctl 持有）:' \
 		'  fetch [--target <目标>]' \
-		'                     转发到 python3 -m tools.dns_diff.cli fetch' \
+		'                     转发到 dnslabctl fetch' \
 		'  dump-cache [--target <目标>] [样本] [输出文件]' \
-		'                     转发到 python3 -m tools.dns_diff.cli dump-cache（默认 target=unbound）' \
+		'                     转发到 dnslabctl dump-cache（默认 target=unbound）' \
 		'  parse-cache <resolver> <dump文件> [输出文件]' \
-		'                     转发到 python3 -m tools.dns_diff.cli parse-cache' \
+		'                     转发到 dnslabctl parse-cache' \
 		'  replay-diff-cache <样本> [输出目录]' \
-		'                     转发到 python3 -m tools.dns_diff.cli replay-diff-cache' \
-		'  follow-diff        转发到 python3 -m tools.dns_diff.cli follow-diff' \
-		'  follow-diff-once   转发到 python3 -m tools.dns_diff.cli follow-diff-once' \
-		'  follow-diff-window 转发到 python3 -m tools.dns_diff.cli follow-diff-window' \
-		'  triage-report      转发到 python3 -m tools.dns_diff.cli triage-report' \
-		'  campaign-report    转发到 python3 -m tools.dns_diff.cli campaign-report' \
-		'  campaign-close     转发到 python3 -m tools.dns_diff.cli campaign-close' \
+		'                     转发到 dnslabctl replay-diff-cache' \
+		'  follow-diff        转发到 dnslabctl follow-diff' \
+		'  follow-diff-once   转发到 dnslabctl follow-diff-once' \
+		'  follow-diff-window 转发到 dnslabctl follow-diff-window' \
+		'  triage-report      转发到 dnslabctl triage-report' \
+		'  campaign-report    转发到 dnslabctl campaign-report' \
+		'  campaign-close     转发到 dnslabctl campaign-close' \
 		'  help               显示帮助' \
 		'' \
 		'已从 shell 移除的厚编排命令:' \
@@ -64,9 +64,9 @@ usage() {
 		'' \
 		'边界说明:' \
 		'  1. shell 仅保留命令路由、环境注入与兼容性 glue，不再持有业务编排。' \
-		'  2. dns-diff 相关逻辑统一以 python3 -m tools.dns_diff.cli 为真入口。' \
+		'  2. dns-diff 相关逻辑统一以 C++ dnslabctl 为真入口。' \
 		'  3. 旧的 seed/build/explore/status 等业务编排已从本 wrapper 移除。' \
-		'  4. triage / report 仅保留在 Python 真入口，不再在 shell wrapper 暴露别名。'
+		'  4. triage / report 仅保留在 dnslabctl 真入口，不再在 shell wrapper 暴露别名。'
 }
 
 log() {
@@ -94,35 +94,10 @@ locked_tag_for() {
 	local resolver="$1"
 
 	[ -f "$RESOLVERS_LOCK_FILE" ] || return 1
-	if [ -x "$DNSLABCTL_BIN" ]; then
-		if "$DNSLABCTL_BIN" lock-resolved-tag \
-			--lock-file "$RESOLVERS_LOCK_FILE" \
-			--resolver "$resolver"
-		then
-			return 0
-		fi
-	fi
-
-	command -v python3 >/dev/null 2>&1 || return 1
-
-	python3 - "$RESOLVERS_LOCK_FILE" "$resolver" <<'PY'
-import json
-import pathlib
-import sys
-
-lock_path = pathlib.Path(sys.argv[1])
-resolver = sys.argv[2]
-payload = json.loads(lock_path.read_text(encoding="utf-8"))
-for entry in payload.get("resolvers", []):
-    if entry.get("resolver") != resolver:
-        continue
-    tag = entry.get("resolved_tag") or entry.get("desired_tag")
-    if not isinstance(tag, str) or not tag:
-        raise SystemExit(1)
-    print(tag)
-    raise SystemExit(0)
-raise SystemExit(1)
-PY
+	[ -x "$DNSLABCTL_BIN" ] || return 1
+	"$DNSLABCTL_BIN" lock-resolved-tag \
+		--lock-file "$RESOLVERS_LOCK_FILE" \
+		--resolver "$resolver"
 }
 
 resolve_subject_tree_defaults() {
@@ -177,13 +152,12 @@ forward_dns_diff_cli() {
 	follow-diff-window|campaign-close)
 		if [ -n "$DNS_DIFF_CLI_TIMEOUT_SEC" ]; then
 			usage >&2
-			die "$subcommand 禁止使用 DNS_DIFF_CLI_TIMEOUT_SEC（shell timeout owner）；请改用 '$subcommand --budget-sec <秒>' 由 Python CLI 持有超时"
+			die "$subcommand 禁止使用 DNS_DIFF_CLI_TIMEOUT_SEC（shell timeout owner）；请改用 '$subcommand --budget-sec <秒>' 由 dnslabctl CLI 持有超时"
 		fi
 		;;
 	esac
 
-	require_cmd python3
-	require_file "$ROOT_DIR/tools/dns_diff/cli.py"
+	require_file "$DNSLABCTL_BIN"
 	if [ "$subcommand" != 'fetch' ]; then
 		load_profile
 		ensure_basic_dirs
@@ -191,8 +165,6 @@ forward_dns_diff_cli() {
 
 	if [ -n "$DNS_DIFF_CLI_TIMEOUT_SEC" ]; then
 		env \
-			PYTHONDONTWRITEBYTECODE=1 \
-			PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 			ROOT_DIR="$ROOT_DIR" \
 			WORK_DIR="$WORK_DIR" \
 			FOLLOW_DIFF_SOURCE_DIR="$FOLLOW_DIFF_SOURCE_DIR" \
@@ -208,13 +180,11 @@ forward_dns_diff_cli() {
 			RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
 			SEED_TIMEOUT_SEC="$SEED_TIMEOUT_SEC" \
 			timeout -k "$DNS_DIFF_CLI_TIMEOUT_GRACE_SEC" "$DNS_DIFF_CLI_TIMEOUT_SEC" \
-			python3 -m tools.dns_diff.cli "$subcommand" "$@"
+			"$DNSLABCTL_BIN" "$subcommand" "$@"
 		return
 	fi
 
 	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 		ROOT_DIR="$ROOT_DIR" \
 		WORK_DIR="$WORK_DIR" \
 		FOLLOW_DIFF_SOURCE_DIR="$FOLLOW_DIFF_SOURCE_DIR" \
@@ -229,11 +199,11 @@ forward_dns_diff_cli() {
 		BIND9_MUTATOR_ADDR="$BIND9_MUTATOR_ADDR" \
 		RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
 		SEED_TIMEOUT_SEC="$SEED_TIMEOUT_SEC" \
-		python3 -m tools.dns_diff.cli "$subcommand" "$@"
+		"$DNSLABCTL_BIN" "$subcommand" "$@"
 }
 
 reject_removed_command() {
-	die "命令 '$1' 已从 thin wrapper 中移除；请迁移到 python3 -m tools.dns_diff.cli 或独立工具层，不再在 shell 中承载厚编排"
+	die "命令 '$1' 已从 thin wrapper 中移除；请迁移到 dnslabctl 或独立工具层，不再在 shell 中承载厚编排"
 }
 
 main() {

@@ -33,20 +33,12 @@ assert_json_field() {
 	local path="$1"
 	local field="$2"
 	local expected="$3"
-	python3 - "$path" "$field" "$expected" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-field = sys.argv[2]
-expected = sys.argv[3]
-actual = payload.get(field)
-if str(actual) != expected:
-    raise SystemExit(
-        f"ASSERT FAIL: JSON 字段 {field}={actual!r} != {expected!r}"
-    )
-PY
+	local actual
+	actual="$(jq -r --arg f "$field" '.[$f] | if . == null then "" else tostring end' "$path")"
+	if [ "$actual" != "$expected" ]; then
+		printf 'ASSERT FAIL: JSON 字段 %s=%s != %s\n' "$field" "$actual" "$expected" >&2
+		exit 1
+	fi
 }
 
 BIND9_SUBJECT_ROOT="$WORKDIR/experiments/subjects/bind9/v9.20.22"
@@ -103,13 +95,7 @@ EOF
 (
 	cd "$ROOT_DIR"
 	"$DNSLABCTL_BIN" export-patch \
-		--workspace-root "$(python3 - "$ROOT_DIR" "$WORKDIR" <<'PY'
-import os
-import pathlib
-import sys
-print(os.path.relpath(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[1]).resolve()))
-PY
-		)" \
+		--workspace-root "$(realpath --relative-to="$ROOT_DIR" "$WORKDIR")" \
 		--resolver bind9 \
 		--purpose cache \
 		>"$WORKDIR/export-patch-bind9.json"
@@ -118,13 +104,7 @@ PY
 (
 	cd "$ROOT_DIR"
 	"$DNSLABCTL_BIN" export-patch \
-		--workspace-root "$(python3 - "$ROOT_DIR" "$WORKDIR" <<'PY'
-import os
-import pathlib
-import sys
-print(os.path.relpath(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[1]).resolve()))
-PY
-)" \
+		--workspace-root "$(realpath --relative-to="$ROOT_DIR" "$WORKDIR")" \
 		--resolver dnsmasq \
 		--purpose cache \
 		>"$WORKDIR/export-patch-dnsmasq.json"

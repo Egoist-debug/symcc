@@ -34,6 +34,34 @@ struct CampaignCloseArtifacts {
   size_t SemanticFrontierEntryCount = 0;
 };
 
+struct FollowDiffStateData {
+  std::optional<std::string> RunId;
+  std::optional<std::string> LastExitReason;
+  std::optional<std::string> LastAttemptTs;
+  std::optional<std::string> LastScanTs;
+  std::optional<std::string> LastQueueEventId;
+  std::optional<std::string> RunningSampleId;
+  std::optional<json::Value::Object> AggregationKey;
+  std::optional<json::Value::Object> BaselineCompareKey;
+  size_t RetryCount = 0;
+  size_t CompletedCount = 0;
+  size_t FailedCount = 0;
+  size_t ScannedCount = 0;
+};
+
+FollowDiffStateData
+loadFollowDiffStateStrict(const std::filesystem::path &StatePath);
+json::Value::Object inspectSemanticFrontierSidecar(
+    const std::filesystem::path &FollowRoot,
+    const std::optional<std::filesystem::path> &WorkDir = std::nullopt);
+std::filesystem::path writeCampaignCloseSummaryWithContext(
+    const std::filesystem::path &WorkDir,
+    const std::filesystem::path &FollowRoot,
+    const json::Value::Object &BaseSummary,
+    const std::string &SecondaryResolver = "unbound");
+
+std::filesystem::path defaultFollowDiffRoot();
+int runFollowDiffLoop();
 FollowDiffRunArtifacts runFollowDiffOnce();
 FollowDiffRunArtifacts
 runFollowDiffWindow(double BudgetSec, bool RetryFailed = false,

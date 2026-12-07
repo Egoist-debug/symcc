@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-case-study.XXXXXX")"
 FOLLOW_ROOT="$WORKDIR/follow_diff"
 EMPTY_ROOT="$WORKDIR/follow_diff_empty"
@@ -10,9 +11,7 @@ TRANSCRIPT_ROOT="$WORKDIR/follow_diff_transcript"
 CAMPAIGN_REPORT_DIR="$WORKDIR/campaign_report"
 EMPTY_REPORT_DIR="$WORKDIR/campaign_report_empty"
 BAD_REPORT_DIR="$WORKDIR/campaign_report_bad"
-TRANSCRIPT_REPORT_DIR="$WORKDIR/campaign_report_transcript"
 TRANSCRIPT_CPP_REPORT_DIR="$WORKDIR/campaign_report_transcript_cpp"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -47,18 +46,7 @@ assert_file_contains() {
 }
 
 run_cli() {
-	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
-		python3 -m tools.dns_diff.cli "$@"
-}
-
-run_cli_python() {
-	env \
-		DNS_DIFF_CLI_BACKEND=python \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
-		python3 -m tools.dns_diff.cli "$@"
+	env ROOT_DIR="$ROOT_DIR" "$DNSLABCTL_BIN" "$@"
 }
 
 assert_case_study_fail_closed() {
@@ -72,954 +60,200 @@ assert_case_study_fail_closed() {
 		exit 1
 	fi
 
-	assert_file_contains "$stderr_path" 'dns-diff: case-study-export 失败: 样本 semantic truth-source 无效:'
+	assert_file_contains "$stderr_path" '样本 semantic truth-source 无效:'
 	for expected in "$@"; do
 		assert_file_contains "$stderr_path" "$expected"
 	done
 	assert_file_not_exists "$report_dir/case_studies/index.tsv"
 }
 
+write_cs_sample() {
+	local root_dir="$1" sid="$2" status="$3" failure_json="$4" oracle_diff="$5" interesting="$6"
+	local t_status="$7" diff_class="$8" astate="$9" soutcome="${10}" primary="${11}" detail="${12}"
+	local rev="${13}" labels_json="${14}" notes_json="${15}" oac="${16}" csc="${17}" mtruth="${18}"
+	local sdir="$root_dir/$sid"
+	mkdir -p "$sdir"
+	jq -n --arg id "$sid" --arg st "$status" --argjson fail "$failure_json" '
+	  {schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id,status:$st,sample_sha1:("sha1-"+$id),sample_size:4,sample_path:("/fixtures/"+$id+".bin")} +
+	  (if $fail == null then {} else {failure:$fail} end)
+	' >"$sdir/sample.meta.json"
+	if [ "$status" = "failed" ]; then
+		jq -n --arg id "$sid" '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id}' >"$sdir/oracle.json"
+	elif [ "$oracle_diff" = "incomplete" ]; then
+		jq -n --arg id "$sid" '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id,"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"missing_summary"}' >"$sdir/oracle.json"
+	else
+		local u_pok=true
+		[ "$oracle_diff" = "true" ] && u_pok=false
+		jq -n --arg id "$sid" --argjson upok "$u_pok" '{
+		  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id,
+		  "bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"ok",
+		  "bind9.parse_ok":true,"unbound.parse_ok":$upok,
+		  "bind9.resolver_fetch_started":true,"unbound.resolver_fetch_started":true,
+		  "bind9.response_accepted":true,"unbound.response_accepted":true,
+		  "bind9.second_query_hit":false,"unbound.second_query_hit":false,
+		  "bind9.cache_entry_created":false,"unbound.cache_entry_created":false,
+		  "bind9.timeout":false,"unbound.timeout":false
+		}' >"$sdir/oracle.json"
+	fi
+	jq -n --arg id "$sid" --argjson intr "$interesting" '{
+	  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id,cache_delta_triggered:$intr,
+	  bind9:{has_cache_diff:$intr,interesting_delta_count:(if $intr then 1 else 0 end),delta_items:(if $intr then [{kind:"added",fields:{resolver:"bind9",qname:($id+".example."),qtype:"A"}}] else [] end)},
+	  unbound:{has_cache_diff:false,interesting_delta_count:0,delta_items:[]}
+	}' >"$sdir/cache_diff.json"
+	jq -n --arg id "$sid" --arg st "$t_status" --arg dc "$diff_class" --arg ast "$astate" \
+	  --arg sem "$soutcome" --arg pri "$primary" --arg det "$detail" --argjson rev "$rev" \
+	  --argjson lbl "$labels_json" --argjson notes "$notes_json" --argjson oac "$oac" --argjson csc "$csc" \
+	  --arg mt "$mtruth" --argjson intr "$interesting" '
+	  {
+	    schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:$id,status:$st,diff_class:$dc,
+	    analysis_state:$ast,exclude_reason:(if $ast == "excluded" then $pri else null end),
+	    semantic_outcome:$sem,failure_taxonomy_version:1,failure_bucket_primary:$pri,failure_bucket_detail:$det,
+	    oracle_audit_candidate:$oac,case_study_candidate:$csc,manual_truth_status:$mt,
+	    filter_labels:$lbl,cluster_key:($st+"|"+$dc+"|"+(if ($lbl|length)>0 then ($lbl|join(",")) else "_" end)+"|fp:iterative->iterative"),
+	    cache_delta_triggered:$intr,interesting_delta_count:(if $intr then 1 else 0 end),needs_manual_review:$rev,notes:$notes
+	  }
+	' >"$sdir/triage.json"
+	printf '\x01\x02\x03\x04' >"$sdir/sample.bin"
+	printf '===== bind9.after =====\nORACLE_SUMMARY sample=%s parse_ok=1\n' "$sid" >"$sdir/bind9.stderr"
+	printf '===== unbound.after =====\nORACLE_SUMMARY sample=%s parse_ok=1\n' "$sid" >"$sdir/unbound.stderr"
+	for r in bind9 unbound; do
+		printf 'before\n' >"$sdir/$r.before.cache.txt"
+		printf 'after\n' >"$sdir/$r.after.cache.txt"
+	done
+}
+
 write_main_fixture_root() {
-	python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-follow_root = pathlib.Path(sys.argv[1])
-follow_root.mkdir(parents=True, exist_ok=True)
-
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def write_text(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-
-
-def shared_meta(sample_id: str) -> dict:
-    return {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": sample_id,
-    }
-
-
-def sample_meta(sample_id: str, *, status: str = "completed", failure=None) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "status": status,
-            "sample_sha1": f"sha1-{sample_id}",
-            "sample_size": 4,
-            "sample_path": f"/fixtures/{sample_id}.bin",
-        }
-    )
-    if failure is not None:
-        payload["failure"] = failure
-    return payload
-
-
-def oracle_payload(sample_id: str, *, oracle_diff: bool) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": False if oracle_diff else True,
-            "bind9.resolver_fetch_started": True,
-            "unbound.resolver_fetch_started": True,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        }
-    )
-    return payload
-
-
-def oracle_parse_incomplete_payload(sample_id: str) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "missing_summary",
-        }
-    )
-    return payload
-
-
-def cache_diff_payload(sample_id: str, *, interesting: bool) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "cache_delta_triggered": interesting,
-            "bind9": {
-                "has_cache_diff": interesting,
-                "interesting_delta_count": 1 if interesting else 0,
-                "delta_items": [
-                    {
-                        "kind": "added",
-                        "fields": {
-                            "resolver": "bind9",
-                            "qname": f"{sample_id}.example.",
-                            "qtype": "A",
-                        },
-                    }
-                ]
-                if interesting
-                else [],
-            },
-            "unbound": {
-                "has_cache_diff": False,
-                "interesting_delta_count": 0,
-                "delta_items": [],
-            },
-        }
-    )
-    return payload
-
-
-def triage_payload(
-    sample_id: str,
-    *,
-    status: str,
-    diff_class: str,
-    analysis_state: str,
-    semantic_outcome: str,
-    failure_bucket_primary: str,
-    failure_bucket_detail: str,
-    needs_manual_review: bool,
-    filter_labels,
-    notes,
-    cache_delta_triggered: bool,
-    interesting_delta_count: int,
-    oracle_audit_candidate: bool,
-    case_study_candidate: bool,
-    manual_truth_status: str,
-) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "status": status,
-            "diff_class": diff_class,
-            "analysis_state": analysis_state,
-            "exclude_reason": failure_bucket_primary if analysis_state == "excluded" else None,
-            "semantic_outcome": semantic_outcome,
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": failure_bucket_primary,
-            "failure_bucket_detail": failure_bucket_detail,
-            "oracle_audit_candidate": oracle_audit_candidate,
-            "case_study_candidate": case_study_candidate,
-            "manual_truth_status": manual_truth_status,
-            "filter_labels": filter_labels,
-            "cluster_key": f"{status}|{diff_class}|{','.join(filter_labels) or '_'}|fp:iterative->iterative",
-            "cache_delta_triggered": cache_delta_triggered,
-            "interesting_delta_count": interesting_delta_count,
-            "needs_manual_review": needs_manual_review,
-            "notes": notes,
-        }
-    )
-    return payload
-
-
-def write_sample(
-    sample_id: str,
-    *,
-    triage: dict,
-    sample_meta_payload: dict,
-    oracle: dict,
-    cache_diff: dict,
-) -> None:
-    sample_dir = follow_root / sample_id
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    write_json(sample_dir / "sample.meta.json", sample_meta_payload)
-    write_json(sample_dir / "oracle.json", oracle)
-    write_json(sample_dir / "cache_diff.json", cache_diff)
-    write_json(sample_dir / "triage.json", triage)
-    (sample_dir / "sample.bin").write_bytes(bytes((1, 2, 3, 4)))
-    write_text(
-        sample_dir / "bind9.stderr",
-        f"===== bind9.after =====\nORACLE_SUMMARY sample={sample_id} parse_ok=1\n",
-    )
-    write_text(
-        sample_dir / "unbound.stderr",
-        f"===== unbound.after =====\nORACLE_SUMMARY sample={sample_id} parse_ok=1\n",
-    )
-    for resolver in ("bind9", "unbound"):
-        write_text(sample_dir / f"{resolver}.before.cache.txt", "before\n")
-        write_text(sample_dir / f"{resolver}.after.cache.txt", "after\n")
-
-
-write_sample(
-    "sample-001",
-    triage=triage_payload(
-        "sample-001",
-        status="completed_oracle_diff",
-        diff_class="oracle_and_cache_diff",
-        analysis_state="included",
-        semantic_outcome="oracle_and_cache_diff",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="oracle_and_cache_diff",
-        needs_manual_review=True,
-        filter_labels=["oracle_diff", "cache_diff_present", "cache_delta_review"],
-        notes=["oracle 与 cache 差异同时命中"],
-        cache_delta_triggered=True,
-        interesting_delta_count=1,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-001"),
-    oracle=oracle_payload("sample-001", oracle_diff=True),
-    cache_diff=cache_diff_payload("sample-001", interesting=True),
-)
-write_sample(
-    "sample-002",
-    triage=triage_payload(
-        "sample-002",
-        status="completed_oracle_diff",
-        diff_class="oracle_diff",
-        analysis_state="included",
-        semantic_outcome="oracle_diff",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="oracle_diff",
-        needs_manual_review=True,
-        filter_labels=["oracle_diff"],
-        notes=["oracle parse_ok 字段不一致"],
-        cache_delta_triggered=False,
-        interesting_delta_count=0,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-002"),
-    oracle=oracle_payload("sample-002", oracle_diff=True),
-    cache_diff=cache_diff_payload("sample-002", interesting=False),
-)
-write_sample(
-    "sample-003",
-    triage=triage_payload(
-        "sample-003",
-        status="completed_oracle_diff",
-        diff_class="oracle_diff",
-        analysis_state="included",
-        semantic_outcome="oracle_diff",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="oracle_diff",
-        needs_manual_review=True,
-        filter_labels=["oracle_diff"],
-        notes=["oracle parse_ok 字段不一致"],
-        cache_delta_triggered=False,
-        interesting_delta_count=0,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-003"),
-    oracle=oracle_payload("sample-003", oracle_diff=True),
-    cache_diff=cache_diff_payload("sample-003", interesting=False),
-)
-write_sample(
-    "sample-004",
-    triage=triage_payload(
-        "sample-004",
-        status="completed_oracle_diff",
-        diff_class="oracle_and_cache_diff",
-        analysis_state="included",
-        semantic_outcome="oracle_and_cache_diff",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="oracle_and_cache_diff",
-        needs_manual_review=True,
-        filter_labels=["oracle_diff", "cache_diff_present", "cache_delta_review"],
-        notes=["oracle 与 cache 差异同时命中"],
-        cache_delta_triggered=True,
-        interesting_delta_count=1,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-004"),
-    oracle=oracle_payload("sample-004", oracle_diff=True),
-    cache_diff=cache_diff_payload("sample-004", interesting=True),
-)
-write_sample(
-    "sample-005",
-    triage=triage_payload(
-        "sample-005",
-        status="completed_cache_changed_needs_review",
-        diff_class="cache_diff_interesting",
-        analysis_state="included",
-        semantic_outcome="cache_diff_interesting",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="cache_diff_interesting",
-        needs_manual_review=True,
-        filter_labels=["cache_diff_present", "cache_delta_review"],
-        notes=["cache interesting delta 命中"],
-        cache_delta_triggered=True,
-        interesting_delta_count=1,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-005"),
-    oracle=oracle_payload("sample-005", oracle_diff=False),
-    cache_diff=cache_diff_payload("sample-005", interesting=True),
-)
-write_sample(
-    "sample-006",
-    triage=triage_payload(
-        "sample-006",
-        status="completed_cache_changed_needs_review",
-        diff_class="cache_diff_interesting",
-        analysis_state="included",
-        semantic_outcome="cache_diff_interesting",
-        failure_bucket_primary="semantic_diff",
-        failure_bucket_detail="cache_diff_interesting",
-        needs_manual_review=True,
-        filter_labels=["cache_diff_present", "cache_delta_review"],
-        notes=["cache interesting delta 命中"],
-        cache_delta_triggered=True,
-        interesting_delta_count=1,
-        oracle_audit_candidate=True,
-        case_study_candidate=True,
-        manual_truth_status="not_started",
-    ),
-    sample_meta_payload=sample_meta("sample-006"),
-    oracle=oracle_payload("sample-006", oracle_diff=False),
-    cache_diff=cache_diff_payload("sample-006", interesting=True),
-)
-write_sample(
-    "sample-007",
-    triage=triage_payload(
-        "sample-007",
-        status="completed_no_diff",
-        diff_class="no_diff",
-        analysis_state="included",
-        semantic_outcome="no_diff",
-        failure_bucket_primary="valid_negative",
-        failure_bucket_detail="no_diff",
-        needs_manual_review=False,
-        filter_labels=[],
-        notes=["无结构化差异"],
-        cache_delta_triggered=False,
-        interesting_delta_count=0,
-        oracle_audit_candidate=False,
-        case_study_candidate=False,
-        manual_truth_status="not_applicable",
-    ),
-    sample_meta_payload=sample_meta("sample-007"),
-    oracle=oracle_payload("sample-007", oracle_diff=False),
-    cache_diff=cache_diff_payload("sample-007", interesting=False),
-)
-write_sample(
-    "failed_replay",
-    triage=triage_payload(
-        "failed_replay",
-        status="failed_replay",
-        diff_class="replay_incomplete",
-        analysis_state="excluded",
-        semantic_outcome="replay_missing_artifact",
-        failure_bucket_primary="infra_artifact_failure",
-        failure_bucket_detail="replay_missing_artifact",
-        needs_manual_review=True,
-        filter_labels=["oracle_missing", "replay_missing_artifact"],
-        notes=["oracle.json 缺失，作为 replay 缺件失败"],
-        cache_delta_triggered=False,
-        interesting_delta_count=0,
-        oracle_audit_candidate=False,
-        case_study_candidate=False,
-        manual_truth_status="not_applicable",
-    ),
-    sample_meta_payload=sample_meta(
-        "failed_replay",
-        status="failed",
-        failure={
-            "kind": "replay_error",
-            "reason": "missing_artifact",
-            "message": "oracle 缺失",
-            "artifact_path": "oracle.json",
-        },
-    ),
-    oracle=shared_meta("failed_replay"),
-    cache_diff=cache_diff_payload("failed_replay", interesting=False),
-)
-write_sample(
-    "failed_parse",
-    triage=triage_payload(
-        "failed_parse",
-        status="failed_parse",
-        diff_class="oracle_parse_incomplete",
-        analysis_state="unknown",
-        semantic_outcome="oracle_parse_incomplete",
-        failure_bucket_primary="input_parse_failure",
-        failure_bucket_detail="oracle_parse_incomplete",
-        needs_manual_review=True,
-        filter_labels=["oracle_parse_incomplete"],
-        notes=["oracle parse 不完整"],
-        cache_delta_triggered=False,
-        interesting_delta_count=0,
-        oracle_audit_candidate=False,
-        case_study_candidate=False,
-        manual_truth_status="not_applicable",
-    ),
-    sample_meta_payload=sample_meta("failed_parse"),
-    oracle=oracle_parse_incomplete_payload("failed_parse"),
-    cache_diff=cache_diff_payload("failed_parse", interesting=False),
-)
-PY
+	mkdir -p "$FOLLOW_ROOT"
+	write_cs_sample "$FOLLOW_ROOT" "sample-001" "completed" null true true "completed_oracle_diff" "oracle_and_cache_diff" "included" "oracle_and_cache_diff" "semantic_diff" "oracle_and_cache_diff" true '["oracle_diff","cache_diff_present","cache_delta_review"]' '["oracle 与 cache 差异同时命中"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-002" "completed" null true false "completed_oracle_diff" "oracle_diff" "included" "oracle_diff" "semantic_diff" "oracle_diff" true '["oracle_diff"]' '["oracle parse_ok 字段不一致"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-003" "completed" null true false "completed_oracle_diff" "oracle_diff" "included" "oracle_diff" "semantic_diff" "oracle_diff" true '["oracle_diff"]' '["oracle parse_ok 字段不一致"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-004" "completed" null true true "completed_oracle_diff" "oracle_and_cache_diff" "included" "oracle_and_cache_diff" "semantic_diff" "oracle_and_cache_diff" true '["oracle_diff","cache_diff_present","cache_delta_review"]' '["oracle 与 cache 差异同时命中"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-005" "completed" null false true "completed_cache_changed_needs_review" "cache_diff_interesting" "included" "cache_diff_interesting" "semantic_diff" "cache_diff_interesting" true '["cache_diff_present","cache_delta_review"]' '["cache interesting delta 命中"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-006" "completed" null false true "completed_cache_changed_needs_review" "cache_diff_interesting" "included" "cache_diff_interesting" "semantic_diff" "cache_diff_interesting" true '["cache_diff_present","cache_delta_review"]' '["cache interesting delta 命中"]' true true "not_started"
+	write_cs_sample "$FOLLOW_ROOT" "sample-007" "completed" null false false "completed_no_diff" "no_diff" "included" "no_diff" "valid_negative" "no_diff" false '[]' '["无结构化差异"]' false false "not_applicable"
+	write_cs_sample "$FOLLOW_ROOT" "failed_replay" "failed" '{"kind":"replay_error","reason":"missing_artifact","message":"oracle 缺失","artifact_path":"oracle.json"}' false false "failed_replay" "replay_incomplete" "excluded" "replay_missing_artifact" "infra_artifact_failure" "replay_missing_artifact" true '["oracle_missing","replay_missing_artifact"]' '["oracle.json 缺失，作为 replay 缺件失败"]' false false "not_applicable"
+	write_cs_sample "$FOLLOW_ROOT" "failed_parse" "completed" null incomplete false "failed_parse" "oracle_parse_incomplete" "unknown" "oracle_parse_incomplete" "input_parse_failure" "oracle_parse_incomplete" true '["oracle_parse_incomplete"]' '["oracle parse 不完整"]' false false "not_applicable"
 }
 
 write_empty_fixture_root() {
-	python3 - "$EMPTY_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-empty_root = pathlib.Path(sys.argv[1])
-empty_root.mkdir(parents=True, exist_ok=True)
-
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def write_text(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-
-
-samples = {
-    "failed_only": {
-        "sample.meta.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "failed_only",
-            "status": "failed",
-        },
-        "oracle.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "failed_only",
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "missing_summary",
-        },
-        "cache_diff.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "failed_only",
-            "cache_delta_triggered": False,
-            "bind9": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-            "unbound": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-        },
-        "triage.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "failed_only",
-            "status": "failed_parse",
-            "diff_class": "oracle_parse_incomplete",
-            "analysis_state": "unknown",
-            "exclude_reason": None,
-            "semantic_outcome": "oracle_parse_incomplete",
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": "input_parse_failure",
-            "failure_bucket_detail": "oracle_parse_incomplete",
-            "oracle_audit_candidate": False,
-            "case_study_candidate": False,
-            "manual_truth_status": "not_applicable",
-            "filter_labels": ["oracle_parse_incomplete"],
-            "cluster_key": "failed_parse|oracle_parse_incomplete|oracle_parse_incomplete|fp:iterative->iterative",
-            "cache_delta_triggered": False,
-            "interesting_delta_count": 0,
-            "needs_manual_review": True,
-            "notes": ["oracle parse 不完整"],
-        },
-        "bind9.stderr": "bind9 fail\n",
-        "unbound.stderr": "unbound fail\n",
-    },
-    "no_diff_only": {
-        "sample.meta.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "no_diff_only",
-            "status": "completed",
-        },
-        "oracle.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "no_diff_only",
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": True,
-        },
-        "cache_diff.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "no_diff_only",
-            "cache_delta_triggered": False,
-            "bind9": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-            "unbound": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-        },
-        "triage.json": {
-            "schema_version": 1,
-            "generated_at": "2026-03-24T00:00:00Z",
-            "sample_id": "no_diff_only",
-            "status": "completed_no_diff",
-            "diff_class": "no_diff",
-            "analysis_state": "included",
-            "exclude_reason": None,
-            "semantic_outcome": "no_diff",
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": "valid_negative",
-            "failure_bucket_detail": "no_diff",
-            "oracle_audit_candidate": False,
-            "case_study_candidate": False,
-            "manual_truth_status": "not_applicable",
-            "filter_labels": [],
-            "cluster_key": "completed_no_diff|no_diff|_|fp:iterative->iterative",
-            "cache_delta_triggered": False,
-            "interesting_delta_count": 0,
-            "needs_manual_review": False,
-            "notes": ["无结构化差异"],
-        },
-        "bind9.stderr": "bind9 ok\n",
-        "unbound.stderr": "unbound ok\n",
-    },
-}
-
-for sample_id, files in samples.items():
-    sample_dir = empty_root / sample_id
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    (sample_dir / "sample.bin").write_bytes(b"\x00\x01")
-    for filename, payload in files.items():
-        path = sample_dir / filename
-        if filename.endswith(".json"):
-            write_json(path, payload)
-        else:
-            write_text(path, payload)
-PY
+	mkdir -p "$EMPTY_ROOT"
+	write_cs_sample "$EMPTY_ROOT" "failed_only" "failed" null incomplete false "failed_parse" "oracle_parse_incomplete" "unknown" "oracle_parse_incomplete" "input_parse_failure" "oracle_parse_incomplete" true '["oracle_parse_incomplete"]' '["oracle parse 不完整"]' false false "not_applicable"
+	write_cs_sample "$EMPTY_ROOT" "no_diff_only" "completed" null false false "completed_no_diff" "no_diff" "included" "no_diff" "valid_negative" "no_diff" false '[]' '["无结构化差异"]' false false "not_applicable"
 }
 
 write_bad_fixture_root() {
-	python3 - "$BAD_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-sample_dir = root / "sample-bad-oracle"
-sample_dir.mkdir(parents=True, exist_ok=True)
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-write_json(
-    sample_dir / "sample.meta.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-bad-oracle",
-        "status": "completed",
-    },
-)
-write_json(
-    sample_dir / "triage.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-bad-oracle",
-        "status": "completed_oracle_diff",
-        "diff_class": "oracle_diff",
-        "analysis_state": "included",
-        "exclude_reason": None,
-        "semantic_outcome": "oracle_diff",
-        "failure_taxonomy_version": 1,
-        "failure_bucket_primary": "semantic_diff",
-        "failure_bucket_detail": "oracle_diff",
-        "oracle_audit_candidate": True,
-        "case_study_candidate": True,
-        "manual_truth_status": "not_started",
-        "filter_labels": ["oracle_diff"],
-        "cluster_key": "completed_oracle_diff|oracle_diff|oracle_diff|fp:iterative->iterative",
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-        "needs_manual_review": True,
-        "notes": ["bad oracle fixture"],
-    },
-)
-(sample_dir / "oracle.json").write_text("{broken", encoding="utf-8")
-write_json(
-    sample_dir / "cache_diff.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-bad-oracle",
-        "cache_delta_triggered": False,
-        "bind9": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-        "unbound": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-    },
-)
-(sample_dir / "sample.bin").write_bytes(bytes((1, 2, 3, 4)))
-(sample_dir / "bind9.stderr").write_text("bind9 stderr\n", encoding="utf-8")
-(sample_dir / "unbound.stderr").write_text("unbound stderr\n", encoding="utf-8")
-PY
+	mkdir -p "$BAD_ROOT"
+	write_cs_sample "$BAD_ROOT" "sample-bad-oracle" "completed" null false false "completed_oracle_diff" "oracle_diff" "included" "oracle_diff" "semantic_diff" "oracle_diff" true '["oracle_diff"]' '["bad oracle fixture"]' true true "not_started"
+	printf '{broken' >"$BAD_ROOT/sample-bad-oracle/oracle.json"
 }
 
 write_transcript_fixture_root() {
-	python3 - "$TRANSCRIPT_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-transcript_root = pathlib.Path(sys.argv[1])
-transcript_root.mkdir(parents=True, exist_ok=True)
-sample_dir = transcript_root / "sample-transcript"
-sample_dir.mkdir(parents=True, exist_ok=True)
-
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-write_json(
-    sample_dir / "sample.meta.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-transcript",
-        "status": "completed",
-        "sample_sha1": "sha1-sample-transcript",
-        "sample_size": 11,
-        "sample_path": "/fixtures/sample-transcript.bin",
-    },
-)
-write_json(
-    sample_dir / "oracle.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-transcript",
-        "bind9.stderr_parse_status": "ok",
-        "unbound.stderr_parse_status": "ok",
-        "bind9.parse_ok": True,
-        "unbound.parse_ok": False,
-        "bind9.resolver_fetch_started": True,
-        "unbound.resolver_fetch_started": True,
-        "bind9.response_accepted": True,
-        "unbound.response_accepted": True,
-        "bind9.second_query_hit": False,
-        "unbound.second_query_hit": False,
-        "bind9.cache_entry_created": False,
-        "unbound.cache_entry_created": False,
-        "bind9.timeout": False,
-        "unbound.timeout": False,
-    },
-)
-write_json(
-    sample_dir / "cache_diff.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-transcript",
-        "cache_delta_triggered": False,
-        "bind9": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-        "unbound": {"has_cache_diff": False, "interesting_delta_count": 0, "delta_items": []},
-    },
-)
-write_json(
-    sample_dir / "triage.json",
-    {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": "sample-transcript",
-        "status": "completed_oracle_diff",
-        "diff_class": "oracle_diff",
-        "analysis_state": "included",
-        "exclude_reason": None,
-        "semantic_outcome": "oracle_diff",
-        "failure_taxonomy_version": 1,
-        "failure_bucket_primary": "semantic_diff",
-        "failure_bucket_detail": "oracle_diff",
-        "oracle_audit_candidate": True,
-        "case_study_candidate": True,
-        "manual_truth_status": "not_started",
-        "filter_labels": ["oracle_diff"],
-        "cluster_key": "completed_oracle_diff|oracle_diff|oracle_diff|fp:iterative->iterative",
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-        "needs_manual_review": True,
-        "notes": ["transcript fallback"],
-    },
-)
-(sample_dir / "transcript").write_bytes(b"hello-world")
-(sample_dir / "bind9.stderr").write_text("bind9 stderr\n", encoding="utf-8")
-(sample_dir / "unbound.stderr").write_text("unbound stderr\n", encoding="utf-8")
-for resolver in ("bind9", "unbound"):
-    (sample_dir / f"{resolver}.before.cache.txt").write_text("before\n", encoding="utf-8")
-    (sample_dir / f"{resolver}.after.cache.txt").write_text("after\n", encoding="utf-8")
-PY
+	mkdir -p "$TRANSCRIPT_ROOT"
+	write_cs_sample "$TRANSCRIPT_ROOT" "sample-transcript" "completed" null true false "completed_oracle_diff" "oracle_diff" "included" "oracle_diff" "semantic_diff" "oracle_diff" true '["oracle_diff"]' '["transcript fallback"]' true true "not_started"
+	rm -f "$TRANSCRIPT_ROOT/sample-transcript/sample.bin"
+	printf 'hello-world' >"$TRANSCRIPT_ROOT/sample-transcript/transcript"
 }
 
 assert_case_study_contract() {
-	python3 - "$FOLLOW_ROOT" "$CAMPAIGN_REPORT_DIR" <<'PY'
-import csv
-import json
-import pathlib
-import sys
+	local follow_real report_real case_dir index_path expected_hdr actual_hdr
+	follow_real="$(cd "$FOLLOW_ROOT" && pwd -P)"
+	report_real="$(cd "$CAMPAIGN_REPORT_DIR" && pwd -P)"
+	case_dir="$report_real/case_studies"
+	index_path="$case_dir/index.tsv"
+	expected_hdr=$'sample_id\tsemantic_outcome\tselection_reason\tcase_study_path'
+	actual_hdr="$(head -n 1 "$index_path")"
+	[ "$actual_hdr" = "$expected_hdr" ] || { printf 'ASSERT FAIL: index.tsv 表头不匹配\n' >&2; exit 1; }
 
-follow_root = pathlib.Path(sys.argv[1]).resolve()
-campaign_report_dir = pathlib.Path(sys.argv[2]).resolve()
-case_dir = campaign_report_dir / "case_studies"
-index_path = case_dir / "index.tsv"
+	local actual_order expected_order
+	actual_order="$(awk -F'\t' 'NR>1 {print $1}' "$index_path")"
+	expected_order="$(printf 'sample-001\nsample-002\nsample-003\nsample-004\nsample-005')"
+	[ "$actual_order" = "$expected_order" ] || { printf 'ASSERT FAIL: index.tsv 顺序异常\n' >&2; exit 1; }
 
-expected_columns = [
-    "sample_id",
-    "semantic_outcome",
-    "selection_reason",
-    "case_study_path",
-]
-expected_order = [
-    "sample-001",
-    "sample-002",
-    "sample-003",
-    "sample-004",
-    "sample-005",
-]
+	local row_idx=0 sid outcome reason cs_path
+	while IFS=$'\t' read -r sid outcome reason cs_path; do
+		row_idx=$((row_idx + 1))
+		[ "$row_idx" -eq 1 ] && continue
+		local sdir="$follow_real/$sid"
+		local expected_cs="$case_dir/$sid.json"
+		local cs_real
+		cs_real="$(cd "$(dirname "$cs_path")" && pwd -P)/$(basename "$cs_path")"
+		[ "$cs_real" = "$expected_cs" ] || { printf 'ASSERT FAIL: %s case_study_path 不匹配\n' "$sid" >&2; exit 1; }
+		jq -e --arg id "$sid" --arg rsn "$reason" --arg out "$outcome" --arg sd "$sdir" '
+		  has("sample_id") and has("selection_reason") and has("replay_command") and has("raw_evidence") and
+		  has("automated_summary") and has("manual_truth") and has("claim_scope") and has("limitations") and
+		  .sample_id == $id and .selection_reason == $rsn and
+		  (.replay_command | type == "string" and length > 0) and
+		  (if $id == "sample-005" then (.selection_reason | contains("次优先级")) else (.selection_reason | contains("高优先级")) end) and
+		  (.raw_evidence.paths | keys | sort) == [
+		    "bind9_after_cache_path","bind9_before_cache_path","bind9_stderr_path","cache_diff_path","oracle_path",
+		    "sample_bin_path","sample_meta_path","triage_path","unbound_after_cache_path","unbound_before_cache_path","unbound_stderr_path"
+		  ] and
+		  .raw_evidence.paths.sample_meta_path == ($sd + "/sample.meta.json") and
+		  .raw_evidence.paths.oracle_path == ($sd + "/oracle.json") and
+		  .raw_evidence.paths.cache_diff_path == ($sd + "/cache_diff.json") and
+		  .raw_evidence.paths.triage_path == ($sd + "/triage.json") and
+		  .raw_evidence.paths.sample_bin_path == ($sd + "/sample.bin") and
+		  .raw_evidence.paths.bind9_stderr_path == ($sd + "/bind9.stderr") and
+		  .raw_evidence.paths.unbound_stderr_path == ($sd + "/unbound.stderr") and
+		  .raw_evidence.paths.bind9_before_cache_path == ($sd + "/bind9.before.cache.txt") and
+		  .raw_evidence.paths.bind9_after_cache_path == ($sd + "/bind9.after.cache.txt") and
+		  .raw_evidence.paths.unbound_before_cache_path == ($sd + "/unbound.before.cache.txt") and
+		  .raw_evidence.paths.unbound_after_cache_path == ($sd + "/unbound.after.cache.txt") and
+		  .raw_evidence.triage.analysis_state == "included" and
+		  .raw_evidence.triage.semantic_outcome == $out and
+		  .raw_evidence.sample_bin.exists == true and
+		  .raw_evidence.sample_bin.size == 4 and
+		  .raw_evidence.stderr.bind9.exists == true and
+		  .raw_evidence.stderr.unbound.exists == true and
+		  .automated_summary.semantic_outcome == $out and
+		  (.automated_summary.summary_text | type == "string" and length > 0) and
+		  (.automated_summary.filter_labels | type == "array") and
+		  (.automated_summary.notes | type == "array") and
+		  .manual_truth == {status:"not_started",reviewer_primary:"",reviewer_secondary:"",adjudicator:"",judgment:"",notes:"",decided_at:""} and
+		  (.claim_scope | type == "array" and length > 0) and
+		  (.limitations | type == "array" and length > 0)
+		' "$expected_cs" >/dev/null || {
+			printf 'ASSERT FAIL: %s.json 契约校验失败\n' "$sid" >&2
+			cat "$expected_cs" >&2
+			exit 1
+		}
+		jq -e '(has("manual_truth") | not) and .manual_truth_status == "not_started"' "$sdir/triage.json" >/dev/null || {
+			printf 'ASSERT FAIL: %s triage.json 被异常改写\n' "$sid" >&2
+			exit 1
+		}
+	done <"$index_path"
 
-with index_path.open(encoding="utf-8", newline="") as handle:
-    reader = csv.DictReader(handle, delimiter="\t")
-    if reader.fieldnames != expected_columns:
-        raise SystemExit(
-            "ASSERT FAIL: case_studies/index.tsv 列顺序不符合预期:\n"
-            f"actual={reader.fieldnames!r}\nexpected={expected_columns!r}"
-        )
-    rows = list(reader)
-
-actual_order = [row["sample_id"] for row in rows]
-if actual_order != expected_order:
-    raise SystemExit(
-        f"ASSERT FAIL: case_studies/index.tsv 顺序异常: actual={actual_order!r} expected={expected_order!r}"
-    )
-
-if len(rows) != 5:
-    raise SystemExit(f"ASSERT FAIL: case_studies/index.tsv 应仅导出 5 行，实际 {len(rows)}")
-
-disallowed = {"failed_replay", "failed_parse", "sample-006", "sample-007"}
-if disallowed & set(actual_order):
-    raise SystemExit(
-        f"ASSERT FAIL: 不应导出的样本进入 index.tsv: {sorted(disallowed & set(actual_order))!r}"
-    )
-
-expected_manual_truth = {
-    "status": "not_started",
-    "reviewer_primary": "",
-    "reviewer_secondary": "",
-    "adjudicator": "",
-    "judgment": "",
-    "notes": "",
-    "decided_at": "",
-}
-expected_path_suffix = {
-    "sample_meta_path": "sample.meta.json",
-    "oracle_path": "oracle.json",
-    "cache_diff_path": "cache_diff.json",
-    "triage_path": "triage.json",
-    "sample_bin_path": "sample.bin",
-    "bind9_stderr_path": "bind9.stderr",
-    "unbound_stderr_path": "unbound.stderr",
-    "bind9_before_cache_path": "bind9.before.cache.txt",
-    "bind9_after_cache_path": "bind9.after.cache.txt",
-    "unbound_before_cache_path": "unbound.before.cache.txt",
-    "unbound_after_cache_path": "unbound.after.cache.txt",
-}
-
-for row in rows:
-    sample_id = row["sample_id"]
-    sample_dir = (follow_root / sample_id).resolve()
-    case_path = pathlib.Path(row["case_study_path"]).resolve()
-    expected_case_path = (case_dir / f"{sample_id}.json").resolve()
-    if case_path != expected_case_path:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.case_study_path={case_path!s} != {expected_case_path!s}"
-        )
-
-    payload = json.loads(expected_case_path.read_text(encoding="utf-8"))
-    required_keys = {
-        "sample_id",
-        "selection_reason",
-        "replay_command",
-        "raw_evidence",
-        "automated_summary",
-        "manual_truth",
-        "claim_scope",
-        "limitations",
-    }
-    if not required_keys.issubset(payload.keys()):
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.json 缺少必需字段: {sorted(required_keys - set(payload.keys()))!r}"
-        )
-
-    if payload["sample_id"] != sample_id:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.json sample_id={payload['sample_id']!r}"
-        )
-    if payload["selection_reason"] != row["selection_reason"]:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.selection_reason 与 index.tsv 不一致"
-        )
-    if not isinstance(payload.get("replay_command"), str) or not payload["replay_command"]:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.replay_command 应为非空字符串")
-    if sample_id == "sample-005":
-        if "次优先级" not in payload["selection_reason"]:
-            raise SystemExit(f"ASSERT FAIL: {sample_id} 应为次优先级选择理由")
-    else:
-        if "高优先级" not in payload["selection_reason"]:
-            raise SystemExit(f"ASSERT FAIL: {sample_id} 应为高优先级选择理由")
-
-    raw_evidence = payload["raw_evidence"]
-    paths = raw_evidence.get("paths")
-    if not isinstance(paths, dict):
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.raw_evidence.paths 应为对象")
-    if set(paths.keys()) != set(expected_path_suffix.keys()):
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.raw_evidence.paths keys={set(paths.keys())!r}"
-        )
-
-    for field, filename in expected_path_suffix.items():
-        actual = pathlib.Path(paths[field]).resolve()
-        expected = (sample_dir / filename).resolve()
-        if actual != expected:
-            raise SystemExit(
-                f"ASSERT FAIL: {sample_id}.{field}={actual!s} != {expected!s}"
-            )
-        try:
-            actual.relative_to(sample_dir)
-        except ValueError as exc:
-            raise SystemExit(
-                f"ASSERT FAIL: {sample_id}.{field} 越出 sample_dir 边界: {actual!s}"
-            ) from exc
-
-    if raw_evidence["triage"].get("analysis_state") != "included":
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.raw_evidence.triage.analysis_state 应为 included")
-    if raw_evidence["triage"].get("semantic_outcome") != row["semantic_outcome"]:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.raw_evidence.triage.semantic_outcome 不匹配"
-        )
-    if raw_evidence["sample_bin"].get("exists") is not True:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.raw_evidence.sample_bin.exists 应为 true")
-    if raw_evidence["sample_bin"].get("size") != 4:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.raw_evidence.sample_bin.size 应为 4")
-    if raw_evidence["stderr"]["bind9"].get("exists") is not True:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.bind9 stderr 应存在")
-    if raw_evidence["stderr"]["unbound"].get("exists") is not True:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.unbound stderr 应存在")
-
-    automated_summary = payload["automated_summary"]
-    if automated_summary.get("semantic_outcome") != row["semantic_outcome"]:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.automated_summary.semantic_outcome 不匹配"
-        )
-    if not isinstance(automated_summary.get("summary_text"), str) or not automated_summary.get("summary_text"):
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.automated_summary.summary_text 应为非空字符串")
-    if not isinstance(automated_summary.get("filter_labels"), list):
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.automated_summary.filter_labels 应为数组")
-    if not isinstance(automated_summary.get("notes"), list):
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.automated_summary.notes 应为数组")
-
-    if payload["manual_truth"] != expected_manual_truth:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.manual_truth={payload['manual_truth']!r} != {expected_manual_truth!r}"
-        )
-
-    if not isinstance(payload["claim_scope"], list) or not payload["claim_scope"]:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.claim_scope 应为非空数组")
-    if not isinstance(payload["limitations"], list) or not payload["limitations"]:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.limitations 应为非空数组")
-
-    triage_after = json.loads((sample_dir / "triage.json").read_text(encoding="utf-8"))
-    if "manual_truth" in triage_after:
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.triage.json 不应被回写 manual_truth scaffold")
-    if triage_after.get("manual_truth_status") != "not_started":
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.manual_truth_status 被错误改写: {triage_after.get('manual_truth_status')!r}"
-        )
-
-for sample_id in ("failed_replay", "failed_parse", "sample-006", "sample-007"):
-    case_path = case_dir / f"{sample_id}.json"
-    if case_path.exists():
-        raise SystemExit(f"ASSERT FAIL: 不应生成 {case_path}")
-PY
+	for sid in failed_replay failed_parse sample-006 sample-007; do
+		assert_file_not_exists "$case_dir/$sid.json"
+	done
 }
 
 assert_empty_export_contract() {
-	python3 - "$EMPTY_REPORT_DIR" <<'PY'
-import pathlib
-import sys
-
-empty_report_dir = pathlib.Path(sys.argv[1]).resolve()
-case_dir = empty_report_dir / "case_studies"
-index_path = case_dir / "index.tsv"
-
-lines = index_path.read_text(encoding="utf-8").splitlines()
-expected_header = "sample_id\tsemantic_outcome\tselection_reason\tcase_study_path"
-if lines != [expected_header]:
-    raise SystemExit(
-        f"ASSERT FAIL: 空 case_study index 只能包含表头: actual={lines!r} expected={[expected_header]!r}"
-    )
-
-json_files = sorted(path.name for path in case_dir.glob("*.json"))
-if json_files:
-    raise SystemExit(
-        f"ASSERT FAIL: 空 case-study-export 不应生成 JSON 产物，实际 {json_files!r}"
-    )
-PY
+	local case_dir="$EMPTY_REPORT_DIR/case_studies"
+	[ "$(wc -l <"$case_dir/index.tsv")" -eq 1 ]
+	[ "$(head -n 1 "$case_dir/index.tsv")" = $'sample_id\tsemantic_outcome\tselection_reason\tcase_study_path' ]
+	local json_cnt
+	json_cnt="$(find "$case_dir" -maxdepth 1 -name '*.json' | wc -l)"
+	[ "$json_cnt" -eq 0 ]
 }
 
 assert_transcript_export_contract() {
-	python3 - "$TRANSCRIPT_ROOT" "$TRANSCRIPT_REPORT_DIR" <<'PY'
-import csv
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1]).resolve()
-report_dir = pathlib.Path(sys.argv[2]).resolve()
-sample_dir = root / "sample-transcript"
-case_dir = report_dir / "case_studies"
-index_path = case_dir / "index.tsv"
-
-with index_path.open(encoding="utf-8", newline="") as handle:
-    rows = list(csv.DictReader(handle, delimiter="\t"))
-
-if len(rows) != 1 or rows[0]["sample_id"] != "sample-transcript":
-    raise SystemExit(f"ASSERT FAIL: transcript fallback case-study index 异常: {rows!r}")
-
-payload = json.loads((case_dir / "sample-transcript.json").read_text(encoding="utf-8"))
-sample_bin_path = pathlib.Path(payload["raw_evidence"]["paths"]["sample_bin_path"]).resolve()
-expected_sample_path = (sample_dir / "transcript").resolve()
-if sample_bin_path != expected_sample_path:
-    raise SystemExit(
-        f"ASSERT FAIL: transcript fallback sample_bin_path={sample_bin_path!s} != {expected_sample_path!s}"
-    )
-if payload["raw_evidence"]["sample_bin"].get("exists") is not True:
-    raise SystemExit("ASSERT FAIL: transcript fallback sample_bin.exists 应为 true")
-if payload["raw_evidence"]["sample_bin"].get("size") != 11:
-    raise SystemExit("ASSERT FAIL: transcript fallback sample_bin.size 应为 11")
-claim_scope = payload.get("claim_scope") or []
-if not any("transcript" in item for item in claim_scope):
-    raise SystemExit("ASSERT FAIL: transcript fallback claim_scope 应提到 transcript")
-PY
+	local root_real report_real case_dir
+	root_real="$(cd "$TRANSCRIPT_ROOT" && pwd -P)"
+	report_real="$(cd "$TRANSCRIPT_CPP_REPORT_DIR" && pwd -P)"
+	case_dir="$report_real/case_studies"
+	[ "$(awk 'END{print NR-1}' "$case_dir/index.tsv")" -eq 1 ]
+	[ "$(awk -F'\t' 'NR==2{print $1}' "$case_dir/index.tsv")" = "sample-transcript" ]
+	jq -e --arg exp "$root_real/sample-transcript/transcript" '
+	  .raw_evidence.paths.sample_bin_path == $exp and
+	  .raw_evidence.sample_bin.exists == true and
+	  .raw_evidence.sample_bin.size == 11 and
+	  ([.claim_scope[] | contains("transcript")] | any)
+	' "$case_dir/sample-transcript.json" >/dev/null || {
+		printf 'ASSERT FAIL: sample-transcript.json 校验失败\n' >&2
+		cat "$case_dir/sample-transcript.json" >&2
+		exit 1
+	}
 }
 
 write_main_fixture_root
@@ -1038,15 +272,10 @@ run_cli case-study-export --root "$EMPTY_ROOT" --campaign-report-dir "$EMPTY_REP
 assert_file_exists "$EMPTY_REPORT_DIR/case_studies/index.tsv"
 assert_empty_export_contract
 
-run_cli_python case-study-export --root "$TRANSCRIPT_ROOT" --campaign-report-dir "$TRANSCRIPT_REPORT_DIR" >/dev/null
-assert_file_exists "$TRANSCRIPT_REPORT_DIR/case_studies/index.tsv"
-assert_file_exists "$TRANSCRIPT_REPORT_DIR/case_studies/sample-transcript.json"
-assert_transcript_export_contract
-
 run_cli case-study-export --root "$TRANSCRIPT_ROOT" --campaign-report-dir "$TRANSCRIPT_CPP_REPORT_DIR" >/dev/null
 assert_file_exists "$TRANSCRIPT_CPP_REPORT_DIR/case_studies/index.tsv"
 assert_file_exists "$TRANSCRIPT_CPP_REPORT_DIR/case_studies/sample-transcript.json"
-TRANSCRIPT_REPORT_DIR="$TRANSCRIPT_CPP_REPORT_DIR" assert_transcript_export_contract
+assert_transcript_export_contract
 
 assert_case_study_fail_closed \
 	"$BAD_ROOT" \

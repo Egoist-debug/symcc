@@ -1,4 +1,5 @@
 #include "dnslab_core/cache_analysis.hpp"
+#include "dnslab_core/json_parser.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <map>
 #include <regex>
 #include <set>
@@ -106,10 +108,11 @@ bool looksLikeRrHeader(const std::string &Line) {
 }
 
 std::string composeFlags(
-    const std::vector<std::pair<std::string, std::string>> &Parts) {
+    const std::vector<std::pair<std::string, std::string>> &Parts,
+    bool SkipUnderscore = true) {
   std::string Output;
   for (const auto &[Key, Value] : Parts) {
-    if (Value.empty() || Value == "_") {
+    if (Value.empty() || (SkipUnderscore && Value == "_")) {
       continue;
     }
     if (!Output.empty()) {
@@ -193,7 +196,8 @@ std::optional<CacheRecord> buildUnboundMsgRecord(const std::string &Line) {
                     {"ns", Tokens[9]},
                     {"ar", Tokens[10]},
                     {"bogus", Tokens[11]},
-                    {"reason", joinTokens(Tokens, 12)}}),
+                    {"reason", joinTokens(Tokens, 12)}},
+                   false),
   };
 }
 
@@ -1369,11 +1373,65 @@ void applyReplayFailureProjection(
   }
 }
 
+std::string cleanTsvField(std::string_view Input) {
+  std::string Output;
+  bool InWord = false;
+  for (const unsigned char Ch : Input) {
+    if (Ch == ' ' || Ch == '\t' || Ch == '\r' || Ch == '\n' || Ch == '\v' ||
+        Ch == '\f') {
+      if (InWord) {
+        Output.push_back(' ');
+        InWord = false;
+      }
+      continue;
+    }
+    Output.push_back(static_cast<char>(Ch));
+    InWord = true;
+  }
+  if (!Output.empty() && Output.back() == ' ') {
+    Output.pop_back();
+  }
+  return Output.empty() ? "_" : Output;
+}
+
+std::string escapeTsvRdataField(const std::string &Input) {
+  std::string Output;
+  Output.reserve(Input.size());
+  for (const char Ch : Input) {
+    if (Ch == '\t') {
+      Output += "\\009";
+    } else if (Ch == '\r') {
+      Output += "\\013";
+    } else if (Ch == '\n') {
+      Output += "\\010";
+    } else {
+      Output.push_back(Ch);
+    }
+  }
+  return Output;
+}
+
 } // namespace
 
 std::vector<std::string> CacheRecord::toFields() const {
-  return {Resolver, View, QName, QType, RRType, Section,
-          CacheType, TTL, RDataNorm, Flags};
+  return {cleanTsvField(Resolver), cleanTsvField(View),
+          cleanTsvField(QName),    cleanTsvField(QType),
+          cleanTsvField(RRType),   cleanTsvField(Section),
+          cleanTsvField(CacheType), cleanTsvField(TTL),
+          RDataNorm,               cleanTsvField(Flags)};
+}
+
+std::string CacheRecord::toTsv() const {
+  auto Fields = toFields();
+  Fields[8] = escapeTsvRdataField(Fields[8]);
+  std::string Line;
+  for (size_t Index = 0; Index < Fields.size(); ++Index) {
+    if (Index != 0) {
+      Line.push_back('\t');
+    }
+    Line += Fields[Index];
+  }
+  return Line;
 }
 
 std::vector<CacheRecord> parseCacheDump(const std::string &Resolver,
@@ -1420,6 +1478,40 @@ std::vector<CacheRecord> parseCacheDump(const std::string &Resolver,
     return iterKnotResolverRecords(Lines);
   }
   throw std::runtime_error("未知 resolver: " + Resolver);
+}
+
+std::optional<std::vector<CacheRecord>>
+tryParseCacheDump(const std::string &Resolver,
+                  const std::filesystem::path &DumpPath) {
+  std::error_code Error;
+  if (!std::filesystem::is_regular_file(DumpPath, Error) ||
+      std::filesystem::file_size(DumpPath, Error) == 0U || Error) {
+    return std::nullopt;
+  }
+  try {
+    return parseCacheDump(Resolver, DumpPath);
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
+std::filesystem::path
+writeCacheTsv(const std::string &Resolver,
+              const std::filesystem::path &DumpPath,
+              const std::optional<std::filesystem::path> &OutputPath) {
+  const auto ResolvedDump = DumpPath;
+  const auto EffectiveOutput =
+      OutputPath.has_value()
+          ? *OutputPath
+          : std::filesystem::path(ResolvedDump.string() + ".norm.tsv");
+  const auto Records = parseCacheDump(Resolver, ResolvedDump);
+  std::string Payload;
+  for (const auto &Record : Records) {
+    Payload += Record.toTsv();
+    Payload.push_back('\n');
+  }
+  json::atomicWriteText(EffectiveOutput, Payload);
+  return EffectiveOutput;
 }
 
 CacheDiffResult buildCacheDiff(const std::string &SampleId,
@@ -1907,6 +1999,487 @@ json::Value toJson(const TriageRecord &Input) {
   }
   Output["notes"] = Notes;
   return Output;
+}
+
+namespace {
+
+bool jsonCacheComparable(const json::Value::Object &CacheDiff) {
+  const auto Ver =
+      json::getStrictInt64(json::findField(CacheDiff, "cache_comparison_version"));
+  const auto Status =
+      json::getNonEmptyString(json::findField(CacheDiff, "cache_comparison_status"));
+  const auto Diff =
+      json::getStrictBool(json::findField(CacheDiff, "diff_detected"));
+  const auto *ResolverDiffs = json::findField(CacheDiff, "resolver_diffs");
+  return Ver == std::optional<std::int64_t>(1) &&
+         Status == std::optional<std::string>("comparable") &&
+         Diff.has_value() && ResolverDiffs != nullptr &&
+         std::holds_alternative<json::Value::Array>(ResolverDiffs->storage());
+}
+
+bool jsonCacheHasDiff(const json::Value::Object &CacheDiff) {
+  if (!jsonCacheComparable(CacheDiff)) {
+    return false;
+  }
+  const auto Diff =
+      json::getStrictBool(json::findField(CacheDiff, "diff_detected"));
+  const auto *ResolverDiffs = json::findField(CacheDiff, "resolver_diffs");
+  const auto &Arr = std::get<json::Value::Array>(ResolverDiffs->storage());
+  return Diff == std::optional<bool>(true) && !Arr.empty();
+}
+
+int jsonInterestingDeltaCount(const json::Value::Object &CacheDiff) {
+  int Total = 0;
+  for (const auto *ResolverName : {"bind9", "unbound"}) {
+    const auto *Item = json::findField(CacheDiff, ResolverName);
+    if (Item == nullptr ||
+        !std::holds_alternative<json::Value::Object>(Item->storage())) {
+      continue;
+    }
+    const auto &Obj = std::get<json::Value::Object>(Item->storage());
+    if (const auto Count =
+            json::getStrictInt64(json::findField(Obj, "interesting_delta_count"));
+        Count.has_value() && *Count >= 0) {
+      Total += static_cast<int>(*Count);
+    } else if (const auto *DeltaItems = json::findField(Obj, "delta_items");
+               DeltaItems != nullptr &&
+               std::holds_alternative<json::Value::Array>(
+                   DeltaItems->storage())) {
+      Total += static_cast<int>(
+          std::get<json::Value::Array>(DeltaItems->storage()).size());
+    }
+  }
+  return Total;
+}
+
+std::pair<std::string, std::string>
+triageResolversFromJson(const json::Value::Object &Oracle,
+                        const json::Value::Object *SampleMeta) {
+  static const std::vector<std::string> kKnownSecondaries = {
+      "maradns", "smartdns", "knot-resolver", "dnsmasq", "unbound",
+  };
+  if (SampleMeta != nullptr) {
+    const auto *ArtifactsVal = json::findField(*SampleMeta, "artifacts");
+    if (ArtifactsVal != nullptr &&
+        std::holds_alternative<json::Value::Object>(ArtifactsVal->storage())) {
+      const auto &Artifacts =
+          std::get<json::Value::Object>(ArtifactsVal->storage());
+      for (const auto &Candidate : kKnownSecondaries) {
+        if (Artifacts.count(Candidate + "_before_cache") ||
+            Artifacts.count(Candidate + "_after_cache") ||
+            Artifacts.count(Candidate + "_stderr")) {
+          return {"bind9", Candidate};
+        }
+      }
+    }
+  }
+  for (const auto &Candidate : kKnownSecondaries) {
+    if (json::getNonEmptyString(
+            json::findField(Oracle, Candidate + ".stderr_parse_status"))
+            .has_value()) {
+      return {"bind9", Candidate};
+    }
+  }
+  return {"bind9", "unbound"};
+}
+
+std::optional<FailureEvidence>
+extractSampleFailureFromMeta(const json::Value::Object *SampleMeta) {
+  if (SampleMeta == nullptr) {
+    return std::nullopt;
+  }
+  const auto *FailureVal = json::findField(*SampleMeta, "failure");
+  if (FailureVal == nullptr ||
+      !std::holds_alternative<json::Value::Object>(FailureVal->storage())) {
+    return std::nullopt;
+  }
+  const auto &FObj = std::get<json::Value::Object>(FailureVal->storage());
+  FailureEvidence Evidence;
+  Evidence.Kind = json::getNonEmptyString(json::findField(FObj, "kind"));
+  Evidence.Reason = json::getNonEmptyString(json::findField(FObj, "reason"));
+  Evidence.Message = json::getNonEmptyString(json::findField(FObj, "message"));
+  Evidence.Stage = json::getNonEmptyString(json::findField(FObj, "stage"));
+  Evidence.Resolver = json::getNonEmptyString(json::findField(FObj, "resolver"));
+  Evidence.ArtifactPath =
+      json::getNonEmptyString(json::findField(FObj, "artifact_path"));
+  Evidence.StderrPath =
+      json::getNonEmptyString(json::findField(FObj, "stderr_path"));
+  Evidence.ExecutablePath =
+      json::getNonEmptyString(json::findField(FObj, "executable_path"));
+  if (const auto Rc = json::getStrictInt64(json::findField(FObj, "returncode"))) {
+    Evidence.ReturnCode = static_cast<int>(*Rc);
+  }
+  if (!Evidence.Reason.has_value()) {
+    const auto Status =
+        json::getNonEmptyString(json::findField(*SampleMeta, "status"));
+    if (Status == std::optional<std::string>("failed")) {
+      // 检查超时字段。
+      if (const auto Timeout =
+              json::getStrictInt64(json::findField(FObj, "timeout_sec"));
+          Timeout.has_value()) {
+        Evidence.Reason = "timeout";
+      } else if (Evidence.Message.has_value() &&
+                 Evidence.Message->find("超时") != std::string::npos) {
+        Evidence.Reason = "timeout";
+      }
+    }
+  }
+  if (!Evidence.Kind.has_value() && !Evidence.Reason.has_value() &&
+      !Evidence.Message.has_value() && !Evidence.ReturnCode.has_value()) {
+    return std::nullopt;
+  }
+  return Evidence;
+}
+
+std::string buildReplayFailureNoteText(const FailureEvidence &Failure) {
+  std::vector<std::string> Parts;
+  Parts.push_back("reason=" + Failure.Reason.value_or("subprocess_failed"));
+  if (Failure.Stage.has_value()) Parts.push_back("stage=" + *Failure.Stage);
+  if (Failure.Resolver.has_value())
+    Parts.push_back("resolver=" + *Failure.Resolver);
+  if (Failure.ArtifactPath.has_value())
+    Parts.push_back("artifact_path=" + *Failure.ArtifactPath);
+  if (Failure.StderrPath.has_value())
+    Parts.push_back("stderr_path=" + *Failure.StderrPath);
+  if (Failure.ExecutablePath.has_value())
+    Parts.push_back("executable_path=" + *Failure.ExecutablePath);
+  if (Failure.ReturnCode.has_value())
+    Parts.push_back("returncode=" + std::to_string(*Failure.ReturnCode));
+  std::string Joined = "replay 失败证据: ";
+  for (size_t Index = 0; Index < Parts.size(); ++Index) {
+    if (Index != 0) Joined += ", ";
+    Joined += Parts[Index];
+  }
+  return Joined;
+}
+
+bool fingerprintIsPartial(const json::Value::Object &Fingerprint) {
+  static const char *const kRequired[] = {
+      "bind9.forwarding_path",     "bind9.retry_seen",
+      "bind9.msg_cache_seen",      "bind9.rrset_cache_seen",
+      "bind9.negative_cache_seen", "unbound.forwarding_path",
+      "unbound.retry_seen",        "unbound.msg_cache_seen",
+      "unbound.rrset_cache_seen",  "unbound.negative_cache_seen",
+  };
+  for (const char *Field : kRequired) {
+    const auto *Val = json::findField(Fingerprint, Field);
+    if (Val == nullptr ||
+        std::holds_alternative<std::nullptr_t>(Val->storage())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void appendUniqueLabel(std::vector<std::string> &Labels,
+                       const std::string &Label) {
+  if (std::find(Labels.begin(), Labels.end(), Label) == Labels.end()) {
+    Labels.push_back(Label);
+  }
+}
+
+json::Value::Object
+buildTriageJsonInternal(const std::string &SampleId,
+                        const json::Value::Object &OraclePayload,
+                        const json::Value::Object &CacheDiffPayload,
+                        const json::Value::Object &FingerprintPayload,
+                        const json::Value::Object *SampleMetaPayload,
+                        bool CheckPartialFingerprint) {
+  const auto Resolvers =
+      triageResolversFromJson(OraclePayload, SampleMetaPayload);
+  const auto &Primary = Resolvers.first;
+  const auto &Secondary = Resolvers.second;
+
+  const auto PrimaryStatus = json::getNonEmptyString(
+      json::findField(OraclePayload, Primary + ".stderr_parse_status"));
+  const auto SecondaryStatus = json::getNonEmptyString(
+      json::findField(OraclePayload, Secondary + ".stderr_parse_status"));
+  const bool ArtifactMissing =
+      !PrimaryStatus.has_value() && !SecondaryStatus.has_value();
+  const bool ParseIncomplete =
+      PrimaryStatus != std::optional<std::string>("ok") ||
+      SecondaryStatus != std::optional<std::string>("ok");
+
+  const bool CacheTriggered =
+      json::getStrictBool(json::findField(CacheDiffPayload, "cache_delta_triggered"))
+          .value_or(false);
+  const bool CacheComparable = jsonCacheComparable(CacheDiffPayload);
+  const bool CacheDiffPresent = jsonCacheHasDiff(CacheDiffPayload);
+  const int DeltaCount = jsonInterestingDeltaCount(CacheDiffPayload);
+
+  const auto Failure = extractSampleFailureFromMeta(SampleMetaPayload);
+
+  const auto Bind9Forwarding = json::getNonEmptyString(
+      json::findField(FingerprintPayload, "bind9.forwarding_path"));
+  const auto UnboundForwarding = json::getNonEmptyString(
+      json::findField(FingerprintPayload, "unbound.forwarding_path"));
+  const bool ForwardingMismatch =
+      Bind9Forwarding.has_value() && UnboundForwarding.has_value() &&
+      *Bind9Forwarding != *UnboundForwarding;
+
+  std::vector<std::string> Labels;
+  std::vector<std::string> Notes;
+  bool NeedsManualReview = false;
+  std::string Status;
+  std::string DiffClass;
+
+  if (ArtifactMissing) {
+    Status = "failed_replay";
+    DiffClass = "replay_incomplete";
+    appendUniqueLabel(Labels, "oracle_missing");
+    if (Failure.has_value()) {
+      appendUniqueLabel(Labels, replayFailureDetail(Failure));
+    }
+    Notes.push_back("oracle.json 缺失，当前样本按 replay 失败处理");
+    if (Failure.has_value()) {
+      Notes.push_back(buildReplayFailureNoteText(*Failure));
+    }
+    NeedsManualReview = true;
+  } else if (ParseIncomplete) {
+    Status = "failed_parse";
+    DiffClass = "oracle_parse_incomplete";
+    appendUniqueLabel(Labels, "oracle_parse_incomplete");
+    Notes.push_back("oracle 解析不完整: " + Primary + "=" +
+                    PrimaryStatus.value_or("missing") + ", " + Secondary +
+                    "=" + SecondaryStatus.value_or("missing"));
+    NeedsManualReview = true;
+  } else {
+    const auto DiffFields =
+        oracleDiffFields(OraclePayload, Primary, Secondary);
+    if (!DiffFields.empty()) {
+      Status = "completed_oracle_diff";
+      DiffClass =
+          CacheDiffPresent ? "oracle_and_cache_diff" : "oracle_diff";
+      appendUniqueLabel(Labels, "oracle_diff");
+      std::string Joined;
+      for (size_t Index = 0; Index < DiffFields.size(); ++Index) {
+        if (Index != 0) Joined += ", ";
+        Joined += DiffFields[Index];
+      }
+      Notes.push_back("oracle 字段存在 resolver 间差异: " + Joined);
+      NeedsManualReview = true;
+    } else if (CacheDiffPresent) {
+      Status = "completed_cache_changed_needs_review";
+      DiffClass = "cache_diff_interesting";
+      appendUniqueLabel(Labels, "cache_diff_present");
+      appendUniqueLabel(Labels, "cache_delta_review");
+      Notes.push_back("共同 RRset 投影存在跨 resolver 语义 delta 差异");
+      NeedsManualReview = true;
+    } else if (!CacheComparable) {
+      Status = "incomplete_cache_comparison";
+      DiffClass = "cache_comparison_incomplete";
+      appendUniqueLabel(Labels, "cache_comparison_incomplete");
+      Notes.push_back("缓存快照缺失、不支持共同投影或来自旧比较合同");
+    } else {
+      Status = "completed_no_diff";
+      DiffClass = "no_diff";
+      Notes.push_back("oracle 与 cache_diff 均未发现需升级处理的结构化差异");
+    }
+  }
+
+  if (CacheTriggered) {
+    appendUniqueLabel(Labels, "cache_delta_triggered");
+  }
+  if (DeltaCount > 0) {
+    appendUniqueLabel(Labels, "cache_delta_items_present");
+  }
+  if (CheckPartialFingerprint && fingerprintIsPartial(FingerprintPayload)) {
+    appendUniqueLabel(Labels, "partial_fingerprint");
+  }
+  if (Bind9Forwarding.has_value() || UnboundForwarding.has_value()) {
+    appendUniqueLabel(Labels, "forwarding_path_seen");
+  }
+  if (ForwardingMismatch) {
+    appendUniqueLabel(Labels, "forwarding_path_mismatch");
+    Notes.push_back("state_fingerprint 记录到 resolver forwarding_path 不一致");
+    NeedsManualReview = true;
+  }
+
+  auto Projection = projectionFromStatus(Status, DiffClass, NeedsManualReview);
+  if (Status == "failed_replay") {
+    applyReplayFailureProjection(Projection, Failure);
+  }
+
+  std::string LabelToken;
+  for (size_t Index = 0; Index < Labels.size(); ++Index) {
+    if (Index != 0) LabelToken.push_back(',');
+    LabelToken += clusterToken(Labels[Index]);
+  }
+  if (LabelToken.empty()) LabelToken = "_";
+  const std::string ClusterKey =
+      clusterToken(Status) + "|" + clusterToken(DiffClass) + "|" +
+      LabelToken + "|fp:" + clusterToken(Bind9Forwarding.value_or("_")) +
+      "->" + clusterToken(UnboundForwarding.value_or("_"));
+
+  json::Value::Object Output;
+  Output["schema_version"] = kSchemaVersion;
+  Output["generated_at"] = utcTimestampNow();
+  Output["sample_id"] = SampleId;
+  Output["status"] = Projection.Status;
+  Output["diff_class"] = Projection.DiffClass;
+  Output["cache_comparison_status"] =
+      json::getNonEmptyString(
+          json::findField(CacheDiffPayload, "cache_comparison_status"))
+          .value_or("unknown");
+  Output["analysis_state"] = Projection.AnalysisState;
+  json::setOptional(Output, "exclude_reason", Projection.ExcludeReason);
+  Output["semantic_outcome"] = Projection.SemanticOutcome;
+  Output["failure_taxonomy_version"] = Projection.FailureTaxonomyVersion;
+  Output["failure_bucket_primary"] = Projection.FailureBucketPrimary;
+  Output["failure_bucket_detail"] = Projection.FailureBucketDetail;
+
+  json::Value::Array LabelArr;
+  for (const auto &Label : Labels) LabelArr.emplace_back(Label);
+  Output["filter_labels"] = std::move(LabelArr);
+  Output["cluster_key"] = ClusterKey;
+  Output["cache_delta_triggered"] = CacheTriggered;
+  Output["interesting_delta_count"] = DeltaCount;
+  Output["needs_manual_review"] = NeedsManualReview;
+  Output["oracle_audit_candidate"] = Projection.OracleAuditCandidate;
+  Output["case_study_candidate"] = Projection.CaseStudyCandidate;
+  Output["manual_truth_status"] = Projection.ManualTruthStatus;
+  json::Value::Array NotesArr;
+  for (const auto &Note : Notes) NotesArr.emplace_back(Note);
+  Output["notes"] = std::move(NotesArr);
+  return Output;
+}
+
+json::Value::Object loadTriageTruthSource(const std::filesystem::path &Path) {
+  try {
+    return json::loadRequiredJsonObject(Path);
+  } catch (const json::JsonArtifactError &Err) {
+    const std::string Reason = Err.status();
+    std::error_code AbsErr;
+    const auto AbsPath = std::filesystem::weakly_canonical(Path, AbsErr);
+    const std::string PathStr =
+        AbsErr ? Path.lexically_normal().string() : AbsPath.string();
+    throw TriageError("triage truth-source 无效: file=" +
+                      Path.filename().string() + " path=" + PathStr +
+                      " reason=" + Reason + " detail=" + Err.what());
+  }
+}
+
+std::string resolveTriageSampleId(
+    const std::filesystem::path &SampleDir,
+    const std::vector<const json::Value::Object *> &Payloads) {
+  for (const auto *Payload : Payloads) {
+    if (Payload == nullptr) continue;
+    if (const auto Id =
+            json::getNonEmptyString(json::findField(*Payload, "sample_id"));
+        Id.has_value()) {
+      return *Id;
+    }
+  }
+  return SampleDir.filename().string();
+}
+
+} // namespace
+
+json::Value::Object
+buildTriageJson(const std::string &SampleId,
+                const json::Value::Object &OraclePayload,
+                const json::Value::Object &CacheDiffPayload,
+                const json::Value::Object &FingerprintPayload,
+                const json::Value::Object *SampleMetaPayload) {
+  return buildTriageJsonInternal(SampleId, OraclePayload, CacheDiffPayload,
+                                 FingerprintPayload, SampleMetaPayload, false);
+}
+
+json::Value::Object rewriteTriagePayload(
+    const std::filesystem::path &SampleDir,
+    const json::Value::Object *OracleOverride,
+    const json::Value::Object *CacheDiffOverride,
+    const json::Value::Object *FingerprintOverride,
+    const json::Value::Object *SampleMetaOverride,
+    const json::Value::Object *ExistingTriageOverride) {
+  const auto Oracle = OracleOverride != nullptr
+                          ? *OracleOverride
+                          : loadTriageTruthSource(SampleDir / "oracle.json");
+  const auto CacheDiff =
+      CacheDiffOverride != nullptr
+          ? *CacheDiffOverride
+          : loadTriageTruthSource(SampleDir / "cache_diff.json");
+  const auto Fingerprint =
+      FingerprintOverride != nullptr
+          ? *FingerprintOverride
+          : loadTriageTruthSource(SampleDir / "state_fingerprint.json");
+  const auto SampleMeta =
+      SampleMetaOverride != nullptr
+          ? *SampleMetaOverride
+          : loadTriageTruthSource(SampleDir / "sample.meta.json");
+
+  json::Value::Object ExistingTriage;
+  if (ExistingTriageOverride != nullptr) {
+    ExistingTriage = *ExistingTriageOverride;
+  } else if (std::filesystem::exists(SampleDir / "triage.json")) {
+    ExistingTriage = loadTriageTruthSource(SampleDir / "triage.json");
+  }
+
+  const auto SampleId = resolveTriageSampleId(
+      SampleDir,
+      {&ExistingTriage, &SampleMeta, &Oracle, &CacheDiff, &Fingerprint});
+  const auto Rebuilt =
+      buildTriageJsonInternal(SampleId, Oracle, CacheDiff, Fingerprint,
+                              &SampleMeta, true);
+
+  json::Value::Object Merged = Rebuilt;
+  for (const auto &[Key, Value] : ExistingTriage) {
+    Merged[Key] = Value;
+  }
+  for (const char *CanonicalKey : {
+           "sample_id",
+           "status",
+           "diff_class",
+           "cache_comparison_status",
+           "filter_labels",
+           "cluster_key",
+           "cache_delta_triggered",
+           "interesting_delta_count",
+           "needs_manual_review",
+           "analysis_state",
+           "exclude_reason",
+           "semantic_outcome",
+           "failure_taxonomy_version",
+           "failure_bucket_primary",
+           "failure_bucket_detail",
+           "oracle_audit_candidate",
+           "case_study_candidate",
+           "manual_truth_status",
+           "notes",
+       }) {
+    Merged[CanonicalKey] = Rebuilt.at(CanonicalKey);
+  }
+  return Merged;
+}
+
+int rewriteTriageRoot(const std::filesystem::path &Root) {
+  std::error_code Error;
+  const auto Resolved = std::filesystem::weakly_canonical(Root, Error);
+  const auto EffectiveRoot = Error ? std::filesystem::absolute(Root).lexically_normal()
+                                   : Resolved;
+  if (!std::filesystem::exists(EffectiveRoot) ||
+      !std::filesystem::is_directory(EffectiveRoot)) {
+    throw TriageError("follow_diff 根目录不存在或不是目录: " +
+                      EffectiveRoot.string());
+  }
+
+  std::vector<std::filesystem::path> SampleDirs;
+  for (const auto &Entry : std::filesystem::directory_iterator(EffectiveRoot)) {
+    if (Entry.is_directory()) {
+      SampleDirs.push_back(Entry.path());
+    }
+  }
+  std::sort(SampleDirs.begin(), SampleDirs.end());
+
+  size_t Rewritten = 0;
+  for (const auto &SampleDir : SampleDirs) {
+    const auto Payload = rewriteTriagePayload(SampleDir);
+    json::atomicWriteJson(SampleDir / "triage.json", json::Value(Payload));
+    ++Rewritten;
+  }
+  std::cout << "dns-diff: triage rewrite 完成 root=" << EffectiveRoot.string()
+            << " rewritten=" << Rewritten << '\n';
+  return 0;
 }
 
 } // namespace dnslab

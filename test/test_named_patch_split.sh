@@ -35,30 +35,23 @@ assert_file_contains_text() {
 
 prepare_baseline_tree() {
 	local tree="$1"
-	python3 - "$tree" <<'PY'
-from pathlib import Path
-import sys
-
-tree = Path(sys.argv[1])
-baseline = {
-    "bin/named/Makefile.am": "baseline makefile\n",
-    "bin/named/main.c": "baseline main\n",
-    "bin/named/fuzz.c": "baseline fuzz\n",
-    "bin/named/resolver_afl_symcc_orchestrator.c": "baseline orchestrator\n",
-    "bin/named/resolver_afl_symcc_mutator_server.c": "baseline mutator\n",
-    "bin/named/include/named/resolver_afl_symcc_orchestrator.h": "baseline orchestrator header\n",
-    "bin/named/include/named/resolver_afl_symcc_mutator_server.h": "baseline mutator header\n",
-    "lib/dns/dispatch.c": "baseline dispatch\n",
-    "lib/dns/include/dns/dispatch.h": "baseline dispatch header\n",
-    "lib/isc/include/isc/print.h": "baseline print header\n",
-    "lib/isc/managers.c": "baseline managers\n",
-    "lib/ns/client.c": "baseline client\n",
-}
-for rel_path, content in baseline.items():
-    path = tree / rel_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-PY
+	mkdir -p \
+		"$tree/bin/named/include/named" \
+		"$tree/lib/dns/include/dns" \
+		"$tree/lib/isc/include/isc" \
+		"$tree/lib/ns"
+	printf 'baseline makefile\n' >"$tree/bin/named/Makefile.am"
+	printf 'baseline main\n' >"$tree/bin/named/main.c"
+	printf 'baseline fuzz\n' >"$tree/bin/named/fuzz.c"
+	printf 'baseline orchestrator\n' >"$tree/bin/named/resolver_afl_symcc_orchestrator.c"
+	printf 'baseline mutator\n' >"$tree/bin/named/resolver_afl_symcc_mutator_server.c"
+	printf 'baseline orchestrator header\n' >"$tree/bin/named/include/named/resolver_afl_symcc_orchestrator.h"
+	printf 'baseline mutator header\n' >"$tree/bin/named/include/named/resolver_afl_symcc_mutator_server.h"
+	printf 'baseline dispatch\n' >"$tree/lib/dns/dispatch.c"
+	printf 'baseline dispatch header\n' >"$tree/lib/dns/include/dns/dispatch.h"
+	printf 'baseline print header\n' >"$tree/lib/isc/include/isc/print.h"
+	printf 'baseline managers\n' >"$tree/lib/isc/managers.c"
+	printf 'baseline client\n' >"$tree/lib/ns/client.c"
 }
 
 assert_diff_variant_tree() {
@@ -114,55 +107,43 @@ run_variant_case() {
 		assert_diff_variant_tree "$src_tree"
 		assert_diff_variant_tree "$afl_tree"
 		assert_diff_variant_tree "$symcc_tree"
-		python3 - "$evidence_file" <<'PY'
-from pathlib import Path
-import sys
-
-Path(sys.argv[1]).parent.mkdir(parents=True, exist_ok=True)
-Path(sys.argv[1]).write_text(
-    "variant=cache\n"
-    "resolver=bind9\n"
-    "overwritten=cache/bind9/bin/named/Makefile.am\n"
-    "overwritten=cache/bind9/bin/named/main.c\n"
-    "overwritten=cache/bind9/bin/named/resolver_afl_symcc_orchestrator.c\n"
-    "overwritten=cache/bind9/bin/named/resolver_afl_symcc_mutator_server.c\n"
-    "overwritten=cache/bind9/include/named/resolver_afl_symcc_orchestrator.h\n"
-    "overwritten=cache/bind9/include/named/resolver_afl_symcc_mutator_server.h\n"
-    "overwritten=cache/bind9/lib/dns/dispatch.c\n"
-    "overwritten=cache/bind9/lib/dns/include/dns/dispatch.h\n"
-    "overwritten=cache/bind9/lib/isc/managers.c\n"
-    "overwritten=cache/bind9/lib/ns/client.c\n"
-    "retained=bin/named/fuzz.c\n",
-    encoding="utf-8",
-)
-PY
+		mkdir -p "$(dirname "$evidence_file")"
+		cat >"$evidence_file" <<'EOF'
+variant=cache
+resolver=bind9
+overwritten=cache/bind9/bin/named/Makefile.am
+overwritten=cache/bind9/bin/named/main.c
+overwritten=cache/bind9/bin/named/resolver_afl_symcc_orchestrator.c
+overwritten=cache/bind9/bin/named/resolver_afl_symcc_mutator_server.c
+overwritten=cache/bind9/include/named/resolver_afl_symcc_orchestrator.h
+overwritten=cache/bind9/include/named/resolver_afl_symcc_mutator_server.h
+overwritten=cache/bind9/lib/dns/dispatch.c
+overwritten=cache/bind9/lib/dns/include/dns/dispatch.h
+overwritten=cache/bind9/lib/isc/managers.c
+overwritten=cache/bind9/lib/ns/client.c
+retained=bin/named/fuzz.c
+EOF
 		;;
 	fuzz)
 		assert_fuzz_variant_tree "$src_tree"
 		assert_fuzz_variant_tree "$afl_tree"
 		assert_fuzz_variant_tree "$symcc_tree"
-		python3 - "$evidence_file" <<'PY'
-from pathlib import Path
-import sys
-
-Path(sys.argv[1]).parent.mkdir(parents=True, exist_ok=True)
-Path(sys.argv[1]).write_text(
-    "variant=fuzz\n"
-    "resolver=bind9\n"
-    "overwritten=fuzz/bind9/bin/named/Makefile.am\n"
-    "overwritten=fuzz/bind9/bin/named/main.c\n"
-    "overwritten=fuzz/bind9/bin/named/resolver_afl_symcc_orchestrator.c\n"
-    "overwritten=fuzz/bind9/bin/named/resolver_afl_symcc_mutator_server.c\n"
-    "overwritten=fuzz/bind9/include/named/resolver_afl_symcc_orchestrator.h\n"
-    "overwritten=fuzz/bind9/include/named/resolver_afl_symcc_mutator_server.h\n"
-    "overwritten=fuzz/bind9/lib/dns/dispatch.c\n"
-    "overwritten=fuzz/bind9/lib/dns/include/dns/dispatch.h\n"
-    "overwritten=fuzz/bind9/lib/isc/managers.c\n"
-    "overwritten=fuzz/bind9/lib/ns/client.c\n"
-    "retained=bin/named/fuzz.c\n",
-    encoding="utf-8",
-)
-PY
+		mkdir -p "$(dirname "$evidence_file")"
+		cat >"$evidence_file" <<'EOF'
+variant=fuzz
+resolver=bind9
+overwritten=fuzz/bind9/bin/named/Makefile.am
+overwritten=fuzz/bind9/bin/named/main.c
+overwritten=fuzz/bind9/bin/named/resolver_afl_symcc_orchestrator.c
+overwritten=fuzz/bind9/bin/named/resolver_afl_symcc_mutator_server.c
+overwritten=fuzz/bind9/include/named/resolver_afl_symcc_orchestrator.h
+overwritten=fuzz/bind9/include/named/resolver_afl_symcc_mutator_server.h
+overwritten=fuzz/bind9/lib/dns/dispatch.c
+overwritten=fuzz/bind9/lib/dns/include/dns/dispatch.h
+overwritten=fuzz/bind9/lib/isc/managers.c
+overwritten=fuzz/bind9/lib/ns/client.c
+retained=bin/named/fuzz.c
+EOF
 		;;
 	*)
 		printf 'ASSERT FAIL: 不支持的 PATCH_VARIANT=%s\n' "$variant" >&2
@@ -207,21 +188,8 @@ run_variant_switch_case() {
 		;;
 	esac
 
-	python3 - "$evidence_file" "$from_variant" "$to_variant" <<'PY'
-from pathlib import Path
-import sys
-
-target = Path(sys.argv[1])
-from_variant = sys.argv[2]
-to_variant = sys.argv[3]
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text(
-    f"from={from_variant}\n"
-    f"to={to_variant}\n"
-    "result=pass\n",
-    encoding="utf-8",
-)
-PY
+	mkdir -p "$(dirname "$evidence_file")"
+	printf 'from=%s\nto=%s\nresult=pass\n' "$from_variant" "$to_variant" >"$evidence_file"
 }
 
 case "$PATCH_VARIANT_UNDER_TEST" in

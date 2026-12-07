@@ -23,41 +23,32 @@ OUT_DIR="$(
 	exit 1
 }
 
-python3 - "$OUT_DIR/matrix.tsv" "$OUT_DIR/manifest.json" <<'PY'
-import csv
-import json
-import pathlib
-import sys
-
-tsv_path = pathlib.Path(sys.argv[1])
-manifest_path = pathlib.Path(sys.argv[2])
-rows = list(csv.DictReader(tsv_path.open(encoding="utf-8"), delimiter="\t"))
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-if not rows:
-    raise SystemExit("ASSERT FAIL: replay matrix 为空")
-if manifest.get("record_count") != len(rows):
-    raise SystemExit(
-        f"ASSERT FAIL: manifest.record_count={manifest.get('record_count')!r} != {len(rows)!r}"
-    )
-
-expected = {
-    ("unbound", "build_real"),
-    ("unbound", "replay_real"),
-    ("dnsmasq", "build_real"),
-    ("dnsmasq", "replay_real"),
-    ("smartdns", "build_real"),
-    ("smartdns", "replay_real"),
-    ("maradns", "build_real"),
-    ("maradns", "replay_real"),
-    ("knot-resolver", "build_real"),
-    ("knot-resolver", "replay_real"),
-    ("knot-resolver", "sync_secondary_real"),
+row_count="$(awk -F'\t' 'NR>1 {n++} END {print n+0}' "$OUT_DIR/matrix.tsv")"
+[ "$row_count" -gt 0 ] || {
+	printf 'ASSERT FAIL: replay matrix 为空\n' >&2
+	exit 1
 }
-actual = {(row["resolver"], row["capability"]) for row in rows}
-missing = sorted(expected - actual)
-if missing:
-    raise SystemExit(f"ASSERT FAIL: replay matrix 缺少记录 {missing!r}")
-PY
+jq -e --argjson rc "$row_count" '.record_count == $rc' "$OUT_DIR/manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: manifest.record_count != %s\n' "$row_count" >&2
+	cat "$OUT_DIR/manifest.json" >&2
+	exit 1
+}
+for pair in \
+	"unbound:build_real" "unbound:replay_real" \
+	"dnsmasq:build_real" "dnsmasq:replay_real" \
+	"smartdns:build_real" "smartdns:replay_real" \
+	"maradns:build_real" "maradns:replay_real" \
+	"knot-resolver:build_real" "knot-resolver:replay_real" "knot-resolver:sync_secondary_real"; do
+	r="${pair%%:*}"
+	c="${pair#*:}"
+	awk -F'\t' -v r="$r" -v c="$c" '
+	  NR==1 {for(i=1;i<=NF;i++) col[$i]=i; next}
+	  $col["resolver"]==r && $col["capability"]==c {found=1; exit}
+	  END {exit (found ? 0 : 1)}
+	' "$OUT_DIR/matrix.tsv" || {
+		printf 'ASSERT FAIL: replay matrix 缺少记录 (%s, %s)\n' "$r" "$c" >&2
+		exit 1
+	}
+done
 
 printf 'PASS: real resolver replay matrix generated at %s\n' "$OUT_DIR"

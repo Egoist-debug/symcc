@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WRAPPER="$ROOT_DIR/unbound_experiment/run_unbound_afl_symcc.sh"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-dns-diff-cli-smoke.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -43,7 +42,6 @@ assert_file_not_contains() {
 
 HELP_OUT="$WORKDIR/help.txt"
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" help >"$HELP_OUT"
@@ -54,7 +52,6 @@ assert_file_contains "$HELP_OUT" "campaign-close"
 
 WINDOW_HELP_OUT="$WORKDIR/follow-diff-window.help.txt"
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" follow-diff-window --help >"$WINDOW_HELP_OUT"
@@ -62,7 +59,6 @@ assert_file_contains "$WINDOW_HELP_OUT" "--budget-sec"
 
 CLOSE_HELP_OUT="$WORKDIR/campaign-close.help.txt"
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" campaign-close --help >"$CLOSE_HELP_OUT"
@@ -70,7 +66,6 @@ assert_file_contains "$CLOSE_HELP_OUT" "--budget-sec"
 
 WINDOW_GUARD_ERR="$WORKDIR/follow-diff-window.guard.err"
 if env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	DNS_DIFF_CLI_TIMEOUT_SEC=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
@@ -86,7 +81,6 @@ assert_file_not_contains "$WINDOW_GUARD_ERR" "dns-diff: follow-diff-window 失�
 
 CLOSE_GUARD_ERR="$WORKDIR/campaign-close.guard.err"
 if env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	DNS_DIFF_CLI_TIMEOUT_SEC=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
@@ -102,7 +96,6 @@ assert_file_not_contains "$CLOSE_GUARD_ERR" "dns-diff: campaign-close 失败"
 
 REMOVED_ERR="$WORKDIR/removed-command.err"
 if env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" run >/dev/null 2>"$REMOVED_ERR"; then
@@ -121,7 +114,6 @@ printf '%s\n' \
 	'example.com. 300 IN A 1.2.3.4' >"$BIND_DUMP"
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" parse-cache bind9 "$BIND_DUMP" "$BIND_TSV" >/dev/null
@@ -129,13 +121,11 @@ assert_file_exists "$BIND_TSV"
 assert_file_contains "$BIND_TSV" $'bind9\t_default\texample.com.\tA\tA\tRRSET\trrset\t300\t1.2.3.4\tclass=IN'
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" follow-diff-once >/dev/null
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$WORKDIR/work" \
 	SRC_TREE="$ROOT_DIR" \
 	"$WRAPPER" triage-report >/dev/null

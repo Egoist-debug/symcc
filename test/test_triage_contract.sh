@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-triage-contract.XXXXXX")"
 FOLLOW_ROOT="$WORKDIR/follow_diff"
 SNAPSHOT_FILE="$WORKDIR/triage-snapshot.json"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -20,403 +20,180 @@ assert_file_exists() {
 	fi
 }
 
-write_fixture_root() {
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-from tools.dns_diff.cache_diff import build_cache_diff
-
-follow_root = pathlib.Path(sys.argv[1])
-follow_root.mkdir(parents=True, exist_ok=True)
-
-
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def shared_meta(sample_id: str) -> dict:
-    return {
-        "schema_version": 1,
-        "generated_at": "2026-03-23T00:00:00Z",
-        "sample_id": sample_id,
-    }
-
-
-def fingerprint_payload(sample_id: str) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "bind9.forwarding_path": "iterative",
-            "bind9.retry_seen": False,
-            "bind9.msg_cache_seen": False,
-            "bind9.rrset_cache_seen": False,
-            "bind9.negative_cache_seen": False,
-            "unbound.forwarding_path": "iterative",
-            "unbound.retry_seen": False,
-            "unbound.msg_cache_seen": False,
-            "unbound.rrset_cache_seen": False,
-            "unbound.negative_cache_seen": False,
-        }
-    )
-    return payload
-
-
-def stale_triage_payload(sample_id: str) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "status": "completed_no_diff",
-            "diff_class": "no_diff",
-            "filter_labels": ["legacy_label"],
-            "cluster_key": "legacy|no_diff|legacy_label",
-            "cache_delta_triggered": False,
-            "interesting_delta_count": 0,
-            "needs_manual_review": False,
-            "notes": ["legacy triage should be rewritten"],
-        }
-    )
-    return payload
-
-
-def cache_diff_empty(sample_id: str) -> dict:
-    return build_cache_diff(sample_id, [], [], [], [], False)
-
-
-def cache_diff_interesting(sample_id: str) -> dict:
-    rows = [("bind9", "_default", "www.example.", "A", "A", "answer",
-             "rrset", "300", "192.0.2.1", "class=IN")]
-    return build_cache_diff(sample_id, [], rows, [], [], True)
-
-
-fixtures = {
-    "failed_replay": {
-        "sample.meta.json": {
-            **shared_meta("failed_replay"),
-            "status": "failed",
-            "failure": {
-                "kind": "replay_error",
-                "message": "unbound.before 未生成有效文件: unbound.before.cache.txt",
-                "exit_code": 5,
-                "reason": "missing_artifact",
-                "stage": "unbound.before",
-                "resolver": "unbound",
-                "artifact_path": "unbound.before.cache.txt",
-            },
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": None,
-            "unbound.stderr_parse_status": None,
-        },
-        "cache_diff.json": cache_diff_empty("failed_replay"),
-        "state_fingerprint.json": fingerprint_payload("failed_replay"),
-        "triage.json": stale_triage_payload("failed_replay"),
-    },
-    "failed_replay_timeout": {
-        "sample.meta.json": {
-            **shared_meta("failed_replay_timeout"),
-            "status": "failed",
-            "failure": {
-                "kind": "replay_error",
-                "message": "unbound.before 超时，退出码=124",
-                "exit_code": 4,
-                "reason": "timeout",
-                "stage": "unbound.before",
-                "resolver": "unbound",
-                "returncode": 124,
-            },
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": None,
-            "unbound.stderr_parse_status": None,
-        },
-        "cache_diff.json": cache_diff_empty("failed_replay_timeout"),
-        "state_fingerprint.json": fingerprint_payload("failed_replay_timeout"),
-        "triage.json": stale_triage_payload("failed_replay_timeout"),
-    },
-    "failed_parse": {
-        "sample.meta.json": {
-            **shared_meta("failed_parse"),
-            "status": "completed",
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "missing_summary",
-        },
-        "cache_diff.json": cache_diff_empty("failed_parse"),
-        "state_fingerprint.json": fingerprint_payload("failed_parse"),
-        "triage.json": stale_triage_payload("failed_parse"),
-    },
-    "oracle_diff": {
-        "sample.meta.json": {
-            **shared_meta("oracle_diff"),
-            "status": "completed",
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": False,
-            "bind9.resolver_fetch_started": True,
-            "unbound.resolver_fetch_started": True,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        },
-        "cache_diff.json": cache_diff_empty("oracle_diff"),
-        "state_fingerprint.json": fingerprint_payload("oracle_diff"),
-        "triage.json": stale_triage_payload("oracle_diff"),
-    },
-    "cache_diff": {
-        "sample.meta.json": {
-            **shared_meta("cache_diff"),
-            "status": "completed",
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": True,
-            "bind9.resolver_fetch_started": True,
-            "unbound.resolver_fetch_started": True,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        },
-        "cache_diff.json": cache_diff_interesting("cache_diff"),
-        "state_fingerprint.json": fingerprint_payload("cache_diff"),
-        "triage.json": stale_triage_payload("cache_diff"),
-    },
+write_common_files() {
+	local dir="$1"
+	local id="$2"
+	local cache_diff_json="$3"
+	mkdir -p "$dir"
+	jq -n --arg id "$id" '{
+	  schema_version: 1,
+	  generated_at: "2026-03-23T00:00:00Z",
+	  sample_id: $id,
+	  "bind9.forwarding_path": "iterative",
+	  "bind9.retry_seen": false,
+	  "bind9.msg_cache_seen": false,
+	  "bind9.rrset_cache_seen": false,
+	  "bind9.negative_cache_seen": false,
+	  "unbound.forwarding_path": "iterative",
+	  "unbound.retry_seen": false,
+	  "unbound.msg_cache_seen": false,
+	  "unbound.rrset_cache_seen": false,
+	  "unbound.negative_cache_seen": false
+	}' >"$dir/state_fingerprint.json"
+	jq -n --arg id "$id" '{
+	  schema_version: 1,
+	  generated_at: "2026-03-23T00:00:00Z",
+	  sample_id: $id,
+	  status: "completed_no_diff",
+	  diff_class: "no_diff",
+	  filter_labels: ["legacy_label"],
+	  cluster_key: "legacy|no_diff|legacy_label",
+	  cache_delta_triggered: false,
+	  interesting_delta_count: 0,
+	  needs_manual_review: false,
+	  notes: ["legacy triage should be rewritten"]
+	}' >"$dir/triage.json"
+	printf '%s\n' "$cache_diff_json" >"$dir/cache_diff.json"
 }
 
-for sample_id, files in fixtures.items():
-    sample_dir = follow_root / sample_id
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    for filename, payload in files.items():
-        write_json(sample_dir / filename, payload)
-PY
+write_fixture_root() {
+	mkdir -p "$FOLLOW_ROOT"
+	local empty_diff
+	empty_diff='{"schema_version":1,"cache_comparison_version":1,"cache_comparison_status":"comparable","diff_detected":false,"resolver_diffs":[],"cache_delta_triggered":false,"interesting_delta_count":0,"bind9":{"has_cache_diff":false,"interesting_delta_count":0,"delta_items":[]},"unbound":{"has_cache_diff":false,"interesting_delta_count":0,"delta_items":[]}}'
+
+	write_common_files "$FOLLOW_ROOT/failed_replay" "failed_replay" "$empty_diff"
+	cat >"$FOLLOW_ROOT/failed_replay/sample.meta.json" <<'EOF'
+{"schema_version":1,"generated_at":"2026-03-23T00:00:00Z","sample_id":"failed_replay","status":"failed","failure":{"kind":"replay_error","message":"unbound.before 未生成有效文件: unbound.before.cache.txt","exit_code":5,"reason":"missing_artifact","stage":"unbound.before","resolver":"unbound","artifact_path":"unbound.before.cache.txt"}}
+EOF
+	cat >"$FOLLOW_ROOT/failed_replay/oracle.json" <<'EOF'
+{"bind9.stderr_parse_status":null,"unbound.stderr_parse_status":null}
+EOF
+
+	write_common_files "$FOLLOW_ROOT/failed_replay_timeout" "failed_replay_timeout" "$empty_diff"
+	cat >"$FOLLOW_ROOT/failed_replay_timeout/sample.meta.json" <<'EOF'
+{"schema_version":1,"generated_at":"2026-03-23T00:00:00Z","sample_id":"failed_replay_timeout","status":"failed","failure":{"kind":"replay_error","message":"unbound.before 超时，退出码=124","exit_code":4,"reason":"timeout","stage":"unbound.before","resolver":"unbound","returncode":124}}
+EOF
+	cat >"$FOLLOW_ROOT/failed_replay_timeout/oracle.json" <<'EOF'
+{"bind9.stderr_parse_status":null,"unbound.stderr_parse_status":null}
+EOF
+
+	write_common_files "$FOLLOW_ROOT/failed_parse" "failed_parse" "$empty_diff"
+	cat >"$FOLLOW_ROOT/failed_parse/sample.meta.json" <<'EOF'
+{"schema_version":1,"generated_at":"2026-03-23T00:00:00Z","sample_id":"failed_parse","status":"completed"}
+EOF
+	cat >"$FOLLOW_ROOT/failed_parse/oracle.json" <<'EOF'
+{"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"missing_summary"}
+EOF
+
+	write_common_files "$FOLLOW_ROOT/oracle_diff" "oracle_diff" "$empty_diff"
+	cat >"$FOLLOW_ROOT/oracle_diff/sample.meta.json" <<'EOF'
+{"schema_version":1,"generated_at":"2026-03-23T00:00:00Z","sample_id":"oracle_diff","status":"completed"}
+EOF
+	cat >"$FOLLOW_ROOT/oracle_diff/oracle.json" <<'EOF'
+{"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"ok","bind9.parse_ok":true,"unbound.parse_ok":false,"bind9.resolver_fetch_started":true,"unbound.resolver_fetch_started":true,"bind9.response_accepted":true,"unbound.response_accepted":true,"bind9.second_query_hit":false,"unbound.second_query_hit":false,"bind9.cache_entry_created":false,"unbound.cache_entry_created":false,"bind9.timeout":false,"unbound.timeout":false}
+EOF
+
+	local interesting_diff
+	interesting_diff='{"schema_version":1,"cache_comparison_version":1,"cache_comparison_status":"comparable","diff_detected":true,"resolver_diffs":["bind9_extra_cache_change"],"cache_delta_triggered":true,"interesting_delta_count":1,"bind9":{"has_cache_diff":true,"interesting_delta_count":1,"delta_items":[{"qname":"www.example.","rrtype":"A","rdata":"192.0.2.1"}]},"unbound":{"has_cache_diff":false,"interesting_delta_count":0,"delta_items":[]}}'
+	write_common_files "$FOLLOW_ROOT/cache_diff" "cache_diff" "$interesting_diff"
+	cat >"$FOLLOW_ROOT/cache_diff/sample.meta.json" <<'EOF'
+{"schema_version":1,"generated_at":"2026-03-23T00:00:00Z","sample_id":"cache_diff","status":"completed"}
+EOF
+	cat >"$FOLLOW_ROOT/cache_diff/oracle.json" <<'EOF'
+{"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"ok","bind9.parse_ok":true,"unbound.parse_ok":true,"bind9.resolver_fetch_started":true,"unbound.resolver_fetch_started":true,"bind9.response_accepted":true,"unbound.response_accepted":true,"bind9.second_query_hit":false,"unbound.second_query_hit":false,"bind9.cache_entry_created":false,"unbound.cache_entry_created":false,"bind9.timeout":false,"unbound.timeout":false}
+EOF
 }
 
 run_triage_rewrite() {
-	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
-		python3 -m tools.dns_diff.cli triage --root "$FOLLOW_ROOT" --rewrite >/dev/null
+	"$DNSLABCTL_BIN" triage --root "$FOLLOW_ROOT" --rewrite >/dev/null
+}
+
+check_sample() {
+	local id="$1"
+	local expr="$2"
+	jq -e "$expr" "$FOLLOW_ROOT/$id/triage.json" >/dev/null || {
+		printf 'ASSERT FAIL: triage contract 校验失败 (%s)\n' "$id" >&2
+		cat "$FOLLOW_ROOT/$id/triage.json" >&2
+		exit 1
+	}
 }
 
 assert_triage_contract() {
-	python3 - "$FOLLOW_ROOT" "$SNAPSHOT_FILE" <<'PY'
-import json
-import pathlib
-import sys
+	check_sample failed_replay '
+	  .status == "failed_replay" and .diff_class == "replay_incomplete" and
+	  .analysis_state == "excluded" and .exclude_reason == "infra_failure" and
+	  .semantic_outcome == "infra_failure" and
+	  .failure_bucket_primary == "infra_artifact_failure" and
+	  .failure_bucket_detail == "replay_missing_artifact" and
+	  .oracle_audit_candidate == false and .case_study_candidate == false and
+	  .manual_truth_status == "not_applicable" and .needs_manual_review == true and
+	  .failure_taxonomy_version == 1 and
+	  .cache_delta_triggered == false and .interesting_delta_count == 0 and
+	  (.filter_labels | index("oracle_missing") != null and index("replay_missing_artifact") != null) and
+	  (.cluster_key | startswith("failed_replay|replay_incomplete|") and contains("oracle_missing") and contains("replay_missing_artifact") and contains("fp:iterative->iterative"))
+	'
+	check_sample failed_replay_timeout '
+	  .status == "failed_replay" and .diff_class == "replay_incomplete" and
+	  .analysis_state == "unknown" and .exclude_reason == null and
+	  .semantic_outcome == "runtime_or_parse_failure" and
+	  .failure_bucket_primary == "target_runtime_failure" and
+	  .failure_bucket_detail == "replay_timeout" and
+	  .oracle_audit_candidate == false and .case_study_candidate == false and
+	  .manual_truth_status == "not_applicable" and .needs_manual_review == true and
+	  .failure_taxonomy_version == 1 and
+	  .cache_delta_triggered == false and .interesting_delta_count == 0 and
+	  (.filter_labels | index("oracle_missing") != null and index("replay_timeout") != null) and
+	  (.cluster_key | startswith("failed_replay|replay_incomplete|") and contains("oracle_missing") and contains("replay_timeout") and contains("fp:iterative->iterative"))
+	'
+	check_sample failed_parse '
+	  .status == "failed_parse" and .diff_class == "oracle_parse_incomplete" and
+	  .analysis_state == "unknown" and .exclude_reason == null and
+	  .semantic_outcome == "runtime_or_parse_failure" and
+	  .failure_bucket_primary == "input_parse_failure" and
+	  .failure_bucket_detail == "oracle_parse_incomplete" and
+	  .oracle_audit_candidate == false and .case_study_candidate == false and
+	  .manual_truth_status == "not_applicable" and .needs_manual_review == true and
+	  .failure_taxonomy_version == 1 and
+	  (.filter_labels | index("oracle_parse_incomplete") != null) and
+	  (.cluster_key | startswith("failed_parse|oracle_parse_incomplete|") and contains("oracle_parse_incomplete") and contains("fp:iterative->iterative"))
+	'
+	check_sample oracle_diff '
+	  .status == "completed_oracle_diff" and .diff_class == "oracle_diff" and
+	  .analysis_state == "included" and .exclude_reason == null and
+	  .semantic_outcome == "oracle_diff" and
+	  .failure_bucket_primary == "semantic_diff" and
+	  .failure_bucket_detail == "oracle_diff" and
+	  .oracle_audit_candidate == true and .case_study_candidate == true and
+	  .manual_truth_status == "not_started" and .needs_manual_review == true and
+	  .failure_taxonomy_version == 1 and
+	  (.filter_labels | index("oracle_diff") != null) and
+	  (.cluster_key | startswith("completed_oracle_diff|oracle_diff|") and contains("oracle_diff") and contains("fp:iterative->iterative"))
+	'
+	check_sample cache_diff '
+	  .status == "completed_cache_changed_needs_review" and .diff_class == "cache_diff_interesting" and
+	  .analysis_state == "included" and .exclude_reason == null and
+	  .semantic_outcome == "cache_diff_interesting" and
+	  .failure_bucket_primary == "semantic_diff" and
+	  .failure_bucket_detail == "cache_diff_interesting" and
+	  .oracle_audit_candidate == true and .case_study_candidate == true and
+	  .manual_truth_status == "not_started" and .needs_manual_review == true and
+	  .failure_taxonomy_version == 1 and
+	  .cache_delta_triggered == true and .interesting_delta_count == 1 and
+	  (.filter_labels | index("cache_diff_present") != null and index("cache_delta_review") != null and index("cache_delta_triggered") != null and index("cache_delta_items_present") != null) and
+	  (.cluster_key | startswith("completed_cache_changed_needs_review|cache_diff_interesting|") and contains("cache_delta_review") and contains("cache_delta_triggered") and contains("fp:iterative->iterative"))
+	'
 
-follow_root = pathlib.Path(sys.argv[1])
-snapshot_path = pathlib.Path(sys.argv[2])
-
-expected = {
-    "failed_replay": {
-        "status": "failed_replay",
-        "diff_class": "replay_incomplete",
-        "analysis_state": "excluded",
-        "exclude_reason": "infra_failure",
-        "semantic_outcome": "infra_failure",
-        "failure_bucket_primary": "infra_artifact_failure",
-        "failure_bucket_detail": "replay_missing_artifact",
-        "oracle_audit_candidate": False,
-        "case_study_candidate": False,
-        "manual_truth_status": "not_applicable",
-        "needs_manual_review": True,
-        "required_labels": {"oracle_missing", "replay_missing_artifact"},
-        "cluster_tokens": {"oracle_missing", "replay_missing_artifact", "fp:iterative->iterative"},
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-    },
-    "failed_replay_timeout": {
-        "status": "failed_replay",
-        "diff_class": "replay_incomplete",
-        "analysis_state": "unknown",
-        "exclude_reason": None,
-        "semantic_outcome": "runtime_or_parse_failure",
-        "failure_bucket_primary": "target_runtime_failure",
-        "failure_bucket_detail": "replay_timeout",
-        "oracle_audit_candidate": False,
-        "case_study_candidate": False,
-        "manual_truth_status": "not_applicable",
-        "needs_manual_review": True,
-        "required_labels": {"oracle_missing", "replay_timeout"},
-        "cluster_tokens": {"oracle_missing", "replay_timeout", "fp:iterative->iterative"},
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-    },
-    "failed_parse": {
-        "status": "failed_parse",
-        "diff_class": "oracle_parse_incomplete",
-        "analysis_state": "unknown",
-        "exclude_reason": None,
-        "semantic_outcome": "runtime_or_parse_failure",
-        "failure_bucket_primary": "input_parse_failure",
-        "failure_bucket_detail": "oracle_parse_incomplete",
-        "oracle_audit_candidate": False,
-        "case_study_candidate": False,
-        "manual_truth_status": "not_applicable",
-        "needs_manual_review": True,
-        "required_labels": {"oracle_parse_incomplete"},
-        "cluster_tokens": {"oracle_parse_incomplete", "fp:iterative->iterative"},
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-    },
-    "oracle_diff": {
-        "status": "completed_oracle_diff",
-        "diff_class": "oracle_diff",
-        "analysis_state": "included",
-        "exclude_reason": None,
-        "semantic_outcome": "oracle_diff",
-        "failure_bucket_primary": "semantic_diff",
-        "failure_bucket_detail": "oracle_diff",
-        "oracle_audit_candidate": True,
-        "case_study_candidate": True,
-        "manual_truth_status": "not_started",
-        "needs_manual_review": True,
-        "required_labels": {"oracle_diff"},
-        "cluster_tokens": {"oracle_diff", "fp:iterative->iterative"},
-        "cache_delta_triggered": False,
-        "interesting_delta_count": 0,
-    },
-    "cache_diff": {
-        "status": "completed_cache_changed_needs_review",
-        "diff_class": "cache_diff_interesting",
-        "analysis_state": "included",
-        "exclude_reason": None,
-        "semantic_outcome": "cache_diff_interesting",
-        "failure_bucket_primary": "semantic_diff",
-        "failure_bucket_detail": "cache_diff_interesting",
-        "oracle_audit_candidate": True,
-        "case_study_candidate": True,
-        "manual_truth_status": "not_started",
-        "needs_manual_review": True,
-        "required_labels": {
-            "cache_diff_present",
-            "cache_delta_review",
-            "cache_delta_triggered",
-            "cache_delta_items_present",
-        },
-        "cluster_tokens": {"cache_delta_review", "cache_delta_triggered", "fp:iterative->iterative"},
-        "cache_delta_triggered": True,
-        "interesting_delta_count": 1,
-    },
-}
-
-snapshot = {}
-for sample_id, rules in expected.items():
-    triage_path = follow_root / sample_id / "triage.json"
-    triage = json.loads(triage_path.read_text(encoding="utf-8"))
-
-    for field in (
-        "status",
-        "diff_class",
-        "analysis_state",
-        "exclude_reason",
-        "semantic_outcome",
-        "failure_bucket_primary",
-        "failure_bucket_detail",
-        "oracle_audit_candidate",
-        "case_study_candidate",
-        "manual_truth_status",
-        "needs_manual_review",
-    ):
-        if triage.get(field) != rules[field]:
-            raise SystemExit(
-                f"ASSERT FAIL: {sample_id}.triage[{field!r}]={triage.get(field)!r} != {rules[field]!r}"
-            )
-
-    if triage.get("analysis_state") != "excluded" and triage.get("exclude_reason") is not None:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.exclude_reason 仅允许 excluded 场景非空: {triage.get('exclude_reason')!r}"
-        )
-    if triage.get("failure_taxonomy_version") != 1:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.failure_taxonomy_version={triage.get('failure_taxonomy_version')!r} != 1"
-        )
-
-    if triage.get("cache_delta_triggered") is not rules["cache_delta_triggered"]:
-        raise SystemExit(
-            "ASSERT FAIL: "
-            f"{sample_id}.triage['cache_delta_triggered']={triage.get('cache_delta_triggered')!r} "
-            f"!= {rules['cache_delta_triggered']!r}"
-        )
-    if triage.get("interesting_delta_count") != rules["interesting_delta_count"]:
-        raise SystemExit(
-            "ASSERT FAIL: "
-            f"{sample_id}.triage['interesting_delta_count']={triage.get('interesting_delta_count')!r} "
-            f"!= {rules['interesting_delta_count']!r}"
-        )
-
-    labels = triage.get("filter_labels")
-    if not isinstance(labels, list):
-        raise SystemExit(f"ASSERT FAIL: {sample_id}.triage.filter_labels 应为数组")
-    missing_labels = sorted(label for label in rules["required_labels"] if label not in labels)
-    if missing_labels:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.filter_labels 缺少 {missing_labels!r}: {labels!r}"
-        )
-
-    cluster_key = triage.get("cluster_key")
-    prefix = f"{rules['status']}|{rules['diff_class']}|"
-    if not isinstance(cluster_key, str) or not cluster_key.startswith(prefix):
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.cluster_key 前缀不符合预期: {cluster_key!r} !^ {prefix!r}"
-        )
-    missing_tokens = sorted(
-        token for token in rules["cluster_tokens"] if token not in cluster_key
-    )
-    if missing_tokens:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.triage.cluster_key 缺少关键 token {missing_tokens!r}: {cluster_key!r}"
-        )
-
-    snapshot[sample_id] = {
-        "status": triage["status"],
-        "diff_class": triage["diff_class"],
-        "analysis_state": triage["analysis_state"],
-        "exclude_reason": triage["exclude_reason"],
-        "semantic_outcome": triage["semantic_outcome"],
-        "failure_bucket_primary": triage["failure_bucket_primary"],
-        "failure_bucket_detail": triage["failure_bucket_detail"],
-        "oracle_audit_candidate": triage["oracle_audit_candidate"],
-        "case_study_candidate": triage["case_study_candidate"],
-        "manual_truth_status": triage["manual_truth_status"],
-        "filter_labels": labels,
-        "cluster_key": cluster_key,
-        "cache_delta_triggered": triage["cache_delta_triggered"],
-        "interesting_delta_count": triage["interesting_delta_count"],
-        "needs_manual_review": triage["needs_manual_review"],
-    }
-
-if snapshot_path.exists():
-    previous = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    if previous != snapshot:
-        raise SystemExit(
-            "ASSERT FAIL: 第二次 triage --rewrite 结果发生漂移: "
-            f"previous={previous!r} current={snapshot!r}"
-        )
-else:
-    snapshot_path.write_text(
-        json.dumps(snapshot, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-PY
+	local current_snap="$WORKDIR/triage-current.json"
+	jq -S '{status,diff_class,analysis_state,exclude_reason,semantic_outcome,failure_bucket_primary,failure_bucket_detail,oracle_audit_candidate,case_study_candidate,manual_truth_status,filter_labels,cluster_key,cache_delta_triggered,interesting_delta_count,needs_manual_review}' \
+		"$FOLLOW_ROOT"/*/triage.json >"$current_snap"
+	if [ -f "$SNAPSHOT_FILE" ]; then
+		cmp -s "$SNAPSHOT_FILE" "$current_snap" || {
+			printf 'ASSERT FAIL: 第二次 triage --rewrite 结果发生漂移\n' >&2
+			exit 1
+		}
+	else
+		cp "$current_snap" "$SNAPSHOT_FILE"
+	fi
 }
 
 write_fixture_root

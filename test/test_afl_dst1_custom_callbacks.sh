@@ -30,11 +30,8 @@ if [ ! -f "$LIB_PATH" ]; then
   exit 1
 fi
 
-python3 - "$HELPER_CPP" <<'PY'
-from pathlib import Path
-import sys
-
-code = r'''#include "DST1Mutator.h"
+cat <<'CPP' >"$HELPER_CPP"
+#include "DST1Mutator.h"
 #include "DST1Transcript.h"
 #include "FormatAwareGenerator.h"
 
@@ -641,10 +638,7 @@ int main(int argc, char **argv) {
   std::cout << "PASS all_custom_callback_checks" << std::endl;
   return 0;
 }
-'''
-
-Path(sys.argv[1]).write_text(code, encoding='utf-8')
-PY
+CPP
 
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Wpedantic -pthread \
   -I"$ROOT_DIR/gen_input/include" \

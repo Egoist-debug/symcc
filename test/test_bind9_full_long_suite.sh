@@ -17,7 +17,6 @@ OUT="$(
 		PRODUCER_SMOKE_SEC=9 \
 		RESOLVER_LONG_BUDGET_SEC=600 \
 		RESOLVER_REPEAT_COUNT=5 \
-		RESOLVER_REPLAY_BACKEND=dnslabctl \
 		LIVE_SEED_SYNC_INTERVAL_SEC=300 \
 		RESOLVER_FEEDBACK_SCAN_INTERVAL_SEC=300 \
 		RESOLVERS="dnsmasq smartdns" \
@@ -92,8 +91,8 @@ printf '%s\n' "$OUT" | grep -F "RESOLVERS=dnsmasq smartdns" >/dev/null || {
 	printf 'ASSERT FAIL: dry-run resolver 未保留 resolver 列表\n' >&2
 	exit 1
 }
-printf '%s\n' "$OUT" | grep -F "DNS_DIFF_REPLAY_BACKEND=dnslabctl" >/dev/null || {
-	printf 'ASSERT FAIL: dry-run resolver 未启用 dnslabctl backend\n' >&2
+printf '%s\n' "$OUT" | grep -F "command=$ROOT_DIR/scripts/run_real_campaign_matrix_multi_resolver.sh" >/dev/null || {
+	printf 'ASSERT FAIL: dry-run resolver 未打印 matrix 命令路径\n' >&2
 	exit 1
 }
 printf '%s\n' "$OUT" | grep -F "_resolver_summary" >/dev/null || {
@@ -110,25 +109,20 @@ if printf '%s\n' "$OUT" | grep -F "freeze-seeds" >/dev/null; then
 	printf 'ASSERT FAIL: all 不应再包含 freeze-seeds\n' >&2
 	exit 1
 fi
-python3 - "$OUT" <<'PY'
-import sys
-
-lines = sys.argv[1].splitlines()
-
-def index_of(prefix: str) -> int:
-    for index, line in enumerate(lines):
-        if line.startswith(prefix):
-            return index
-    raise SystemExit(f"ASSERT FAIL: 缺少输出行: {prefix}")
-
-producer_long_index = index_of("DRY-RUN producer-long duration=7200")
-sync_index = index_of("DRY-RUN live-seed-sync interval_sec=300")
-resolver_index = index_of("DRY-RUN resolver-long")
-if not producer_long_index < sync_index < resolver_index:
-    raise SystemExit(
-        "ASSERT FAIL: all 必须启动 producer-long 后建立 live seed handoff，再启动 resolver-long"
-    )
-PY
+printf '%s\n' "$OUT" | awk '
+  index($0, "DRY-RUN producer-long duration=7200") == 1 && !p { p = NR }
+  index($0, "DRY-RUN live-seed-sync interval_sec=300") == 1 && !s { s = NR }
+  index($0, "DRY-RUN resolver-long") == 1 && !r { r = NR }
+  END {
+    if (!p) { print "ASSERT FAIL: 缺少输出行: DRY-RUN producer-long duration=7200" > "/dev/stderr"; exit 1 }
+    if (!s) { print "ASSERT FAIL: 缺少输出行: DRY-RUN live-seed-sync interval_sec=300" > "/dev/stderr"; exit 1 }
+    if (!r) { print "ASSERT FAIL: 缺少输出行: DRY-RUN resolver-long" > "/dev/stderr"; exit 1 }
+    if (!(p < s && s < r)) {
+      print "ASSERT FAIL: all 必须启动 producer-long 后建立 live seed handoff，再启动 resolver-long" > "/dev/stderr"
+      exit 1
+    }
+  }
+'
 
 "$ROOT_DIR/scripts/run_bind9_full_long_suite.sh" --help | grep -F "producer-long" >/dev/null || {
 	printf 'ASSERT FAIL: help 未包含 producer-long\n' >&2
@@ -178,17 +172,11 @@ printf '%s\n' "$SYNC_OUT" | grep -F "live seed handoff: $LIVE_QUEUE_DIR" >/dev/n
 	printf 'ASSERT FAIL: sync-live-seeds 未输出 live handoff queue\n' >&2
 	exit 1
 }
-python3 - "$LIVE_HANDOFF_DIR/live_seed_manifest.json" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("file_count") != 2:
-    raise SystemExit(f"ASSERT FAIL: manifest file_count 非 2: {payload!r}")
-if not payload.get("live_seed_batch_id"):
-    raise SystemExit(f"ASSERT FAIL: manifest 缺少 live_seed_batch_id: {payload!r}")
-PY
+jq -e '.file_count == 2 and (.live_seed_batch_id | type == "string" and length > 0)' "$LIVE_HANDOFF_DIR/live_seed_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: live_seed_manifest.json 校验失败\n' >&2
+	cat "$LIVE_HANDOFF_DIR/live_seed_manifest.json" >&2
+	exit 1
+}
 
 printf 'seed-c\n' >"$QUEUE_DIR/id:000003,orig:c"
 env \
@@ -225,44 +213,36 @@ HIGH_SAMPLE="$LIVE_QUEUE_DIR/id:000002,orig:b"
 LOW_SAMPLE="$LIVE_QUEUE_DIR/id:000001,orig:a"
 PRODUCER_HIGH_SAMPLE="$QUEUE_DIR/id:000002,orig:b"
 PRODUCER_LOW_SAMPLE="$QUEUE_DIR/id:000001,orig:a"
-python3 - "$RUN_ROOT/semantic_frontier_manifest.json" "$RUN_ROOT/high_value_samples.txt" "$HIGH_SAMPLE" "$LOW_SAMPLE" <<'PY'
-import json
-import pathlib
-import sys
-
-manifest = pathlib.Path(sys.argv[1])
-text_manifest = pathlib.Path(sys.argv[2])
-high_sample = pathlib.Path(sys.argv[3]).resolve()
-low_sample = pathlib.Path(sys.argv[4]).resolve()
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": "2026-06-03T00:00:00Z",
-    "root": str(manifest.parent.resolve()),
-    "entries": [
-        {
-            "sample_path": str(low_sample),
-            "sample_id": "low",
-            "analysis_state": "included",
-            "semantic_outcome": "no_diff",
-            "oracle_audit_candidate": False,
-            "needs_manual_review": False,
-            "priority_tier": 0,
-        },
-        {
-            "sample_path": str(high_sample),
-            "sample_id": "high",
-            "analysis_state": "included",
-            "semantic_outcome": "oracle_diff",
-            "oracle_audit_candidate": False,
-            "needs_manual_review": False,
-            "priority_tier": 3,
-        },
-    ],
-}
-manifest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-text_manifest.write_text(str(high_sample) + "\n", encoding="utf-8")
-PY
+HIGH_SAMPLE_REAL="$(cd "$(dirname "$HIGH_SAMPLE")" && pwd -P)/$(basename "$HIGH_SAMPLE")"
+LOW_SAMPLE_REAL="$(cd "$(dirname "$LOW_SAMPLE")" && pwd -P)/$(basename "$LOW_SAMPLE")"
+RUN_ROOT_REAL="$(cd "$RUN_ROOT" && pwd -P)"
+jq -n --arg root "$RUN_ROOT_REAL" --arg low "$LOW_SAMPLE_REAL" --arg high "$HIGH_SAMPLE_REAL" '{
+  contract_name: "semantic_frontier_manifest",
+  contract_version: 1,
+  generated_at: "2026-06-03T00:00:00Z",
+  root: $root,
+  entries: [
+    {
+      sample_path: $low,
+      sample_id: "low",
+      analysis_state: "included",
+      semantic_outcome: "no_diff",
+      oracle_audit_candidate: false,
+      needs_manual_review: false,
+      priority_tier: 0
+    },
+    {
+      sample_path: $high,
+      sample_id: "high",
+      analysis_state: "included",
+      semantic_outcome: "oracle_diff",
+      oracle_audit_candidate: false,
+      needs_manual_review: false,
+      priority_tier: 3
+    }
+  ]
+}' >"$RUN_ROOT/semantic_frontier_manifest.json"
+printf '%s\n' "$HIGH_SAMPLE_REAL" >"$RUN_ROOT/high_value_samples.txt"
 FEEDBACK_OUT="$(
 	env \
 		PRODUCER_WORK_DIR="$PRODUCER_WORK" \
@@ -282,30 +262,24 @@ printf '%s\n' "$FEEDBACK_OUT" | grep -F "resolver feedback:" >/dev/null || {
 	printf 'ASSERT FAIL: scan-resolver-feedback 未写 producer semantic frontier manifest\n' >&2
 	exit 1
 }
-python3 - "$PRODUCER_WORK/high_value_samples.txt" "$PRODUCER_WORK/semantic_frontier_manifest.json" "$PRODUCER_HIGH_SAMPLE" "$PRODUCER_LOW_SAMPLE" "$LOW_SAMPLE" <<'PY'
-import json
-import pathlib
-import sys
-
-text_manifest = pathlib.Path(sys.argv[1])
-json_manifest = pathlib.Path(sys.argv[2])
-high_sample = str(pathlib.Path(sys.argv[3]).resolve())
-producer_low_sample = str(pathlib.Path(sys.argv[4]).resolve())
-live_low_sample = str(pathlib.Path(sys.argv[5]).resolve())
-lines = text_manifest.read_text(encoding="utf-8").splitlines()
-if lines != [high_sample]:
-	raise SystemExit(f"ASSERT FAIL: high_value manifest 内容不正确: {lines!r}")
-payload = json.loads(json_manifest.read_text(encoding="utf-8"))
-entries = payload.get("entries")
-if not isinstance(entries, list) or len(entries) != 1:
-    raise SystemExit(f"ASSERT FAIL: semantic frontier entries 不正确: {payload!r}")
-entry = entries[0]
-if entry.get("sample_path") != high_sample or entry.get("priority_tier") != 3:
-	raise SystemExit(f"ASSERT FAIL: semantic frontier entry 不正确: {entry!r}")
-serialized = json.dumps(payload, ensure_ascii=False)
-if producer_low_sample in serialized or live_low_sample in serialized:
-	raise SystemExit("ASSERT FAIL: semantic frontier 不应包含 priority_tier=0 的 no_diff 样本")
-PY
+PRODUCER_HIGH_REAL="$(cd "$(dirname "$PRODUCER_HIGH_SAMPLE")" && pwd -P)/$(basename "$PRODUCER_HIGH_SAMPLE")"
+PRODUCER_LOW_REAL="$(cd "$(dirname "$PRODUCER_LOW_SAMPLE")" && pwd -P)/$(basename "$PRODUCER_LOW_SAMPLE")"
+[ "$(cat "$PRODUCER_WORK/high_value_samples.txt")" = "$PRODUCER_HIGH_REAL" ] || {
+	printf 'ASSERT FAIL: high_value manifest 内容不正确\n' >&2
+	cat "$PRODUCER_WORK/high_value_samples.txt" >&2
+	exit 1
+}
+jq -e --arg h "$PRODUCER_HIGH_REAL" --arg pl "$PRODUCER_LOW_REAL" --arg ll "$LOW_SAMPLE_REAL" '
+  (.entries | type == "array" and length == 1) and
+  .entries[0].sample_path == $h and
+  .entries[0].priority_tier == 3 and
+  ((tostring | contains($pl)) | not) and
+  ((tostring | contains($ll)) | not)
+' "$PRODUCER_WORK/semantic_frontier_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: semantic frontier entries 不正确\n' >&2
+	cat "$PRODUCER_WORK/semantic_frontier_manifest.json" >&2
+	exit 1
+}
 
 MAPPED_STAMP=resolver-copy-feedback
 MAPPED_FEEDBACK_ROOT="$WORKDIR/live-suite/resolver_long_matrix/$MAPPED_STAMP"
@@ -314,62 +288,44 @@ MAPPED_RESOLVER_QUEUE="$MAPPED_FEEDBACK_ROOT/dnsmasq/afl_out/master/queue"
 mkdir -p "$MAPPED_RUN_ROOT" "$MAPPED_RESOLVER_QUEUE"
 MAPPED_RESOLVER_SAMPLE="$MAPPED_RESOLVER_QUEUE/id:000001,orig:$(basename "$HIGH_SAMPLE")"
 cp "$HIGH_SAMPLE" "$MAPPED_RESOLVER_SAMPLE"
-python3 - "$MAPPED_RUN_ROOT/semantic_frontier_manifest.json" "$MAPPED_RESOLVER_SAMPLE" <<'PY'
-import json
-import pathlib
-import sys
-
-manifest = pathlib.Path(sys.argv[1])
-resolver_sample = pathlib.Path(sys.argv[2]).resolve()
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": "2026-06-03T00:00:00Z",
-    "root": str(manifest.parent.resolve()),
-    "entries": [
-        {
-            "sample_path": str(resolver_sample),
-            "sample_id": "resolver-copy",
-            "analysis_state": "included",
-            "semantic_outcome": "oracle_diff",
-            "oracle_audit_candidate": False,
-            "needs_manual_review": False,
-            "priority_tier": 3,
-        },
-    ],
-}
-manifest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-PY
+MAPPED_RESOLVER_REAL="$(cd "$(dirname "$MAPPED_RESOLVER_SAMPLE")" && pwd -P)/$(basename "$MAPPED_RESOLVER_SAMPLE")"
+MAPPED_ROOT_REAL="$(cd "$MAPPED_RUN_ROOT" && pwd -P)"
+jq -n --arg root "$MAPPED_ROOT_REAL" --arg rs "$MAPPED_RESOLVER_REAL" '{
+  contract_name: "semantic_frontier_manifest",
+  contract_version: 1,
+  generated_at: "2026-06-03T00:00:00Z",
+  root: $root,
+  entries: [
+    {
+      sample_path: $rs,
+      sample_id: "resolver-copy",
+      analysis_state: "included",
+      semantic_outcome: "oracle_diff",
+      oracle_audit_candidate: false,
+      needs_manual_review: false,
+      priority_tier: 3
+    }
+  ]
+}' >"$MAPPED_RUN_ROOT/semantic_frontier_manifest.json"
 env \
 	PRODUCER_WORK_DIR="$PRODUCER_WORK" \
 	SUITE_ROOT="$WORKDIR/live-suite" \
 	STAMP="$MAPPED_STAMP" \
 	"$ROOT_DIR/scripts/run_bind9_full_long_suite.sh" scan-resolver-feedback >/dev/null
-python3 - "$PRODUCER_WORK/high_value_samples.txt" "$PRODUCER_WORK/semantic_frontier_manifest.json" "$PRODUCER_HIGH_SAMPLE" "$MAPPED_RESOLVER_SAMPLE" <<'PY'
-import json
-import pathlib
-import sys
-
-text_manifest = pathlib.Path(sys.argv[1])
-json_manifest = pathlib.Path(sys.argv[2])
-expected_sample = str(pathlib.Path(sys.argv[3]).resolve())
-resolver_copy = str(pathlib.Path(sys.argv[4]).resolve())
-lines = text_manifest.read_text(encoding="utf-8").splitlines()
-if lines != [expected_sample]:
-	raise SystemExit(
-		"ASSERT FAIL: resolver feedback 副本路径应映射回 producer AFL queue 样本:\n"
-		f"actual={lines!r}\nexpected={[expected_sample]!r}"
-	)
-payload = json.loads(json_manifest.read_text(encoding="utf-8"))
-entries = payload.get("entries")
-if not isinstance(entries, list) or len(entries) != 1:
-    raise SystemExit(f"ASSERT FAIL: resolver-copy semantic frontier entries 不正确: {payload!r}")
-entry = entries[0]
-if entry.get("sample_path") != expected_sample:
-	raise SystemExit(f"ASSERT FAIL: resolver-copy sample_path 未映射回 producer queue 样本: {entry!r}")
-if resolver_copy in json.dumps(payload, ensure_ascii=False):
-	raise SystemExit("ASSERT FAIL: producer semantic frontier 不应保留 resolver queue 副本路径")
-PY
+[ "$(cat "$PRODUCER_WORK/high_value_samples.txt")" = "$PRODUCER_HIGH_REAL" ] || {
+	printf 'ASSERT FAIL: resolver feedback 副本路径应映射回 producer AFL queue 样本:\nactual=%s\nexpected=%s\n' \
+		"$(cat "$PRODUCER_WORK/high_value_samples.txt")" "$PRODUCER_HIGH_REAL" >&2
+	exit 1
+}
+jq -e --arg exp "$PRODUCER_HIGH_REAL" --arg copy "$MAPPED_RESOLVER_REAL" '
+  (.entries | type == "array" and length == 1) and
+  .entries[0].sample_path == $exp and
+  ((tostring | contains($copy)) | not)
+' "$PRODUCER_WORK/semantic_frontier_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: resolver-copy semantic frontier 校验失败\n' >&2
+	cat "$PRODUCER_WORK/semantic_frontier_manifest.json" >&2
+	exit 1
+}
 
 RUN_ALL_PROBE="$WORKDIR/run_all_failure_probe.sh"
 RUN_ALL_PRODUCER_PID="$WORKDIR/run_all_producer.pid"

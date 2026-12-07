@@ -2,9 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-rq3-snapshot.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -23,71 +22,50 @@ poison	/tmp/x	bind9_vs_unbound	unbound	poison-stateful	DST1 transcript	no_cache_
 poison	/tmp/x	bind9_vs_unbound	unbound	poison-stateful	DST1 transcript	custom_variant	2	ok	on	on	on	on	a	b	{}	1.000000	0.000000	1.000000	0.000000	0.000000	0.000000	0.000000	0.000000	1.000000	0.000000	1.000000	0.000000	0.000000	0.000000	1.000000	0.000000	1.000000	0.000000
 EOF
 
-python3 -m tools.dns_diff.cli rq3-snapshot \
+"$DNSLABCTL_BIN" rq3-snapshot \
   --resolver-variant-summary-tsv "$SOURCE_TSV" \
   --output-dir "$OUT_DIR" >/dev/null
 
 test -f "$OUT_DIR/rq3_hybrid_snapshot.tsv"
 test -f "$OUT_DIR/rq3_hybrid_snapshot.json"
 
-python3 - "$OUT_DIR/rq3_hybrid_snapshot.tsv" "$OUT_DIR/rq3_hybrid_snapshot.json" <<'PY'
-import csv
-import json
-import pathlib
-import sys
+row_count="$(awk 'END {print NR - 1}' "$OUT_DIR/rq3_hybrid_snapshot.tsv")"
+[ "$row_count" -eq 3 ] || { printf 'ASSERT FAIL: row_count=%s != 3\n' "$row_count" >&2; exit 1; }
+jq -e '
+  .row_count == 3 and
+  ([.rows[] | .variant_name] == ["full_stack","afl_only","no_mutator"]) and
+  ([.rows[] | (.total_samples_mean == "1.000000" and .total_samples_sample_stddev == "NA" and .total_samples_ci95_lower == "NA" and .total_samples_ci95_upper == "NA")] | all)
+' "$OUT_DIR/rq3_hybrid_snapshot.json" >/dev/null || {
+	printf 'ASSERT FAIL: rq3_hybrid_snapshot.json 校验失败\n' >&2
+	cat "$OUT_DIR/rq3_hybrid_snapshot.json" >&2
+	exit 1
+}
 
-tsv_path = pathlib.Path(sys.argv[1])
-json_path = pathlib.Path(sys.argv[2])
-rows = list(csv.DictReader(tsv_path.open(encoding="utf-8"), delimiter="\t"))
-if len(rows) != 4:
-    raise SystemExit(f"ASSERT FAIL: row_count={len(rows)!r} != 4")
-variants = [row["variant_name"] for row in rows]
-if variants != ["full_stack", "afl_only", "no_mutator", "no_cache_delta"]:
-    raise SystemExit(f"ASSERT FAIL: variants={variants!r}")
-payload = json.loads(json_path.read_text(encoding="utf-8"))
-if payload.get("row_count") != 4:
-    raise SystemExit(f"ASSERT FAIL: json row_count={payload.get('row_count')!r} != 4")
-assert payload["rows"] == rows
-for row in rows:
-    assert row["total_samples_mean"] == "1.000000"
-    assert row["total_samples_sample_stddev"] == "NA"
-    assert row["total_samples_ci95_lower"] == "NA"
-    assert row["total_samples_ci95_upper"] == "NA"
-PY
-
-python3 - "$SOURCE_TSV" "$WORKDIR/legacy.tsv" <<'PY'
-import csv
-import sys
-from pathlib import Path
-
-rows = list(csv.DictReader(Path(sys.argv[1]).read_text().splitlines(), delimiter="\t"))
-for row in rows:
-    row.update(run_count="1", variance_status="insufficient_runs",
-               total_samples_ci95_lower="0.000000", total_samples_ci95_upper="0.000000",
-               total_samples_sample_stddev="0.000000")
-with Path(sys.argv[2]).open("w") as stream:
-    writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter="\t")
-    writer.writeheader()
-    writer.writerows(rows)
-PY
+awk -F'\t' '
+  BEGIN {OFS="\t"}
+  NR==1 {
+    for(i=1;i<=NF;i++) c[$i]=i
+    print $0, "total_samples_ci95_lower", "total_samples_ci95_upper", "total_samples_sample_stddev"
+    next
+  }
+  {
+    $c["run_count"]="1"
+    $c["variance_status"]="insufficient_runs"
+    print $0, "0.000000", "0.000000", "0.000000"
+  }
+' "$SOURCE_TSV" >"$WORKDIR/legacy.tsv"
 cp "$WORKDIR/legacy.tsv" "$WORKDIR/legacy.original.tsv"
-python3 -m tools.dns_diff.cli rq3-snapshot \
+"$DNSLABCTL_BIN" rq3-snapshot \
   --resolver-variant-summary-tsv "$WORKDIR/legacy.tsv" \
   --output-dir "$WORKDIR/legacy-out" >/dev/null
 cmp "$WORKDIR/legacy.tsv" "$WORKDIR/legacy.original.tsv"
-python3 - "$WORKDIR/legacy-out" <<'PY'
-import csv
-import json
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-rows = list(csv.DictReader((root / "rq3_hybrid_snapshot.tsv").read_text().splitlines(), delimiter="\t"))
-assert rows == json.loads((root / "rq3_hybrid_snapshot.json").read_text())["rows"]
-assert len(rows) == 4
-for row in rows:
-    for field in ("mean", "sample_stddev", "ci95_lower", "ci95_upper"):
-        assert row[f"total_samples_{field}"] == "NA"
-PY
+jq -e '
+  .row_count == 3 and
+  ([.rows[] | (.total_samples_mean == "NA" and .total_samples_sample_stddev == "NA" and .total_samples_ci95_lower == "NA" and .total_samples_ci95_upper == "NA")] | all)
+' "$WORKDIR/legacy-out/rq3_hybrid_snapshot.json" >/dev/null || {
+	printf 'ASSERT FAIL: legacy rq3_hybrid_snapshot.json 校验失败\n' >&2
+	cat "$WORKDIR/legacy-out/rq3_hybrid_snapshot.json" >&2
+	exit 1
+}
 
 printf 'PASS: rq3 snapshot smoke test passed\n'

@@ -30,25 +30,7 @@ assert_file_contains() {
 	fi
 }
 
-python3 - "$WORKDIR/sample.bin" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-response = (
-    b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
-    b'\x07example\x03com\x00\x00\x01\x00\x01'
-    b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04'
-)
-post = b'\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-wire = bytearray(b'DST1')
-wire += bytes([1, 2])
-wire += len(query).to_bytes(2, "little")
-wire += len(response).to_bytes(2, "little")
-wire += query + response + post
-path.write_bytes(wire)
-PY
+printf 'DST1\x01\x02\x1d\x00\x2d\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$WORKDIR/sample.bin"
 
 "$DNSLABCTL_BIN" adapter-build \
 	--resolver maradns \
@@ -68,7 +50,7 @@ assert_file_exists "$RUN_ROOT/maradns.stderr"
 assert_file_exists "$RUN_ROOT/maradns.native.log"
 assert_file_exists "$RUN_ROOT/maradns.after.cache.txt"
 
-PYTHONPATH="$ROOT_DIR" python3 -m tools.dns_diff.cli parse-cache maradns \
+"$DNSLABCTL_BIN" parse-cache maradns \
 	"$RUN_ROOT/maradns.after.cache.txt" "$PARSED_TSV" >/dev/null
 
 assert_file_exists "$PARSED_TSV"

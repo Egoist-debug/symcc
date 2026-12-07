@@ -32,84 +32,27 @@ assert_file_contains() {
 	fi
 }
 
-mkdir -p "$FOLLOW_ROOT" "$BAD_ROOT" "$MANIFEST_DIR"
+mkdir -p "$FOLLOW_ROOT/sample-a" "$FOLLOW_ROOT/sample-b" "$BAD_ROOT/sample-bad" "$MANIFEST_DIR"
 
-python3 - "$FOLLOW_ROOT" "$BAD_ROOT" <<'PY'
-import json
-import pathlib
-import sys
+printf 'sample-a' >"$FOLLOW_ROOT/sample-a/sample.bin"
+SAMPLE_A_REAL="$(cd "$FOLLOW_ROOT/sample-a" && pwd -P)/sample.bin"
+jq -n --arg src "$SAMPLE_A_REAL" '{sample_id:"sample-a",source_queue_file:$src}' >"$FOLLOW_ROOT/sample-a/sample.meta.json"
+jq -n '{
+  sample_id:"sample-a",status:"completed_oracle_diff",cluster_key:"cluster-a",
+  analysis_state:"included",semantic_outcome:"oracle_diff",oracle_audit_candidate:true,
+  needs_manual_review:true,filter_labels:[]
+}' >"$FOLLOW_ROOT/sample-a/triage.json"
 
-follow_root = pathlib.Path(sys.argv[1])
-bad_root = pathlib.Path(sys.argv[2])
+printf 'sample-b' >"$FOLLOW_ROOT/sample-b/transcript"
+jq -n '{sample_id:"sample-b"}' >"$FOLLOW_ROOT/sample-b/sample.meta.json"
+jq -n '{
+  sample_id:"sample-b",status:"completed_no_diff",cluster_key:"_",
+  analysis_state:"excluded",semantic_outcome:"no_diff",oracle_audit_candidate:false,
+  needs_manual_review:true,filter_labels:["review_only"]
+}' >"$FOLLOW_ROOT/sample-b/triage.json"
 
-sample_a = follow_root / "sample-a"
-sample_a.mkdir(parents=True, exist_ok=True)
-(sample_a / "sample.bin").write_bytes(b"sample-a")
-(sample_a / "sample.meta.json").write_text(
-    json.dumps(
-        {
-            "sample_id": "sample-a",
-            "source_queue_file": str((sample_a / "sample.bin").resolve()),
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-(sample_a / "triage.json").write_text(
-    json.dumps(
-        {
-            "sample_id": "sample-a",
-            "status": "completed_oracle_diff",
-            "cluster_key": "cluster-a",
-            "analysis_state": "included",
-            "semantic_outcome": "oracle_diff",
-            "oracle_audit_candidate": True,
-            "needs_manual_review": True,
-            "filter_labels": [],
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-
-sample_b = follow_root / "sample-b"
-sample_b.mkdir(parents=True, exist_ok=True)
-(sample_b / "transcript").write_bytes(b"sample-b")
-(sample_b / "sample.meta.json").write_text(
-    json.dumps({"sample_id": "sample-b"}, ensure_ascii=False, indent=2) + "\n",
-    encoding="utf-8",
-)
-(sample_b / "triage.json").write_text(
-    json.dumps(
-        {
-            "sample_id": "sample-b",
-            "status": "completed_no_diff",
-            "cluster_key": "_",
-            "analysis_state": "excluded",
-            "semantic_outcome": "no_diff",
-            "oracle_audit_candidate": False,
-            "needs_manual_review": True,
-            "filter_labels": ["review_only"],
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-
-bad_sample = bad_root / "sample-bad"
-bad_sample.mkdir(parents=True, exist_ok=True)
-(bad_sample / "sample.meta.json").write_text(
-    json.dumps({"sample_id": "sample-bad"}, ensure_ascii=False, indent=2) + "\n",
-    encoding="utf-8",
-)
-(bad_sample / "triage.json").write_text('{"broken":', encoding="utf-8")
-PY
+jq -n '{sample_id:"sample-bad"}' >"$BAD_ROOT/sample-bad/sample.meta.json"
+printf '{"broken":' >"$BAD_ROOT/sample-bad/triage.json"
 
 env \
 	SYMCC_HIGH_VALUE_MANIFEST="$MANIFEST_DIR/high_value_samples.txt" \
@@ -130,50 +73,31 @@ assert_file_contains "$FOLLOW_ROOT/cluster_summary.tsv" $'review_only\t1\tsample
 assert_file_contains "$FOLLOW_ROOT/cluster_summary.tsv" $'__total__\t2\t-'
 assert_file_contains "$FOLLOW_ROOT/triage_report.md" '# DNS Diff Triage Report'
 
-python3 - "$WORKDIR/report.json" "$MANIFEST_DIR/high_value_samples.txt" "$MANIFEST_DIR/semantic_frontier_manifest.json" "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
+FOLLOW_ROOT_REAL="$(cd "$FOLLOW_ROOT" && pwd -P)"
+SAMPLE_A_PATH="$FOLLOW_ROOT_REAL/sample-a/sample.bin"
+SAMPLE_B_PATH="$FOLLOW_ROOT_REAL/sample-b/transcript"
 
-report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-manifest_lines = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
-semantic_manifest = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-follow_root = pathlib.Path(sys.argv[4]).resolve()
+jq -e '.sample_count == 2 and .semantic_frontier_entry_count == 2' "$WORKDIR/report.json" >/dev/null || {
+	printf 'ASSERT FAIL: report.json 校验失败\n' >&2
+	cat "$WORKDIR/report.json" >&2
+	exit 1
+}
+jq -e --arg pa "$SAMPLE_A_PATH" --arg pb "$SAMPLE_B_PATH" '
+  (.entries | type == "array" and length == 2) and
+  ([.entries[] | .sample_path] == [$pa, $pb]) and
+  ([.entries[] | .priority_tier] == [3, 1])
+' "$MANIFEST_DIR/semantic_frontier_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: semantic_frontier_manifest.json 校验失败\n' >&2
+	cat "$MANIFEST_DIR/semantic_frontier_manifest.json" >&2
+	exit 1
+}
 
-if report.get("sample_count") != 2:
-    raise SystemExit(f"ASSERT FAIL: sample_count={report.get('sample_count')!r} != 2")
-if report.get("semantic_frontier_entry_count") != 2:
-    raise SystemExit(
-        "ASSERT FAIL: semantic_frontier_entry_count="
-        f"{report.get('semantic_frontier_entry_count')!r} != 2"
-    )
-
-entries = semantic_manifest.get("entries")
-if not isinstance(entries, list) or len(entries) != 2:
-    raise SystemExit(f"ASSERT FAIL: semantic_frontier entries={entries!r}")
-
-expected_paths = [
-    str((follow_root / "sample-a" / "sample.bin").resolve()),
-    str((follow_root / "sample-b" / "transcript").resolve()),
-]
-actual_paths = [entry.get("sample_path") for entry in entries]
-if actual_paths != expected_paths:
-    raise SystemExit(
-        f"ASSERT FAIL: semantic_frontier sample_path={actual_paths!r} != {expected_paths!r}"
-    )
-
-expected_tiers = [3, 1]
-actual_tiers = [entry.get("priority_tier") for entry in entries]
-if actual_tiers != expected_tiers:
-    raise SystemExit(
-        f"ASSERT FAIL: semantic_frontier priority_tier={actual_tiers!r} != {expected_tiers!r}"
-    )
-
-if manifest_lines != expected_paths:
-    raise SystemExit(
-        f"ASSERT FAIL: high_value_samples={manifest_lines!r} != {expected_paths!r}"
-    )
-PY
+expected_manifest="$(printf '%s\n%s\n' "$SAMPLE_A_PATH" "$SAMPLE_B_PATH")"
+actual_manifest="$(cat "$MANIFEST_DIR/high_value_samples.txt")"
+if [ "$actual_manifest" != "$expected_manifest" ]; then
+	printf 'ASSERT FAIL: high_value_samples.txt 不符合预期\n' >&2
+	exit 1
+fi
 
 if "$DNSLABCTL_BIN" report --root "$BAD_ROOT" >/dev/null 2>"$WORKDIR/bad.stderr"; then
 	printf 'ASSERT FAIL: 坏 triage 输入不应成功\n' >&2

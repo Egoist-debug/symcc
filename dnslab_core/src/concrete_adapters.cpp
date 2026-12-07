@@ -1,6 +1,7 @@
 #include "dnslab_core/concrete_adapters.hpp"
 
 #include "dnslab_core/experiment_config.hpp"
+#include "dnslab_core/native_replay_harness.hpp"
 #include "dnslab_core/oracle.hpp"
 
 #include <cstdlib>
@@ -506,8 +507,7 @@ CommandResult runResolverHarness(
   return Result;
 }
 CommandResult runScriptedResolverMode(
-    const std::string &ResolverName, const std::filesystem::path &BinaryPath,
-    const std::string &MissingBinaryMessage,
+    const std::string &ResolverName, const std::filesystem::path &Binary,
     const std::filesystem::path &HarnessPath,
     const std::string &MissingHarnessMessage, const std::string &BinaryArgName,
     const std::string &Mode, const std::filesystem::path &CacheDumpPath,
@@ -516,11 +516,9 @@ CommandResult runScriptedResolverMode(
     const std::filesystem::path &RunRoot,
     const std::optional<std::filesystem::path> &TranscriptPath = std::nullopt,
     const std::map<std::string, std::string> &Environment = {}) {
-  const auto Binary = requireExecutable(BinaryPath, MissingBinaryMessage);
-  const auto Harness = requireExisting(HarnessPath, MissingHarnessMessage);
-  std::vector<std::string> HarnessArgs = {"python3", Harness.string(),
-                                          BinaryArgName, Binary.string(),
-                                          "--mode", Mode};
+  const auto Harness = requireExecutable(HarnessPath, MissingHarnessMessage);
+  std::vector<std::string> HarnessArgs = {Harness.string(), BinaryArgName,
+                                          Binary.string(), "--mode", Mode};
   if (TranscriptPath.has_value()) {
     HarnessArgs.push_back("--transcript");
     HarnessArgs.push_back(TranscriptPath->string());
@@ -530,6 +528,57 @@ CommandResult runScriptedResolverMode(
   HarnessArgs.push_back(NativeOutputArgName);
   HarnessArgs.push_back(NativeOutputPath.string());
   return runResolverHarness(ResolverName, HarnessArgs, RunRoot, Environment);
+}
+
+double secondaryReplayTimeoutSec(double DefaultSec) {
+  if (const char *Value = std::getenv("SEED_TIMEOUT_SEC");
+      Value != nullptr && *Value != '\0') {
+    return static_cast<double>(resolveSeedTimeoutSec());
+  }
+  return DefaultSec;
+}
+
+template <typename NativeRunnerFn>
+CommandResult runNativeOrOverrideResolverMode(
+    const std::string &ResolverName, const std::filesystem::path &BinaryPath,
+    const std::string &MissingBinaryMessage,
+    const std::optional<std::filesystem::path> &HarnessOverridePath,
+    const std::string &MissingHarnessMessage, const std::string &BinaryArgName,
+    const std::string &Mode, const std::filesystem::path &CacheDumpPath,
+    const std::string &NativeOutputArgName,
+    const std::filesystem::path &NativeOutputPath,
+    const std::filesystem::path &RunRoot,
+    const std::optional<std::filesystem::path> &TranscriptPath,
+    double DefaultTimeoutSec, const NativeRunnerFn &NativeRunner,
+    const std::optional<std::filesystem::path> &KnotLibraryDir = std::nullopt,
+    const std::map<std::string, std::string> &OverrideEnv = {}) {
+  const auto Binary = requireExecutable(BinaryPath, MissingBinaryMessage);
+  std::filesystem::create_directories(RunRoot);
+  if (HarnessOverridePath.has_value() && !HarnessOverridePath->empty()) {
+    return runScriptedResolverMode(
+        ResolverName, Binary, *HarnessOverridePath, MissingHarnessMessage,
+        BinaryArgName, Mode, CacheDumpPath, NativeOutputArgName,
+        NativeOutputPath, RunRoot, TranscriptPath, OverrideEnv);
+  }
+  NativeHarnessRequest Request;
+  Request.BinaryPath = Binary;
+  Request.Mode = Mode;
+  Request.TranscriptPath = TranscriptPath;
+  Request.CacheDumpPath = CacheDumpPath;
+  Request.NativeLogPath = NativeOutputPath;
+  Request.TimeoutSec = secondaryReplayTimeoutSec(DefaultTimeoutSec);
+  Request.KnotLibraryDir = KnotLibraryDir;
+  const NativeHarnessResult Result = NativeRunner(Request);
+  if (!Result.StdoutSummary.empty()) {
+    std::ofstream(RunRoot / (ResolverName + ".stderr")) << Result.StdoutSummary;
+  } else if (!Result.StderrError.empty()) {
+    std::ofstream(RunRoot / (ResolverName + ".stderr"))
+        << Result.StderrError << '\n';
+  } else {
+    std::ofstream(RunRoot / (ResolverName + ".stderr"));
+  }
+  return CommandResult{Result.ExitCode, Result.StdoutSummary, Result.StderrError,
+                       Result.ProcessStarted};
 }
 
 std::filesystem::path prepareMirroredBuildTree(
@@ -1202,23 +1251,23 @@ CommandResult
 DnsmasqResolverAdapter::runSample(const RunSampleRequest &Request) const {
   const auto CacheDumpPath = Request.RunRoot / "dnsmasq.after.cache.txt";
   const auto NativeStderrPath = Request.RunRoot / "dnsmasq.native.stderr";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "dnsmasq", dnsmasqBinaryPath(Config_, Request.BuildRoot),
-      "缺少 dnsmasq 可执行文件", Config_.HarnessScriptPath,
+      "缺少 dnsmasq 可执行文件", Config_.HarnessOverridePath,
       "缺少 dnsmasq replay harness", "--dnsmasq-bin", "run", CacheDumpPath,
       "--dnsmasq-stderr-path", NativeStderrPath, Request.RunRoot,
-      Request.TranscriptPath);
+      Request.TranscriptPath, 3.0, runDnsmasqHarness);
 }
 
 CommandResult
 DnsmasqResolverAdapter::dumpCache(const std::filesystem::path &RunRoot,
                                   const std::filesystem::path &OutputFile) const {
   const auto NativeStderrPath = RunRoot / "dnsmasq.native.stderr";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "dnsmasq", dnsmasqBinaryPath(Config_, RunRoot), "缺少 dnsmasq 可执行文件",
-      Config_.HarnessScriptPath, "缺少 dnsmasq replay harness",
+      Config_.HarnessOverridePath, "缺少 dnsmasq replay harness",
       "--dnsmasq-bin", "dump", OutputFile, "--dnsmasq-stderr-path",
-      NativeStderrPath, RunRoot);
+      NativeStderrPath, RunRoot, std::nullopt, 3.0, runDnsmasqHarness);
 }
 
 CommandResult
@@ -1282,23 +1331,23 @@ CommandResult
 SmartdnsResolverAdapter::runSample(const RunSampleRequest &Request) const {
   const auto CacheDumpPath = Request.RunRoot / "smartdns.after.cache.txt";
   const auto NativeLogPath = Request.RunRoot / "smartdns.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "smartdns", smartdnsBinaryPath(Config_, Request.BuildRoot),
-      "缺少 smartdns 可执行文件", Config_.HarnessScriptPath,
+      "缺少 smartdns 可执行文件", Config_.HarnessOverridePath,
       "缺少 smartdns replay harness", "--smartdns-bin", "run", CacheDumpPath,
       "--smartdns-log-path", NativeLogPath, Request.RunRoot,
-      Request.TranscriptPath);
+      Request.TranscriptPath, 3.0, runSmartdnsHarness);
 }
 
 CommandResult
 SmartdnsResolverAdapter::dumpCache(const std::filesystem::path &RunRoot,
                                    const std::filesystem::path &OutputFile) const {
   const auto NativeLogPath = RunRoot / "smartdns.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "smartdns", smartdnsBinaryPath(Config_, RunRoot), "缺少 smartdns 可执行文件",
-      Config_.HarnessScriptPath, "缺少 smartdns replay harness",
+      Config_.HarnessOverridePath, "缺少 smartdns replay harness",
       "--smartdns-bin", "dump", OutputFile, "--smartdns-log-path",
-      NativeLogPath, RunRoot);
+      NativeLogPath, RunRoot, std::nullopt, 3.0, runSmartdnsHarness);
 }
 
 CommandResult
@@ -1371,23 +1420,24 @@ CommandResult
 MaradnsResolverAdapter::runSample(const RunSampleRequest &Request) const {
   const auto CacheDumpPath = Request.RunRoot / "maradns.after.cache.txt";
   const auto NativeLogPath = Request.RunRoot / "maradns.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "maradns", maradnsBinaryPath(Config_, Request.BuildRoot),
-      "缺少 maradns/deadwood 可执行文件", Config_.HarnessScriptPath,
+      "缺少 maradns/deadwood 可执行文件", Config_.HarnessOverridePath,
       "缺少 maradns replay harness", "--deadwood-bin", "run", CacheDumpPath,
       "--maradns-log-path", NativeLogPath, Request.RunRoot,
-      Request.TranscriptPath);
+      Request.TranscriptPath, 5.0, runMaradnsHarness);
 }
 
 CommandResult
 MaradnsResolverAdapter::dumpCache(const std::filesystem::path &RunRoot,
                                   const std::filesystem::path &OutputFile) const {
   const auto NativeLogPath = RunRoot / "maradns.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "maradns", maradnsBinaryPath(Config_, RunRoot),
-      "缺少 maradns/deadwood 可执行文件", Config_.HarnessScriptPath,
+      "缺少 maradns/deadwood 可执行文件", Config_.HarnessOverridePath,
       "缺少 maradns replay harness", "--deadwood-bin", "dump", OutputFile,
-      "--maradns-log-path", NativeLogPath, RunRoot);
+      "--maradns-log-path", NativeLogPath, RunRoot, std::nullopt, 5.0,
+      runMaradnsHarness);
 }
 
 CommandResult
@@ -1495,12 +1545,13 @@ CommandResult
 KnotResolverAdapter::runSample(const RunSampleRequest &Request) const {
   const auto CacheDumpPath = Request.RunRoot / "knot-resolver.after.cache.txt";
   const auto NativeLogPath = Request.RunRoot / "knot-resolver.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "knot-resolver", knotResolverBinaryPath(Config_, Request.BuildRoot),
-      "缺少 knot-resolver 可执行文件", Config_.HarnessScriptPath,
+      "缺少 knot-resolver 可执行文件", Config_.HarnessOverridePath,
       "缺少 knot-resolver replay harness", "--kresd-bin", "run",
       CacheDumpPath, "--kresd-log-path", NativeLogPath, Request.RunRoot,
-      Request.TranscriptPath,
+      Request.TranscriptPath, 3.0, runKnotResolverHarness,
+      knotLibraryDir(Config_.WorkspaceRoot),
       {{"LD_LIBRARY_PATH", knotLibraryEnv(Config_.WorkspaceRoot)}});
 }
 
@@ -1508,11 +1559,12 @@ CommandResult
 KnotResolverAdapter::dumpCache(const std::filesystem::path &RunRoot,
                                const std::filesystem::path &OutputFile) const {
   const auto NativeLogPath = RunRoot / "knot-resolver.native.log";
-  return runScriptedResolverMode(
+  return runNativeOrOverrideResolverMode(
       "knot-resolver", knotResolverBinaryPath(Config_, RunRoot),
-      "缺少 knot-resolver 可执行文件", Config_.HarnessScriptPath,
+      "缺少 knot-resolver 可执行文件", Config_.HarnessOverridePath,
       "缺少 knot-resolver replay harness", "--kresd-bin", "dump", OutputFile,
-      "--kresd-log-path", NativeLogPath, RunRoot, std::nullopt,
+      "--kresd-log-path", NativeLogPath, RunRoot, std::nullopt, 3.0,
+      runKnotResolverHarness, knotLibraryDir(Config_.WorkspaceRoot),
       {{"LD_LIBRARY_PATH", knotLibraryEnv(Config_.WorkspaceRoot)}});
 }
 
@@ -1566,9 +1618,7 @@ makeDefaultResolverRegistry(const std::filesystem::path &WorkspaceRoot) {
   DnsmasqAdapterConfig DnsmasqConfig;
   DnsmasqConfig.WorkspaceRoot = WorkspaceRoot;
   DnsmasqConfig.BuildJobs = 2;
-  DnsmasqConfig.HarnessScriptPath = resolveEnvPathOrDefault(
-      "DNSMASQ_HARNESS_SCRIPT",
-      WorkspaceRoot / "tools" / "dnsmasq_replay_harness.py");
+  DnsmasqConfig.HarnessOverridePath = envRootPath("DNSMASQ_HARNESS_SCRIPT");
   DnsmasqConfig.SourceFallbackPath = std::nullopt;
   DnsmasqConfig.BinaryPathOverride = std::nullopt;
   Registry.registerAdapter(
@@ -1577,9 +1627,7 @@ makeDefaultResolverRegistry(const std::filesystem::path &WorkspaceRoot) {
   SmartdnsAdapterConfig SmartdnsConfig;
   SmartdnsConfig.WorkspaceRoot = WorkspaceRoot;
   SmartdnsConfig.BuildJobs = 2;
-  SmartdnsConfig.HarnessScriptPath = resolveEnvPathOrDefault(
-      "SMARTDNS_HARNESS_SCRIPT",
-      WorkspaceRoot / "tools" / "smartdns_replay_harness.py");
+  SmartdnsConfig.HarnessOverridePath = envRootPath("SMARTDNS_HARNESS_SCRIPT");
   SmartdnsConfig.SourceFallbackPath = std::nullopt;
   SmartdnsConfig.BinaryPathOverride = std::nullopt;
   Registry.registerAdapter(
@@ -1588,9 +1636,7 @@ makeDefaultResolverRegistry(const std::filesystem::path &WorkspaceRoot) {
   MaradnsAdapterConfig MaradnsConfig;
   MaradnsConfig.WorkspaceRoot = WorkspaceRoot;
   MaradnsConfig.BuildJobs = 2;
-  MaradnsConfig.HarnessScriptPath = resolveEnvPathOrDefault(
-      "MARADNS_HARNESS_SCRIPT",
-      WorkspaceRoot / "tools" / "maradns_replay_harness.py");
+  MaradnsConfig.HarnessOverridePath = envRootPath("MARADNS_HARNESS_SCRIPT");
   MaradnsConfig.SourceFallbackPath = std::nullopt;
   MaradnsConfig.BinaryPathOverride = std::nullopt;
   Registry.registerAdapter(
@@ -1598,9 +1644,7 @@ makeDefaultResolverRegistry(const std::filesystem::path &WorkspaceRoot) {
 
   KnotResolverAdapterConfig KnotConfig;
   KnotConfig.WorkspaceRoot = WorkspaceRoot;
-  KnotConfig.HarnessScriptPath = resolveEnvPathOrDefault(
-      "KNOT_RESOLVER_HARNESS_SCRIPT",
-      WorkspaceRoot / "tools" / "knot_resolver_replay_harness.py");
+  KnotConfig.HarnessOverridePath = envRootPath("KNOT_RESOLVER_HARNESS_SCRIPT");
   KnotConfig.SourceFallbackPath = std::nullopt;
   KnotConfig.BinaryPathOverride = std::nullopt;
   Registry.registerAdapter(

@@ -84,27 +84,9 @@ run_check "knot-resolver" "build_real" "eval" "$(build_command_for knot-resolver
 run_check "knot-resolver" "replay_real" "script" "test/test_dnslabctl_knot_resolver_replay_smoke.sh"
 run_check "knot-resolver" "sync_secondary_real" "script" "test/test_dnslabctl_sync_replay_secondary_knot.sh"
 
-python3 - "$TSV_PATH" "$MANIFEST_PATH" "$OUT_DIR" <<'PY'
-import csv
-import json
-import pathlib
-import sys
-
-tsv_path = pathlib.Path(sys.argv[1])
-manifest_path = pathlib.Path(sys.argv[2])
-out_dir = pathlib.Path(sys.argv[3])
-rows = list(csv.DictReader(tsv_path.open(encoding="utf-8"), delimiter="\t"))
-payload = {
-    "generated_at": rows[0]["started_at"] if rows else None,
-    "output_dir": str(out_dir),
-    "record_count": len(rows),
-    "all_passed": all(row["status"] == "pass" for row in rows),
-    "rows": rows,
-}
-manifest_path.write_text(
-    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-    encoding="utf-8",
-)
-PY
+"$DNSLABCTL_BIN" replay-matrix-manifest \
+	--matrix-tsv "$TSV_PATH" \
+	--output-json "$MANIFEST_PATH" \
+	--output-dir "$OUT_DIR"
 
 printf '%s\n' "$OUT_DIR"

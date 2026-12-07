@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-campaign-secondary-maradns.XXXXXX")"
 QUEUE_DIR="$WORKDIR/bind9-work/afl_out/master/queue"
 WORK_STATEFUL="$WORKDIR/work"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -22,79 +22,52 @@ assert_file_exists() {
 
 write_fake_bind9_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-dump_path = os.environ.get("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH")
-has_input = any("input=" in arg for arg in sys.argv[1:])
-ttl = "299" if has_input else "300"
-pathlib.Path(dump_path).write_text(
-    "\\n".join([
-        ";",
-        "; Cache dump of view '_default' (cache _default)",
-        ";",
-        f"example.com. {ttl} IN A 1.2.3.4",
-    ]) + "\\n",
-    encoding="utf-8",
-)
-sys.stderr.write("ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n")
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dump_path="${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}"
+ttl="300"
+for arg in "$@"; do
+	case "$arg" in
+	*input=*) ttl="299" ;;
+	esac
+done
+printf ';\n; Cache dump of view '\''_default'\'' (cache _default)\n;\nexample.com. %s IN A 1.2.3.4\n' "$ttl" >"$dump_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\n' >&2
+exit 0
+EOF
+	chmod +x "$path"
 }
 
 write_fake_maradns_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_maradns_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--maradns-log-path', required=True)
-parser.add_argument('--transcript')
-parser.add_argument('--deadwood-bin')
-args = parser.parse_args()
-Path(args.cache_dump_path).write_text('MARADNS_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n', encoding='utf-8')
-Path(args.maradns_log_path).write_text('maradns-native\\n', encoding='utf-8')
-print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cache_dump_path=""
+maradns_log_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--cache-dump-path) cache_dump_path="$2"; shift 2 ;;
+	--maradns-log-path) maradns_log_path="$2"; shift 2 ;;
+	--mode|--transcript|--deadwood-bin) shift 2 ;;
+	*) shift ;;
+	esac
+done
+printf 'MARADNS_CACHE_DUMP\nCACHE_ENTRY\texample.com\tA\t_\n' >"$cache_dump_path"
+printf 'maradns-native\n' >"$maradns_log_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+EOF
+	chmod +x "$path"
 }
 
 BIND9_TREE="$WORKDIR/bind9-afl"
@@ -102,7 +75,7 @@ BIND9_BIN="$BIND9_TREE/bin/named/.libs/named"
 MARADNS_BUILD_ROOT="$WORKDIR/maradns-build"
 MARADNS_BUILD="$MARADNS_BUILD_ROOT/deadwood-build"
 MARADNS_BIN="$MARADNS_BUILD/deadwood-github/src/Deadwood"
-MARADNS_HARNESS="$WORKDIR/maradns-harness.py"
+MARADNS_HARNESS="$WORKDIR/maradns-harness.sh"
 NAMED_CONF_TEMPLATE="$WORKDIR/named.conf.template"
 RESPONSE_CORPUS_DIR="$WORKDIR/response_corpus"
 SAMPLE_FILE="$QUEUE_DIR/id:000001,orig:seed"
@@ -117,8 +90,6 @@ printf 'seed\n' >"$RESPONSE_CORPUS_DIR/seed.txt"
 printf '\x01\x02\x03\x04' >"$SAMPLE_FILE"
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 	ROOT_DIR="$ROOT_DIR" \
 	WORK_DIR="$WORK_STATEFUL" \
 	BIND9_WORK_DIR="$WORKDIR/bind9-work" \
@@ -129,52 +100,43 @@ env \
 	MARADNS_HARNESS_SCRIPT="$MARADNS_HARNESS" \
 	BIND9_NAMED_CONF_TEMPLATE="$NAMED_CONF_TEMPLATE" \
 	RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
-	python3 -m tools.dns_diff.cli follow-diff-window --budget-sec 5 >/dev/null
+	"$DNSLABCTL_BIN" follow-diff-window --budget-sec 5 >/dev/null
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 	ROOT_DIR="$ROOT_DIR" \
 	WORK_DIR="$WORK_STATEFUL" \
 	DNS_DIFF_SECONDARY_RESOLVER=maradns \
-	python3 -m tools.dns_diff.cli campaign-report --root "$WORK_STATEFUL/follow_diff" >/dev/null
+	"$DNSLABCTL_BIN" campaign-report --root "$WORK_STATEFUL/follow_diff" >/dev/null
 
-REPORT_DIR="$(python3 - "$WORK_STATEFUL/follow_diff/campaign_reports" <<'PY'
-from pathlib import Path
-import sys
-dirs = sorted(path for path in Path(sys.argv[1]).iterdir() if path.is_dir())
-print(dirs[-1])
-PY
-)"
+REPORT_DIR="$(find "$WORK_STATEFUL/follow_diff/campaign_reports" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
 
 assert_file_exists "$REPORT_DIR/summary.json"
 assert_file_exists "$REPORT_DIR/oracle_audit.tsv"
 assert_file_exists "$REPORT_DIR/evidence_bundle.json"
 
-python3 - "$REPORT_DIR/summary.json" "$REPORT_DIR/oracle_audit.tsv" "$REPORT_DIR/evidence_bundle.json" <<'PY'
-import csv
-import json
-import pathlib
-import sys
+jq -e '
+  .comparability.aggregation_key.resolver_pair == "bind9_vs_maradns" and
+  .comparability.baseline_compare_key.resolver_pair == "bind9_vs_maradns"
+' "$REPORT_DIR/summary.json" >/dev/null || {
+	printf 'ASSERT FAIL: summary.comparability resolver_pair 校验失败\n' >&2
+	exit 1
+}
 
-summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-audit_rows = list(csv.DictReader(pathlib.Path(sys.argv[2]).open(encoding="utf-8"), delimiter="\t"))
-bundle = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+audit_rows="$(awk 'END {print NR - 1}' "$REPORT_DIR/oracle_audit.tsv")"
+if [ "$audit_rows" -ne 1 ]; then
+	printf 'ASSERT FAIL: 期望 1 条 oracle_audit 记录，实际 %s\n' "$audit_rows" >&2
+	exit 1
+fi
 
-comparability = summary.get("comparability") or {}
-if comparability.get("aggregation_key", {}).get("resolver_pair") != "bind9_vs_maradns":
-    raise SystemExit(f"ASSERT FAIL: summary.comparability.aggregation_key.resolver_pair={comparability.get('aggregation_key', {}).get('resolver_pair')!r}")
-if comparability.get("baseline_compare_key", {}).get("resolver_pair") != "bind9_vs_maradns":
-    raise SystemExit(f"ASSERT FAIL: summary.comparability.baseline_compare_key.resolver_pair={comparability.get('baseline_compare_key', {}).get('resolver_pair')!r}")
-if len(audit_rows) != 1:
-    raise SystemExit(f"ASSERT FAIL: 期望 1 条 oracle_audit 记录，实际 {len(audit_rows)}")
-row = audit_rows[0]
-parse_ok = json.loads(row["parse_ok_by_resolver_json"])
-if parse_ok.get("maradns") is not True:
-    raise SystemExit(f"ASSERT FAIL: maradns parse_ok 未映射到 audit 列: {parse_ok!r}")
-artifacts = bundle["raw_sample_root"]["claim_review_artifacts"]
-if "maradns/maradns.stderr" not in artifacts:
-    raise SystemExit(f"ASSERT FAIL: evidence bundle 缺少 maradns.stderr: {artifacts!r}")
-PY
+parse_ok_col="$(awk -F'\t' 'NR==1 {for(i=1;i<=NF;i++) if($i=="parse_ok_by_resolver_json") print i}' "$REPORT_DIR/oracle_audit.tsv")"
+awk -F'\t' -v c="$parse_ok_col" 'NR==2 {print $c}' "$REPORT_DIR/oracle_audit.tsv" | jq -e '.maradns == true' >/dev/null || {
+	printf 'ASSERT FAIL: maradns parse_ok 未映射到 audit 列\n' >&2
+	exit 1
+}
+
+jq -e '.raw_sample_root.claim_review_artifacts | index("maradns/maradns.stderr") != null' "$REPORT_DIR/evidence_bundle.json" >/dev/null || {
+	printf 'ASSERT FAIL: evidence bundle 缺少 maradns/maradns.stderr\n' >&2
+	exit 1
+}
 
 printf 'PASS: campaign secondary maradns smoke test passed\n'

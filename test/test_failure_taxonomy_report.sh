@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-failure-taxonomy.XXXXXX")"
 FOLLOW_ROOT="$WORKDIR/follow_diff"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -13,393 +13,168 @@ trap cleanup EXIT
 
 run_cli() {
 	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 		ROOT_DIR="$ROOT_DIR" \
 		ENABLE_DST1_MUTATOR=0 \
 		ENABLE_CACHE_DELTA=1 \
 		ENABLE_TRIAGE=1 \
 		ENABLE_SYMCC=1 \
-		python3 -m tools.dns_diff.cli "$@"
+		"$DNSLABCTL_BIN" "$@"
+}
+
+write_sample_common() {
+	local sample_id="$1"
+	local sample_dir="$FOLLOW_ROOT/$sample_id"
+	mkdir -p "$sample_dir"
+	jq -n --arg id "$sample_id" '{
+	  schema_version: 1, generated_at: "2026-03-24T00:00:00Z", sample_id: $id,
+	  "bind9.forwarding_path": "iterative", "bind9.retry_seen": false, "bind9.msg_cache_seen": false,
+	  "bind9.rrset_cache_seen": false, "bind9.negative_cache_seen": false,
+	  "unbound.forwarding_path": "iterative", "unbound.retry_seen": false, "unbound.msg_cache_seen": false,
+	  "unbound.rrset_cache_seen": false, "unbound.negative_cache_seen": false
+	}' >"$sample_dir/state_fingerprint.json"
+	jq -n --arg id "$sample_id" '{
+	  schema_version: 1, sample_id: $id, cache_comparison_version: 1, cache_comparison_status: "comparable",
+	  diff_detected: false, resolver_diffs: [], cache_delta_triggered: false, interesting_delta_count: 0,
+	  bind9: {cache_comparison_status: "comparable", entries_before: 0, entries_after: 0, has_cache_diff: false, interesting_delta_count: 0, delta_items: []},
+	  unbound: {cache_comparison_status: "comparable", entries_before: 0, entries_after: 0, has_cache_diff: false, interesting_delta_count: 0, delta_items: []}
+	}' >"$sample_dir/cache_diff.json"
 }
 
 write_fixtures() {
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
+	mkdir -p "$FOLLOW_ROOT"
+	local ok_oracle='{"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"ok","bind9.parse_ok":true,"unbound.parse_ok":true,"bind9.response_accepted":true,"unbound.response_accepted":true,"bind9.second_query_hit":false,"unbound.second_query_hit":false,"bind9.cache_entry_created":false,"unbound.cache_entry_created":false,"bind9.timeout":false,"unbound.timeout":false}'
 
-from tools.dns_diff.cache_diff import build_cache_diff
+	write_sample_common "completed_no_diff"
+	jq -n '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"completed_no_diff",status:"completed"}' >"$FOLLOW_ROOT/completed_no_diff/sample.meta.json"
+	printf '%s\n' "$ok_oracle" >"$FOLLOW_ROOT/completed_no_diff/oracle.json"
 
-follow_root = pathlib.Path(sys.argv[1])
-follow_root.mkdir(parents=True, exist_ok=True)
+	write_sample_common "completed_cache_changed_but_benign"
+	jq -n '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"completed_cache_changed_but_benign",status:"completed"}' >"$FOLLOW_ROOT/completed_cache_changed_but_benign/sample.meta.json"
+	printf '%s\n' "$ok_oracle" >"$FOLLOW_ROOT/completed_cache_changed_but_benign/oracle.json"
+	jq -n '{
+	  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"completed_cache_changed_but_benign",cache_delta_triggered:false,
+	  bind9:{entries_before:0,entries_after:1,has_cache_diff:true,interesting_delta_count:0,delta_items:[]},
+	  unbound:{entries_before:0,entries_after:0,has_cache_diff:false,interesting_delta_count:0,delta_items:[]}
+	}' >"$FOLLOW_ROOT/completed_cache_changed_but_benign/cache_diff.json"
 
+	write_sample_common "failed_parse"
+	jq -n '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"failed_parse",status:"completed"}' >"$FOLLOW_ROOT/failed_parse/sample.meta.json"
+	jq -n '{"bind9.stderr_parse_status":"ok","unbound.stderr_parse_status":"missing_summary"}' >"$FOLLOW_ROOT/failed_parse/oracle.json"
 
-def write_json(path: pathlib.Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+	write_sample_common "failed_replay_missing_artifact"
+	jq -n '{
+	  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"failed_replay_missing_artifact",status:"failed",
+	  failure:{kind:"replay_error",reason:"missing_artifact",message:"unbound.before 未生成有效文件: unbound.before.cache.txt",stage:"unbound.before",resolver:"unbound",artifact_path:"unbound.before.cache.txt",exit_code:5}
+	}' >"$FOLLOW_ROOT/failed_replay_missing_artifact/sample.meta.json"
+	jq -n '{"bind9.stderr_parse_status":null,"unbound.stderr_parse_status":null}' >"$FOLLOW_ROOT/failed_replay_missing_artifact/oracle.json"
 
+	write_sample_common "failed_replay_subprocess_launch_error"
+	jq -n '{
+	  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"failed_replay_subprocess_launch_error",status:"failed",
+	  failure:{kind:"replay_error",reason:"subprocess_launch_error",message:"子进程执行失败: [Errno 8] Exec format error",stage:"unbound.before",resolver:"unbound",exit_code:4}
+	}' >"$FOLLOW_ROOT/failed_replay_subprocess_launch_error/sample.meta.json"
+	jq -n '{"bind9.stderr_parse_status":null,"unbound.stderr_parse_status":null}' >"$FOLLOW_ROOT/failed_replay_subprocess_launch_error/oracle.json"
 
-def shared_meta(sample_id: str) -> dict:
-    return {
-        "schema_version": 1,
-        "generated_at": "2026-03-24T00:00:00Z",
-        "sample_id": sample_id,
-    }
+	write_sample_common "failed_replay_timeout"
+	jq -n '{
+	  schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"failed_replay_timeout",status:"failed",
+	  failure:{kind:"replay_error",reason:"timeout",message:"unbound.before 超时，退出码=124",stage:"unbound.before",resolver:"unbound",returncode:124,exit_code:4}
+	}' >"$FOLLOW_ROOT/failed_replay_timeout/sample.meta.json"
+	jq -n '{"bind9.stderr_parse_status":null,"unbound.stderr_parse_status":null}' >"$FOLLOW_ROOT/failed_replay_timeout/oracle.json"
 
-
-def fingerprint(sample_id: str) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "bind9.forwarding_path": "iterative",
-            "bind9.retry_seen": False,
-            "bind9.msg_cache_seen": False,
-            "bind9.rrset_cache_seen": False,
-            "bind9.negative_cache_seen": False,
-            "unbound.forwarding_path": "iterative",
-            "unbound.retry_seen": False,
-            "unbound.msg_cache_seen": False,
-            "unbound.rrset_cache_seen": False,
-            "unbound.negative_cache_seen": False,
-        }
-    )
-    return payload
-
-
-def cache_empty(sample_id: str) -> dict:
-    return build_cache_diff(sample_id, [], [], [], [], False)
-
-
-def cache_benign(sample_id: str) -> dict:
-    payload = shared_meta(sample_id)
-    payload.update(
-        {
-            "cache_delta_triggered": False,
-            "bind9": {
-                "entries_before": 0,
-                "entries_after": 1,
-                "has_cache_diff": True,
-                "interesting_delta_count": 0,
-                "delta_items": [],
-            },
-            "unbound": {
-                "entries_before": 0,
-                "entries_after": 0,
-                "has_cache_diff": False,
-                "interesting_delta_count": 0,
-                "delta_items": [],
-            },
-        }
-    )
-    return payload
-
-
-fixtures = {
-    "completed_no_diff": {
-        "sample.meta.json": {**shared_meta("completed_no_diff"), "status": "completed"},
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": True,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        },
-        "cache_diff.json": cache_empty("completed_no_diff"),
-        "state_fingerprint.json": fingerprint("completed_no_diff"),
-    },
-    "completed_cache_changed_but_benign": {
-        "sample.meta.json": {
-            **shared_meta("completed_cache_changed_but_benign"),
-            "status": "completed",
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": True,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        },
-        "cache_diff.json": cache_benign("completed_cache_changed_but_benign"),
-        "state_fingerprint.json": fingerprint("completed_cache_changed_but_benign"),
-    },
-    "failed_parse": {
-        "sample.meta.json": {**shared_meta("failed_parse"), "status": "completed"},
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "missing_summary",
-        },
-        "cache_diff.json": cache_empty("failed_parse"),
-        "state_fingerprint.json": fingerprint("failed_parse"),
-    },
-    "failed_replay_missing_artifact": {
-        "sample.meta.json": {
-            **shared_meta("failed_replay_missing_artifact"),
-            "status": "failed",
-            "failure": {
-                "kind": "replay_error",
-                "reason": "missing_artifact",
-                "message": "unbound.before 未生成有效文件: unbound.before.cache.txt",
-                "stage": "unbound.before",
-                "resolver": "unbound",
-                "artifact_path": "unbound.before.cache.txt",
-                "exit_code": 5,
-            },
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": None,
-            "unbound.stderr_parse_status": None,
-        },
-        "cache_diff.json": cache_empty("failed_replay_missing_artifact"),
-        "state_fingerprint.json": fingerprint("failed_replay_missing_artifact"),
-    },
-    "failed_replay_subprocess_launch_error": {
-        "sample.meta.json": {
-            **shared_meta("failed_replay_subprocess_launch_error"),
-            "status": "failed",
-            "failure": {
-                "kind": "replay_error",
-                "reason": "subprocess_launch_error",
-                "message": "子进程执行失败: [Errno 8] Exec format error",
-                "stage": "unbound.before",
-                "resolver": "unbound",
-                "exit_code": 4,
-            },
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": None,
-            "unbound.stderr_parse_status": None,
-        },
-        "cache_diff.json": cache_empty("failed_replay_subprocess_launch_error"),
-        "state_fingerprint.json": fingerprint("failed_replay_subprocess_launch_error"),
-    },
-    "failed_replay_timeout": {
-        "sample.meta.json": {
-            **shared_meta("failed_replay_timeout"),
-            "status": "failed",
-            "failure": {
-                "kind": "replay_error",
-                "reason": "timeout",
-                "message": "unbound.before 超时，退出码=124",
-                "stage": "unbound.before",
-                "resolver": "unbound",
-                "returncode": 124,
-                "exit_code": 4,
-            },
-        },
-        "oracle.json": {
-            "bind9.stderr_parse_status": None,
-            "unbound.stderr_parse_status": None,
-        },
-        "cache_diff.json": cache_empty("failed_replay_timeout"),
-        "state_fingerprint.json": fingerprint("failed_replay_timeout"),
-    },
-    "oracle_diff": {
-        "sample.meta.json": {**shared_meta("oracle_diff"), "status": "completed"},
-        "oracle.json": {
-            "bind9.stderr_parse_status": "ok",
-            "unbound.stderr_parse_status": "ok",
-            "bind9.parse_ok": True,
-            "unbound.parse_ok": False,
-            "bind9.response_accepted": True,
-            "unbound.response_accepted": True,
-            "bind9.second_query_hit": False,
-            "unbound.second_query_hit": False,
-            "bind9.cache_entry_created": False,
-            "unbound.cache_entry_created": False,
-            "bind9.timeout": False,
-            "unbound.timeout": False,
-        },
-        "cache_diff.json": cache_empty("oracle_diff"),
-        "state_fingerprint.json": fingerprint("oracle_diff"),
-    },
-}
-
-for sample_id, files in fixtures.items():
-    sample_dir = follow_root / sample_id
-    sample_dir.mkdir(parents=True, exist_ok=True)
-    for name, payload in files.items():
-        write_json(sample_dir / name, payload)
-PY
+	write_sample_common "oracle_diff"
+	jq -n '{schema_version:1,generated_at:"2026-03-24T00:00:00Z",sample_id:"oracle_diff",status:"completed"}' >"$FOLLOW_ROOT/oracle_diff/sample.meta.json"
+	printf '%s\n' "$ok_oracle" | jq '.["unbound.parse_ok"] = false' >"$FOLLOW_ROOT/oracle_diff/oracle.json"
 }
 
 get_latest_report_dir() {
-	local report_base="$1"
-	python3 - "$report_base" <<'PY'
-from pathlib import Path
-import sys
+	local latest
+	latest="$(find "$1" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)"
+	[ -n "$latest" ] || { printf 'ASSERT FAIL: 期望 %s 下存在 campaign 报告目录\n' "$1" >&2; exit 1; }
+	printf '%s\n' "$latest"
+}
 
-report_base = Path(sys.argv[1])
-dirs = sorted(path for path in report_base.iterdir() if path.is_dir())
-if not dirs:
-    raise SystemExit(f"ASSERT FAIL: 期望 {report_base} 下存在 campaign 报告目录")
-print(dirs[-1])
-PY
+assert_triage_fields() {
+	local sid="$1" st="$2" out="$3" pri="$4" det="$5" exc="$6"
+	jq -e --arg st "$st" --arg out "$out" --arg pri "$pri" --arg det "$det" --arg exc "$exc" '
+	  .failure_taxonomy_version == 1 and
+	  .analysis_state == $st and
+	  .semantic_outcome == $out and
+	  .failure_bucket_primary == $pri and
+	  .failure_bucket_detail == $det and
+	  (if $exc == "__null__" then .exclude_reason == null else .exclude_reason == $exc end)
+	' "$FOLLOW_ROOT/$sid/triage.json" >/dev/null || {
+		printf 'ASSERT FAIL: %s taxonomy 不符合预期\n' "$sid" >&2
+		cat "$FOLLOW_ROOT/$sid/triage.json" >&2
+		exit 1
+	}
 }
 
 assert_taxonomy_contract() {
-	python3 - "$FOLLOW_ROOT" <<'PY'
-import json
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-
-expected = {
-    "completed_no_diff": ("included", "no_diff", "valid_negative", "no_diff", None),
-    "completed_cache_changed_but_benign": (
-        "unknown",
-        "cache_comparison_incomplete",
-        "input_parse_failure",
-        "cache_comparison_incomplete",
-        None,
-    ),
-    "failed_parse": (
-        "unknown",
-        "runtime_or_parse_failure",
-        "input_parse_failure",
-        "oracle_parse_incomplete",
-        None,
-    ),
-    "failed_replay_missing_artifact": (
-        "excluded",
-        "infra_failure",
-        "infra_artifact_failure",
-        "replay_missing_artifact",
-        "infra_failure",
-    ),
-    "failed_replay_subprocess_launch_error": (
-        "excluded",
-        "infra_failure",
-        "orchestrator_compat_failure",
-        "replay_subprocess_launch_error",
-        "infra_failure",
-    ),
-    "failed_replay_timeout": (
-        "unknown",
-        "runtime_or_parse_failure",
-        "target_runtime_failure",
-        "replay_timeout",
-        None,
-    ),
-    "oracle_diff": ("included", "oracle_diff", "semantic_diff", "oracle_diff", None),
-}
-
-for sample_id, (analysis_state, semantic_outcome, primary, detail, exclude_reason) in expected.items():
-    triage = json.loads((root / sample_id / "triage.json").read_text(encoding="utf-8"))
-    actual = (
-        triage.get("analysis_state"),
-        triage.get("semantic_outcome"),
-        triage.get("failure_bucket_primary"),
-        triage.get("failure_bucket_detail"),
-        triage.get("exclude_reason"),
-    )
-    if actual != (analysis_state, semantic_outcome, primary, detail, exclude_reason):
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id} taxonomy 不符合预期: actual={actual!r} expected={(analysis_state, semantic_outcome, primary, detail, exclude_reason)!r}"
-        )
-    if triage.get("failure_taxonomy_version") != 1:
-        raise SystemExit(
-            f"ASSERT FAIL: {sample_id}.failure_taxonomy_version={triage.get('failure_taxonomy_version')!r} != 1"
-        )
-PY
+	assert_triage_fields "completed_no_diff" "included" "no_diff" "valid_negative" "no_diff" "__null__"
+	assert_triage_fields "completed_cache_changed_but_benign" "unknown" "cache_comparison_incomplete" "input_parse_failure" "cache_comparison_incomplete" "__null__"
+	assert_triage_fields "failed_parse" "unknown" "runtime_or_parse_failure" "input_parse_failure" "oracle_parse_incomplete" "__null__"
+	assert_triage_fields "failed_replay_missing_artifact" "excluded" "infra_failure" "infra_artifact_failure" "replay_missing_artifact" "infra_failure"
+	assert_triage_fields "failed_replay_subprocess_launch_error" "excluded" "infra_failure" "orchestrator_compat_failure" "replay_subprocess_launch_error" "infra_failure"
+	assert_triage_fields "failed_replay_timeout" "unknown" "runtime_or_parse_failure" "target_runtime_failure" "replay_timeout" "__null__"
+	assert_triage_fields "oracle_diff" "included" "oracle_diff" "semantic_diff" "oracle_diff" "__null__"
 }
 
 assert_campaign_outputs() {
 	local report_dir="$1"
-	python3 - "$report_dir" <<'PY'
-import csv
-import json
-import pathlib
-import sys
+	jq -e '
+	  .metric_denominators.total_samples == 7 and
+	  .metric_denominators.analysis_state == {included: 2, excluded: 2, unknown: 3}
+	' "$report_dir/summary.json" >/dev/null || {
+		printf 'ASSERT FAIL: metric_denominators.analysis_state 不符合预期\n' >&2
+		cat "$report_dir/summary.json" >&2
+		exit 1
+	}
 
-report_dir = pathlib.Path(sys.argv[1])
-summary = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
-denominators = summary.get("metric_denominators", {})
-analysis_state = denominators.get("analysis_state", {})
+	awk -F'\t' '
+	  NR==1 {for(i=1;i<=NF;i++) c[$i]=i; next}
+	  {
+	    p=$c["failure_bucket_primary"]; d=$c["failure_bucket_detail"]; n=$c["count"]+0
+	    if (p == "__total__") { tot++; tot_cnt=n; next }
+	    m[p "|" d] = n; rows++
+	  }
+	  END {
+	    if (tot != 1 || tot_cnt != 7 || rows != 7) exit 1
+	    if (m["valid_negative|no_diff"] != 1) exit 2
+	    if (m["input_parse_failure|cache_comparison_incomplete"] != 1) exit 3
+	    if (m["input_parse_failure|oracle_parse_incomplete"] != 1) exit 4
+	    if (m["infra_artifact_failure|replay_missing_artifact"] != 1) exit 5
+	    if (m["orchestrator_compat_failure|replay_subprocess_launch_error"] != 1) exit 6
+	    if (m["target_runtime_failure|replay_timeout"] != 1) exit 7
+	    if (m["semantic_diff|oracle_diff"] != 1) exit 8
+	  }
+	' "$report_dir/failure_taxonomy.tsv" || {
+		printf 'ASSERT FAIL: failure_taxonomy.tsv 不符合预期\n' >&2
+		cat "$report_dir/failure_taxonomy.tsv" >&2
+		exit 1
+	}
 
-included = int(analysis_state.get("included", 0))
-excluded = int(analysis_state.get("excluded", 0))
-unknown = int(analysis_state.get("unknown", 0))
-total = int(denominators.get("total_samples", -1))
-if included + excluded + unknown != total:
-    raise SystemExit(
-        "ASSERT FAIL: metric_denominators 不守恒: "
-        f"included({included})+excluded({excluded})+unknown({unknown}) != total({total})"
-    )
-
-if (included, excluded, unknown, total) != (2, 2, 3, 7):
-    raise SystemExit(
-        "ASSERT FAIL: metric_denominators.analysis_state 计数不符合 fixture 预期: "
-        f"actual={(included, excluded, unknown, total)!r}"
-    )
-
-taxonomy_path = report_dir / "failure_taxonomy.tsv"
-rows = list(csv.DictReader(taxonomy_path.open(encoding="utf-8", newline=""), delimiter="\t"))
-counts = {
-    (row["failure_bucket_primary"], row["failure_bucket_detail"]): int(row["count"])
-    for row in rows
-    if row["failure_bucket_primary"] != "__total__"
-}
-expected_counts = {
-    ("valid_negative", "no_diff"): 1,
-    ("input_parse_failure", "cache_comparison_incomplete"): 1,
-    ("input_parse_failure", "oracle_parse_incomplete"): 1,
-    ("infra_artifact_failure", "replay_missing_artifact"): 1,
-    ("orchestrator_compat_failure", "replay_subprocess_launch_error"): 1,
-    ("target_runtime_failure", "replay_timeout"): 1,
-    ("semantic_diff", "oracle_diff"): 1,
-}
-if counts != expected_counts:
-    raise SystemExit(
-        f"ASSERT FAIL: failure_taxonomy.tsv 计数不符合预期: actual={counts!r} expected={expected_counts!r}"
-    )
-
-taxonomy_total_rows = [row for row in rows if row["failure_bucket_primary"] == "__total__"]
-if len(taxonomy_total_rows) != 1 or int(taxonomy_total_rows[0]["count"]) != 7:
-    raise SystemExit("ASSERT FAIL: failure_taxonomy.tsv __total__ 应为 7")
-
-exclusion_rows = list(
-    csv.DictReader(
-        (report_dir / "exclusion_summary.tsv").open(encoding="utf-8", newline=""),
-        delimiter="\t",
-    )
-)
-exclusion_counts = {
-    row["failure_bucket_primary"]: (
-        row["analysis_state"],
-        int(row["count"]),
-    )
-    for row in exclusion_rows
-    if row["failure_bucket_primary"] != "__total__"
-}
-expected_exclusion = {
-    "semantic_diff": ("included", 1),
-    "valid_negative": ("included", 1),
-    "input_parse_failure": ("unknown", 2),
-    "infra_artifact_failure": ("excluded", 1),
-    "orchestrator_compat_failure": ("excluded", 1),
-    "target_runtime_failure": ("unknown", 1),
-}
-if exclusion_counts != expected_exclusion:
-    raise SystemExit(
-        f"ASSERT FAIL: exclusion_summary.tsv 不符合预期: actual={exclusion_counts!r} expected={expected_exclusion!r}"
-    )
-PY
+	awk -F'\t' '
+	  NR==1 {for(i=1;i<=NF;i++) c[$i]=i; next}
+	  {
+	    p=$c["failure_bucket_primary"]; st=$c["analysis_state"]; n=$c["count"]+0
+	    if (p == "__total__") next
+	    m[p] = st "|" n; rows++
+	  }
+	  END {
+	    if (rows != 6) exit 1
+	    if (m["semantic_diff"] != "included|1") exit 2
+	    if (m["valid_negative"] != "included|1") exit 3
+	    if (m["input_parse_failure"] != "unknown|2") exit 4
+	    if (m["infra_artifact_failure"] != "excluded|1") exit 5
+	    if (m["orchestrator_compat_failure"] != "excluded|1") exit 6
+	    if (m["target_runtime_failure"] != "unknown|1") exit 7
+	  }
+	' "$report_dir/exclusion_summary.tsv" || {
+		printf 'ASSERT FAIL: exclusion_summary.tsv 不符合预期\n' >&2
+		cat "$report_dir/exclusion_summary.tsv" >&2
+		exit 1
+	}
 }
 
 write_fixtures

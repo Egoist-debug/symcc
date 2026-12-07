@@ -49,14 +49,14 @@ int main() {
   const auto DnsmasqSource = Root / "dnsmasq-source";
   const auto DnsmasqBuild = Root / "dnsmasq-build";
   const auto DnsmasqBinary = DnsmasqBuild / "dnsmasq";
-  const auto DnsmasqHarness = Root / "dnsmasq-harness.py";
+  const auto DnsmasqHarness = Root / "dnsmasq-harness.sh";
   const auto DnsmasqPatchTree = Root / "dnsmasq-patch-tree";
   const auto SmartdnsSource = Root / "smartdns-source";
   const auto SmartdnsBuild = Root / "smartdns-build";
-  const auto SmartdnsHarness = Root / "smartdns-harness.py";
+  const auto SmartdnsHarness = Root / "smartdns-harness.sh";
   const auto MaradnsSource = Root / "maradns-source";
   const auto MaradnsBuild = Root / "maradns-build";
-  const auto MaradnsHarness = Root / "maradns-harness.py";
+  const auto MaradnsHarness = Root / "maradns-harness.sh";
   const auto KnotBuildSource = Root / "knot-build-source";
   const auto KnotBuildGeneratedRootKeysSource =
       Root / "knot-build-generated-rootkeys-source";
@@ -65,7 +65,7 @@ int main() {
       Root / "knot-build-generated-rootkeys-root";
   const auto FakeBin = Root / "fake-bin";
   const auto KnotBinary = Root / "knot-build" / "daemon" / "kresd";
-  const auto KnotHarness = Root / "knot-harness.py";
+  const auto KnotHarness = Root / "knot-harness.sh";
   const auto Sample = Root / "sample.bin";
   const auto ResponseCorpus = Root / "response_corpus";
   const auto NamedTemplate = Root / "named.conf.in";
@@ -101,28 +101,21 @@ int main() {
   }
   std::ofstream(DnsmasqPatchTree / "nested" / "patched.txt")
       << "dnsmasq patch tree\n";
-  {
-    std::ofstream Harness(DnsmasqHarness);
-    Harness << "#!/usr/bin/env python3\n"
-               "import argparse\n"
-               "from pathlib import Path\n"
-               "parser = argparse.ArgumentParser()\n"
-               "parser.add_argument('--mode', required=True)\n"
-               "parser.add_argument('--cache-dump-path', required=True)\n"
-               "parser.add_argument('--dnsmasq-stderr-path', required=True)\n"
-               "parser.add_argument('--transcript')\n"
-               "parser.add_argument('--dnsmasq-bin')\n"
-               "args = parser.parse_args()\n"
-               "Path(args.cache_dump_path).write_text('dnsmasq-cache\\n', encoding='utf-8')\n"
-               "Path(args.dnsmasq_stderr_path).write_text('dnsmasq-native\\n', encoding='utf-8')\n"
-               "print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')\n";
-  }
-  std::filesystem::permissions(
+  writeExecutable(
       DnsmasqHarness,
-      std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read |
-          std::filesystem::perms::owner_write |
-          std::filesystem::perms::group_exec | std::filesystem::perms::group_read,
-      std::filesystem::perm_options::add);
+      "#!/bin/sh\n"
+      "cache_dump=''\n"
+      "stderr_path=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --cache-dump-path) cache_dump=\"$2\"; shift 2 ;;\n"
+      "    --dnsmasq-stderr-path) stderr_path=\"$2\"; shift 2 ;;\n"
+      "    *) shift 1 ;;\n"
+      "  esac\n"
+      "done\n"
+      "printf 'dnsmasq-cache\\n' > \"$cache_dump\"\n"
+      "printf 'dnsmasq-native\\n' > \"$stderr_path\"\n"
+      "printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'\n");
   std::filesystem::create_directories(SmartdnsSource / "src");
   {
     std::ofstream Makefile(SmartdnsSource / "src" / "Makefile");
@@ -130,28 +123,21 @@ int main() {
                 "\tprintf '#!/bin/sh\\nexit 0\\n' > smartdns\n"
                 "\tchmod +x smartdns\n";
   }
-  {
-    std::ofstream Harness(SmartdnsHarness);
-    Harness << "#!/usr/bin/env python3\n"
-               "import argparse\n"
-               "from pathlib import Path\n"
-               "p=argparse.ArgumentParser();\n"
-               "p.add_argument('--mode', required=True);\n"
-               "p.add_argument('--cache-dump-path', required=True);\n"
-               "p.add_argument('--smartdns-log-path', required=True);\n"
-               "p.add_argument('--transcript');\n"
-               "p.add_argument('--smartdns-bin');\n"
-               "a=p.parse_args();\n"
-               "Path(a.cache_dump_path).write_bytes(b'X' * 64)\n"
-               "Path(a.smartdns_log_path).write_text('smartdns-native\\n', encoding='utf-8')\n"
-               "print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')\n";
-  }
-  std::filesystem::permissions(
+  writeExecutable(
       SmartdnsHarness,
-      std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read |
-          std::filesystem::perms::owner_write |
-          std::filesystem::perms::group_exec | std::filesystem::perms::group_read,
-      std::filesystem::perm_options::add);
+      "#!/bin/sh\n"
+      "cache_dump=''\n"
+      "log_path=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --cache-dump-path) cache_dump=\"$2\"; shift 2 ;;\n"
+      "    --smartdns-log-path) log_path=\"$2\"; shift 2 ;;\n"
+      "    *) shift 1 ;;\n"
+      "  esac\n"
+      "done\n"
+      "head -c 64 /dev/zero | tr '\\000' 'X' > \"$cache_dump\"\n"
+      "printf 'smartdns-native\\n' > \"$log_path\"\n"
+      "printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'\n");
   std::filesystem::create_directories(MaradnsSource / "deadwood-github" / "src");
   {
     std::ofstream Makefile(MaradnsSource / "deadwood-github" / "src" / "Makefile");
@@ -161,51 +147,37 @@ int main() {
                 "\tprintf '#!/bin/sh\\nexit 0\\n' > Deadwood\n"
                 "\tchmod +x Deadwood\n";
   }
-  {
-    std::ofstream Harness(MaradnsHarness);
-    Harness << "#!/usr/bin/env python3\n"
-               "import argparse\n"
-               "from pathlib import Path\n"
-               "p=argparse.ArgumentParser();\n"
-               "p.add_argument('--mode', required=True);\n"
-               "p.add_argument('--cache-dump-path', required=True);\n"
-               "p.add_argument('--maradns-log-path', required=True);\n"
-               "p.add_argument('--transcript');\n"
-               "p.add_argument('--deadwood-bin');\n"
-               "a=p.parse_args();\n"
-               "Path(a.cache_dump_path).write_text('MARADNS_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n', encoding='utf-8')\n"
-               "Path(a.maradns_log_path).write_text('maradns-native\\n', encoding='utf-8')\n"
-               "print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')\n";
-  }
-  std::filesystem::permissions(
+  writeExecutable(
       MaradnsHarness,
-      std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read |
-          std::filesystem::perms::owner_write |
-          std::filesystem::perms::group_exec | std::filesystem::perms::group_read,
-      std::filesystem::perm_options::add);
+      "#!/bin/sh\n"
+      "cache_dump=''\n"
+      "log_path=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --cache-dump-path) cache_dump=\"$2\"; shift 2 ;;\n"
+      "    --maradns-log-path) log_path=\"$2\"; shift 2 ;;\n"
+      "    *) shift 1 ;;\n"
+      "  esac\n"
+      "done\n"
+      "printf 'MARADNS_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n' > \"$cache_dump\"\n"
+      "printf 'maradns-native\\n' > \"$log_path\"\n"
+      "printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'\n");
   writeExecutable(KnotBinary, "#!/bin/sh\nexit 0\n");
-  {
-    std::ofstream Harness(KnotHarness);
-    Harness << "#!/usr/bin/env python3\n"
-               "import argparse\n"
-               "from pathlib import Path\n"
-               "p=argparse.ArgumentParser();\n"
-               "p.add_argument('--kresd-bin', required=True);\n"
-               "p.add_argument('--mode', required=True);\n"
-               "p.add_argument('--cache-dump-path', required=True);\n"
-               "p.add_argument('--kresd-log-path', required=True);\n"
-               "p.add_argument('--transcript');\n"
-               "a=p.parse_args();\n"
-               "Path(a.cache_dump_path).write_text('KNOT_RESOLVER_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n', encoding='utf-8')\n"
-               "Path(a.kresd_log_path).write_text('knot-native\\n', encoding='utf-8')\n"
-               "print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')\n";
-  }
-  std::filesystem::permissions(
+  writeExecutable(
       KnotHarness,
-      std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read |
-          std::filesystem::perms::owner_write |
-          std::filesystem::perms::group_exec | std::filesystem::perms::group_read,
-      std::filesystem::perm_options::add);
+      "#!/bin/sh\n"
+      "cache_dump=''\n"
+      "log_path=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --cache-dump-path) cache_dump=\"$2\"; shift 2 ;;\n"
+      "    --kresd-log-path) log_path=\"$2\"; shift 2 ;;\n"
+      "    *) shift 1 ;;\n"
+      "  esac\n"
+      "done\n"
+      "printf 'KNOT_RESOLVER_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n' > \"$cache_dump\"\n"
+      "printf 'knot-native\\n' > \"$log_path\"\n"
+      "printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'\n");
   std::filesystem::create_directories(
       KnotBuildSource / "daemon" / "lua" / "kres_modules");
   std::filesystem::create_directories(KnotBuildSource / "etc");
@@ -228,29 +200,25 @@ int main() {
       << "-- ta_update\n";
   writeExecutable(
       FakeBin / "meson",
-      "#!/usr/bin/env python3\n"
-      "import pathlib, sys\n"
-      "args = sys.argv[1:]\n"
-      "if args[:1] == ['setup']:\n"
-      "    target = pathlib.Path(args[1])\n"
-      "    target.mkdir(parents=True, exist_ok=True)\n"
-      "    (target / 'build.ninja').write_text('# ninja\\n', encoding='utf-8')\n"
-      "    sys.exit(0)\n"
-      "if args[:2] == ['install', '-C']:\n"
-      "    pathlib.Path(args[2]).mkdir(parents=True, exist_ok=True)\n"
-      "    sys.exit(0)\n"
-      "sys.exit(1)\n");
+      "#!/bin/sh\n"
+      "if [ \"${1:-}\" = 'setup' ]; then\n"
+      "  mkdir -p \"$2\"\n"
+      "  printf '# ninja\\n' > \"$2/build.ninja\"\n"
+      "  exit 0\n"
+      "fi\n"
+      "if [ \"${1:-}\" = 'install' ] && [ \"${2:-}\" = '-C' ]; then\n"
+      "  mkdir -p \"$3\"\n"
+      "  exit 0\n"
+      "fi\n"
+      "exit 1\n");
   writeExecutable(
       FakeBin / "ninja",
-      "#!/usr/bin/env python3\n"
-      "import os, pathlib, stat, sys\n"
-      "target = pathlib.Path(os.getcwd()) / 'daemon' / 'kresd'\n"
-      "target.parent.mkdir(parents=True, exist_ok=True)\n"
-      "target.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')\n"
-      "target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)\n"
-      "(pathlib.Path(os.getcwd()) / 'etc').mkdir(parents=True, exist_ok=True)\n"
-      "(pathlib.Path(os.getcwd()) / 'etc' / 'root.keys').write_text('generated-rootkeys\\n', encoding='utf-8')\n"
-      "sys.exit(0)\n");
+      "#!/bin/sh\n"
+      "mkdir -p daemon etc\n"
+      "printf '#!/bin/sh\\nexit 0\\n' > daemon/kresd\n"
+      "chmod +x daemon/kresd\n"
+      "printf 'generated-rootkeys\\n' > etc/root.keys\n"
+      "exit 0\n");
 
   dnslab::Bind9ResolverAdapter Bind9(dnslab::Bind9AdapterConfig{
       Root, Root / "unused.sh", NamedTemplate, ResponseCorpus,
@@ -420,7 +388,7 @@ int main() {
 
   const auto OriginalCwd = std::filesystem::current_path();
   std::filesystem::current_path(Root);
-  ::setenv("DNSMASQ_HARNESS_SCRIPT", "dnsmasq-harness.py", 1);
+  ::setenv("DNSMASQ_HARNESS_SCRIPT", "dnsmasq-harness.sh", 1);
   const auto RelativeRegistry = dnslab::makeDefaultResolverRegistry(Root);
   std::filesystem::current_path(OriginalCwd);
   const auto &RelativeDnsmasq = RelativeRegistry.require("dnsmasq");
@@ -430,6 +398,34 @@ int main() {
   assert(RelativeDnsmasqRun.ExitCode == 0);
   assert(std::filesystem::exists(RunRoot / "dnsmasq-relative" / "dnsmasq.stderr"));
   ::unsetenv("DNSMASQ_HARNESS_SCRIPT");
+
+  // Native C++ harness verification with zero external harness script
+  ::unsetenv("KNOT_RESOLVER_HARNESS_SCRIPT");
+  ::unsetenv("SMARTDNS_HARNESS_SCRIPT");
+  dnslab::KnotResolverAdapter NativeKnot(dnslab::KnotResolverAdapterConfig{
+      Root, std::nullopt, std::nullopt, KnotBinary});
+  const auto NativeKnotCache = RunRoot / "native-knot" / "before.cache.txt";
+  const auto NativeKnotDump =
+      NativeKnot.dumpCache(RunRoot / "native-knot", NativeKnotCache);
+  assert(NativeKnotDump.ExitCode == 0);
+  assert(std::filesystem::exists(NativeKnotCache));
+  assert(std::filesystem::file_size(NativeKnotCache) > 0U);
+  const auto NativeKnotOracle =
+      NativeKnot.parseOracle(RunRoot / "native-knot" / "knot-resolver.stderr");
+  assert(NativeKnotOracle.ParseOk);
+
+  dnslab::SmartdnsResolverAdapter NativeSmartdns(dnslab::SmartdnsAdapterConfig{
+      Root, 2, std::nullopt, SmartdnsSource,
+      SmartdnsBuild / "smartdns-build" / "src" / "smartdns"});
+  const auto NativeSmartdnsCache =
+      RunRoot / "native-smartdns" / "before.cache.txt";
+  const auto NativeSmartdnsDump =
+      NativeSmartdns.dumpCache(RunRoot / "native-smartdns", NativeSmartdnsCache);
+  assert(NativeSmartdnsDump.ExitCode == 0);
+  assert(std::filesystem::file_size(NativeSmartdnsCache) == 48U);
+  const auto NativeSmartdnsOracle = NativeSmartdns.parseOracle(
+      RunRoot / "native-smartdns" / "smartdns.stderr");
+  assert(NativeSmartdnsOracle.ParseOk);
 
   std::filesystem::permissions(
       UnboundBinary,

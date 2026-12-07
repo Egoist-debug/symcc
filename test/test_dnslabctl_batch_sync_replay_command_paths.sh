@@ -20,166 +20,132 @@ assert_file_exists() {
 
 write_fake_bind9_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-
-dump_path = os.environ.get("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH")
-if not dump_path:
-    sys.stderr.write("missing dump path\\n")
-    sys.exit(9)
-has_input = any("input=" in arg for arg in sys.argv[1:])
-ttl = "299" if has_input else "300"
-pathlib.Path(dump_path).write_text(
-    "\\n".join([
-        ";",
-        "; Cache dump of view '_default' (cache _default)",
-        ";",
-        f"example.com. {ttl} IN A 1.2.3.4",
-    ]) + "\\n",
-    encoding="utf-8",
-)
-sys.stderr.write("ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n")
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dump_path="${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}"
+if [ -z "$dump_path" ]; then
+	printf 'missing dump path\n' >&2
+	exit 9
+fi
+ttl="300"
+for arg in "$@"; do
+	case "$arg" in
+	*input=*) ttl="299" ;;
+	esac
+done
+printf ';\n; Cache dump of view '\''_default'\'' (cache _default)\n;\nexample.com. %s IN A 1.2.3.4\n' "$ttl" >"$dump_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\n' >&2
+exit 0
+EOF
+	chmod +x "$path"
 }
 
 write_fake_dnsmasq_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_dnsmasq_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import argparse
-from pathlib import Path
-import stat
-import sys
-
-path = Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--dnsmasq-stderr-path', required=True)
-parser.add_argument('--transcript')
-parser.add_argument('--dnsmasq-bin')
-args = parser.parse_args()
-Path(args.cache_dump_path).write_text(
-    'May 10 05:49:01 dnsmasq[250875]: Host                           Address                                  Flags      Expires                  Source\\n'
-    'May 10 05:49:01 dnsmasq[250875]: ------------------------------ ---------------------------------------- ---------- ------------------------ ------------\\n'
-    'May 10 05:49:01 dnsmasq[250875]: example.com                    1.2.3.4                                  4F         Sun May 10 05:50:01 2026\\n',
-    encoding='utf-8',
-)
-Path(args.dnsmasq_stderr_path).write_text('dnsmasq-native\\n', encoding='utf-8')
-print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cache_dump_path=""
+dnsmasq_stderr_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--cache-dump-path)
+		cache_dump_path="$2"
+		shift 2
+		;;
+	--dnsmasq-stderr-path)
+		dnsmasq_stderr_path="$2"
+		shift 2
+		;;
+	--mode|--transcript|--dnsmasq-bin)
+		shift 2
+		;;
+	*)
+		shift
+		;;
+	esac
+done
+cat >"$cache_dump_path" <<'DUMP'
+May 10 05:49:01 dnsmasq[250875]: Host                           Address                                  Flags      Expires                  Source
+May 10 05:49:01 dnsmasq[250875]: ------------------------------ ---------------------------------------- ---------- ------------------------ ------------
+May 10 05:49:01 dnsmasq[250875]: example.com                    1.2.3.4                                  4F         Sun May 10 05:50:01 2026
+DUMP
+printf 'dnsmasq-native\n' >"$dnsmasq_stderr_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+EOF
+	chmod +x "$path"
 }
 
 write_fake_smartdns_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_smartdns_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import struct
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-import struct
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--smartdns-log-path', required=True)
-parser.add_argument('--transcript')
-parser.add_argument('--smartdns-bin')
-args = parser.parse_args()
-packet = (
-    b'\\x56\\x78\\x81\\x80\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x00'
-    b'\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01'
-    b'\\xc0\\x0c\\x00\\x01\\x00\\x01\\x00\\x00\\x02\\x58\\x00\\x04\\x01\\x02\\x03\\x04'
-)
-info = bytearray(344)
-info[0:len(b'example.com')] = b'example.com'
-struct.pack_into('<i', info, 256, 1)
-struct.pack_into('<I', info, 292, 0)
-struct.pack_into('<i', info, 296, 600)
-struct.pack_into('<i', info, 300, 0)
-struct.pack_into('<i', info, 304, 6)
-struct.pack_into('<i', info, 308, -1)
-struct.pack_into('<q', info, 328, 111)
-struct.pack_into('<q', info, 336, 222)
-payload = struct.pack('<Q32sI4x', 0x6548634163536E44, b'cache ver 1.3\\0', 1)
-payload += struct.pack('<I4x', 0x64526352)
-payload += bytes(info)
-payload += struct.pack('<i4xqI4x', 1, len(packet), 0x61546144)
-payload += packet
-Path(args.cache_dump_path).write_bytes(payload)
-Path(args.smartdns_log_path).write_text('smartdns-native\\n', encoding='utf-8')
-print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cache_dump_path=""
+smartdns_log_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--cache-dump-path)
+		cache_dump_path="$2"
+		shift 2
+		;;
+	--smartdns-log-path)
+		smartdns_log_path="$2"
+		shift 2
+		;;
+	--mode|--transcript|--smartdns-bin)
+		shift 2
+		;;
+	*)
+		shift
+		;;
+	esac
+done
+z245="$(printf '%.0s00' {1..245})"
+z32="$(printf '%.0s00' {1..32})"
+z16="$(printf '%.0s00' {1..16})"
+hex_payload="446e536341634865"
+hex_payload+="63616368652076657220312e3300000000000000000000000000000000000000"
+hex_payload+="0100000000000000"
+hex_payload+="5263526400000000"
+hex_payload+="6578616d706c652e636f6d${z245}"
+hex_payload+="01000000${z32}00000000580200000000000006000000ffffffff${z16}6f00000000000000de00000000000000"
+hex_payload+="01000000000000002d000000000000004461546100000000"
+hex_payload+="567881800001000100000000076578616d706c6503636f6d0000010001c00c0001000100000258000401020304"
+printf '%s' "$hex_payload" | xxd -r -p >"$cache_dump_path"
+printf 'smartdns-native\n' >"$smartdns_log_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+EOF
+	chmod +x "$path"
 }
 
 BIND9_TREE="$WORKDIR/bind9-afl"
 BIND9_BIN="$BIND9_TREE/bin/named/.libs/named"
 DNSMASQ_BUILD="$WORKDIR/dnsmasq-build"
 DNSMASQ_BIN="$DNSMASQ_BUILD/dnsmasq"
-DNSMASQ_HARNESS="$WORKDIR/dnsmasq-harness.py"
+DNSMASQ_HARNESS="$WORKDIR/dnsmasq-harness.sh"
 SMARTDNS_BUILD_ROOT="$WORKDIR/smartdns-build"
 SMARTDNS_BUILD="$SMARTDNS_BUILD_ROOT/smartdns-build"
 SMARTDNS_BIN="$SMARTDNS_BUILD/src/smartdns"
-SMARTDNS_HARNESS="$WORKDIR/smartdns-harness.py"
+SMARTDNS_HARNESS="$WORKDIR/smartdns-harness.sh"
 SAMPLE_DIR="$WORKDIR/samples"
 RUN_ROOT="$WORKDIR/run"
 SAMPLE_FILE="$SAMPLE_DIR/id:000001,orig:seed"
@@ -194,45 +160,19 @@ write_fake_smartdns_binary "$SMARTDNS_BIN"
 write_fake_smartdns_harness "$SMARTDNS_HARNESS"
 printf 'options { directory "__RUNTIME_STATE_DIR__"; };\n' >"$NAMED_CONF_TEMPLATE"
 
-python3 - "$SAMPLE_FILE" <<'PY'
-from pathlib import Path
-import sys
+printf 'DST1\x01\x02\x1d\x00\x2d\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$SAMPLE_FILE"
 
-path = Path(sys.argv[1])
-query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-response = (
-    b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
-    b'\x07example\x03com\x00\x00\x01\x00\x01'
-    b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04'
-)
-post = b'\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-wire = bytearray(b'DST1')
-wire += bytes([1, 2])
-wire += len(query).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-path.write_bytes(wire)
-PY
+SMARTDNS_BUILD_ROOT_REAL="$(cd "$SMARTDNS_BUILD_ROOT" && pwd -P)"
+SMARTDNS_SOURCE_ROOT_REAL="$(cd "$WORKDIR/smartdns-source" && pwd -P)"
+DNSLABCTL_REAL="$(cd "$(dirname "$DNSLABCTL_BIN")" && pwd -P)/$(basename "$DNSLABCTL_BIN")"
 
 (
 	cd /tmp
 	env \
 		DNSMASQ_HARNESS_SCRIPT="$DNSMASQ_HARNESS" \
 		SMARTDNS_HARNESS_SCRIPT="$SMARTDNS_HARNESS" \
-		SMARTDNS_BUILD_TREE="$(python3 - "$SMARTDNS_BUILD_ROOT" <<'PY'
-import os
-import pathlib
-import sys
-print(os.path.relpath(pathlib.Path(sys.argv[1]).resolve(), pathlib.Path('/tmp')))
-PY
-)" \
-		SMARTDNS_SRC_TREE="$(python3 - "$WORKDIR/smartdns-source" <<'PY'
-import os
-import pathlib
-import sys
-print(os.path.relpath(pathlib.Path(sys.argv[1]).resolve(), pathlib.Path('/tmp')))
-PY
-)" \
+		SMARTDNS_BUILD_TREE="$(realpath --relative-to=/tmp "$SMARTDNS_BUILD_ROOT_REAL")" \
+		SMARTDNS_SRC_TREE="$(realpath --relative-to=/tmp "$SMARTDNS_SOURCE_ROOT_REAL")" \
 		RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
 		BIND9_NAMED_CONF_TEMPLATE="$NAMED_CONF_TEMPLATE" \
 		"$DNSLABCTL_BIN" batch-sync-replay \
@@ -252,71 +192,40 @@ assert_file_exists "$WORKDIR/batch-sync-replay.json"
 assert_file_exists "$RUN_ROOT/evidence_bundle.json"
 assert_file_exists "$RUN_ROOT/case_studies/index.tsv"
 
-python3 - "$RUN_ROOT/evidence_bundle.json" "$RUN_ROOT/case_studies/index.tsv" "$DNSLABCTL_BIN" "$SMARTDNS_BUILD_ROOT" "$WORKDIR/smartdns-source" <<'PY'
-import csv
-import json
-import pathlib
-import sys
+jq -e --arg cmd "$DNSLABCTL_REAL batch-sync-replay" '
+  (.artifacts | type == "array" and length > 0) and
+  ([.artifacts[] | (type == "object" and .regenerate_command == $cmd)] | all)
+' "$RUN_ROOT/evidence_bundle.json" >/dev/null || {
+	printf 'ASSERT FAIL: evidence_bundle.artifacts 校验失败\n' >&2
+	cat "$RUN_ROOT/evidence_bundle.json" >&2
+	exit 1
+}
 
-bundle = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-index_path = pathlib.Path(sys.argv[2]).resolve()
-dnslabctl_bin = pathlib.Path(sys.argv[3]).resolve()
-smartdns_build_root = pathlib.Path(sys.argv[4]).resolve()
-smartdns_source_root = pathlib.Path(sys.argv[5]).resolve()
-expected_command = f"{dnslabctl_bin} batch-sync-replay"
+expected_hdr=$'sample_id\tsemantic_outcome\tselection_reason\tcase_study_path\treplay_command\texecuted_resolvers\tdiff_detected\tresolver_diffs_json'
+actual_hdr="$(head -n 1 "$RUN_ROOT/case_studies/index.tsv")"
+if [ "$actual_hdr" != "$expected_hdr" ]; then
+	printf 'ASSERT FAIL: case_studies/index.tsv 列顺序不符合预期:\nactual=%s\nexpected=%s\n' "$actual_hdr" "$expected_hdr" >&2
+	exit 1
+fi
 
-artifacts = bundle.get("artifacts")
-if not isinstance(artifacts, list) or not artifacts:
-    raise SystemExit("ASSERT FAIL: evidence_bundle.artifacts 应为非空数组")
-
-for item in artifacts:
-    if not isinstance(item, dict):
-        raise SystemExit(f"ASSERT FAIL: artifact={item!r} 应为对象")
-    if item.get("regenerate_command") != expected_command:
-        raise SystemExit(
-            f"ASSERT FAIL: artifact.regenerate_command={item.get('regenerate_command')!r} "
-            f"!= {expected_command!r}"
-        )
-
-with index_path.open(encoding="utf-8", newline="") as handle:
-    reader = csv.DictReader(handle, delimiter="\t")
-    expected_columns = [
-        "sample_id",
-        "semantic_outcome",
-        "selection_reason",
-        "case_study_path",
-        "replay_command",
-        "executed_resolvers",
-        "diff_detected",
-        "resolver_diffs_json",
-    ]
-    if reader.fieldnames != expected_columns:
-        raise SystemExit(
-            "ASSERT FAIL: case_studies/index.tsv 列顺序不符合预期:\n"
-            f"actual={reader.fieldnames!r}\nexpected={expected_columns!r}"
-        )
-    rows = list(reader)
-
-if not rows:
-    raise SystemExit("ASSERT FAIL: case_studies/index.tsv 期望至少 1 条样本")
-
-replay_command = rows[0].get("replay_command", "")
-if f"{dnslabctl_bin} sync-replay " not in replay_command:
-    raise SystemExit(
-        f"ASSERT FAIL: replay_command={replay_command!r} 未引用真实 dnslabctl 路径 {dnslabctl_bin!s}"
-    )
-if f"SMARTDNS_BUILD_TREE={smartdns_build_root}" not in replay_command:
-    raise SystemExit(
-        f"ASSERT FAIL: replay_command 未写入 SMARTDNS_BUILD_TREE: {replay_command!r}"
-    )
-if f"SMARTDNS_SRC_TREE={smartdns_source_root}" not in replay_command:
-    raise SystemExit(
-        f"ASSERT FAIL: replay_command 未写入 SMARTDNS_SRC_TREE: {replay_command!r}"
-    )
-if "--resolvers bind9,dnsmasq,smartdns" not in replay_command:
-    raise SystemExit(
-        f"ASSERT FAIL: replay_command 未保留完整 resolver 列表: {replay_command!r}"
-    )
-PY
+replay_cmd="$(awk -F'\t' 'NR==2 {print $5}' "$RUN_ROOT/case_studies/index.tsv")"
+if [ -z "$replay_cmd" ]; then
+	printf 'ASSERT FAIL: case_studies/index.tsv 期望至少 1 条样本\n' >&2
+	exit 1
+fi
+for substr in \
+	"$DNSLABCTL_REAL sync-replay " \
+	"SMARTDNS_BUILD_TREE=$SMARTDNS_BUILD_ROOT_REAL" \
+	"SMARTDNS_SRC_TREE=$SMARTDNS_SOURCE_ROOT_REAL" \
+	"--resolvers bind9,dnsmasq,smartdns"
+do
+	case "$replay_cmd" in
+	*"$substr"*) ;;
+	*)
+		printf 'ASSERT FAIL: replay_command=%s 缺少 %s\n' "$replay_cmd" "$substr" >&2
+		exit 1
+		;;
+	esac
+done
 
 printf 'PASS: dnslabctl batch-sync-replay command path regression test passed\n'

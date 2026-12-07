@@ -48,12 +48,14 @@ for resolver in "${NON_PRODUCER_RESOLVERS[@]}"; do
 	assert_path_absent "$ROOT_DIR/patch/fuzz/$resolver"
 done
 
+NATIVE_HARNESS_HDR="$ROOT_DIR/dnslab_core/include/dnslab_core/native_replay_harness.hpp"
+NATIVE_HARNESS_SRC="$ROOT_DIR/dnslab_core/src/native_replay_harness.cpp"
+
+assert_file_exists "$NATIVE_HARNESS_HDR"
+assert_file_exists "$NATIVE_HARNESS_SRC"
+
 for resolver in "${SCRIPTED_CACHE_RESOLVERS[@]}"; do
-	case "$resolver" in
-	knot-resolver) harness_path="$ROOT_DIR/tools/knot_resolver_replay_harness.py" ;;
-	*) harness_path="$ROOT_DIR/tools/${resolver}_replay_harness.py" ;;
-	esac
-	assert_file_exists "$harness_path"
+	assert_file_contains "$NATIVE_HARNESS_SRC" "$resolver"
 	assert_file_contains "$PATCH_LAYOUT_DOC" "| \`$resolver\` | none | scripted cache/diff harness; no active source patch |"
 done
 

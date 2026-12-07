@@ -2,22 +2,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 
 resolve_helper_bin() {
-	python3 - "$ROOT_DIR" <<'PY'
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-candidates = [
-    root / "build/linux/x86_64/release/symcc_fuzzing_helper",
-    root / "util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper",
-]
-existing = [path for path in candidates if path.is_file() and path.stat().st_mode & 0o111]
-if not existing:
-    raise SystemExit(1)
-print(max(existing, key=lambda path: path.stat().st_mtime))
-PY
+	local best=""
+	local best_mtime=-1
+	local cand mtime
+	for cand in \
+		"$ROOT_DIR/build/linux/x86_64/release/symcc_fuzzing_helper" \
+		"$ROOT_DIR/util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper"
+	do
+		if [ -f "$cand" ] && [ -x "$cand" ]; then
+			mtime="$(stat -c%Y "$cand" 2>/dev/null || echo 0)"
+			if [ "$mtime" -ge "$best_mtime" ]; then
+				best_mtime="$mtime"
+				best="$cand"
+			fi
+		fi
+	done
+	[ -n "$best" ] || return 1
+	printf '%s\n' "$best"
 }
 
 ensure_helper_bin() {
@@ -65,76 +69,57 @@ assert_file_not_contains() {
 assert_running_sequence() {
 	local log_file="$1"
 	shift
-	python3 - "$log_file" "$@" <<'PY'
-import pathlib
-import sys
-
-log_path = pathlib.Path(sys.argv[1])
-expected = sys.argv[2:]
-lines = []
-for line in log_path.read_text(encoding="utf-8").splitlines():
-    marker = "Running SymCC on request sample "
-    if marker in line:
-        lines.append(line.split(marker, 1)[1])
-
-actual = lines[: len(expected)]
-if actual != expected:
-    full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-    raise SystemExit(
-        "ASSERT FAIL: helper 处理顺序不符合预期:\n"
-        f"actual={actual!r}\nexpected={expected!r}\nlog=\n{full_log}"
-    )
-PY
+	local -a expected=("$@")
+	local -a actual=()
+	local line
+	while IFS= read -r line; do
+		if [[ "$line" == *"Running SymCC on request sample "* ]]; then
+			actual+=("${line#*Running SymCC on request sample }")
+		fi
+	done <"$log_file"
+	local n="${#expected[@]}"
+	if [ "${#actual[@]}" -lt "$n" ]; then
+		printf 'ASSERT FAIL: helper 处理序列过短 actual=%s expected=%s\n' "${actual[*]-}" "${expected[*]}" >&2
+		cat "$log_file" >&2 || true
+		exit 1
+	fi
+	local i
+	for ((i = 0; i < n; i++)); do
+		if [ "${actual[$i]}" != "${expected[$i]}" ]; then
+			printf 'ASSERT FAIL: helper 处理顺序不符合预期[%d]: actual=%s expected=%s\n' "$i" "${actual[$i]}" "${expected[$i]}" >&2
+			cat "$log_file" >&2 || true
+			exit 1
+		fi
+	done
 }
 
 assert_all_copy_counts_zero() {
-	local log_file="$1"
-	python3 - "$log_file" <<'PY'
-import pathlib
-import re
-import sys
-
-log_path = pathlib.Path(sys.argv[1])
-pattern = re.compile(r"Generated (\d+) test cases, copied (\d+) to AFL queue")
-matches = []
-for line in log_path.read_text(encoding="utf-8").splitlines():
-	match = pattern.search(line)
-	if match:
-		matches.append((line, int(match.group(2))))
-
-if not matches:
-	full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-	raise SystemExit(
-		"ASSERT FAIL: 未找到 AFL queue copy summary:\n"
-		f"log=\n{full_log}"
-	)
-
-non_zero = [line for line, copied in matches if copied != 0]
-if non_zero:
-	full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-	raise SystemExit(
-		"ASSERT FAIL: semantic-only 调度不应向 AFL queue 复制新样本:\n"
-		f"offending_lines={non_zero!r}\nlog=\n{full_log}"
-	)
-PY
+	local log_file="$1" seen=0 line=""
+	while IFS= read -r line; do
+		if [[ "$line" =~ Generated\ [0-9]+\ test\ cases,\ copied\ ([0-9]+)\ to\ AFL\ queue ]]; then
+			seen=1
+			if [ "${BASH_REMATCH[1]}" -ne 0 ]; then
+				printf 'ASSERT FAIL: semantic-only 调度不应向 AFL queue 复制新样本: %s\n' "$line" >&2
+				cat "$log_file" >&2 || true
+				exit 1
+			fi
+		fi
+	done <"$log_file"
+	if [ "$seen" -eq 0 ]; then
+		printf 'ASSERT FAIL: 未找到 AFL queue copy summary\n' >&2
+		cat "$log_file" >&2 || true
+		exit 1
+	fi
 }
 
 assert_no_symcc_queue_samples() {
 	local queue_dir="$1"
-	python3 - "$queue_dir" <<'PY'
-import pathlib
-import sys
-
-queue_dir = pathlib.Path(sys.argv[1])
-symcc_samples = sorted(
-	path.name for path in queue_dir.iterdir() if path.is_file() and path.name.endswith(",symcc")
-)
-if symcc_samples:
-	raise SystemExit(
-		"ASSERT FAIL: semantic-only 选择不应生成新的 AFL ',symcc' 队列样本:\n"
-		f"queue_dir={queue_dir}\nactual={symcc_samples!r}"
-	)
-PY
+	local found
+	found="$(find "$queue_dir" -maxdepth 1 -type f -name '*,symcc' | sort)"
+	if [ -n "$found" ]; then
+		printf 'ASSERT FAIL: semantic-only 选择不应生成新的 AFL ,symcc 队列样本:\n%s\n' "$found" >&2
+		exit 1
+	fi
 }
 
 wait_for_log_line() {
@@ -163,15 +148,12 @@ advance_manifest_mtime() {
 
 run_cli() {
 	env \
-		PYTHONDONTWRITEBYTECODE=1 \
-		PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 		ROOT_DIR="$ROOT_DIR" \
-		DNS_DIFF_CLI_BACKEND=python \
 		ENABLE_DST1_MUTATOR=0 \
 		ENABLE_CACHE_DELTA=1 \
 		ENABLE_TRIAGE=1 \
 		ENABLE_SYMCC=1 \
-		python3 -m tools.dns_diff.cli "$@"
+		"$DNSLABCTL_BIN" "$@"
 }
 
 prepare_fixture() {
@@ -189,20 +171,8 @@ prepare_fixture() {
 
 write_sleep_target() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.write_text(
-    "#!/usr/bin/env python3\n"
-    "import time\n"
-    "time.sleep(2.0)\n",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	printf '#!/usr/bin/env bash\nsleep 2.0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_follow_sample() {
@@ -214,84 +184,54 @@ write_follow_sample() {
 	local oracle_audit_candidate="$6"
 	local needs_manual_review="$7"
 
-	python3 - "$follow_root" "$sample_id" "$queue_file" "$analysis_state" "$semantic_outcome" "$oracle_audit_candidate" "$needs_manual_review" <<'PY'
-import json
-import pathlib
-import sys
-
-follow_root = pathlib.Path(sys.argv[1])
-sample_id = sys.argv[2]
-queue_file = pathlib.Path(sys.argv[3]).resolve()
-analysis_state = sys.argv[4]
-semantic_outcome = sys.argv[5]
-oracle_audit_candidate = sys.argv[6] == "true"
-needs_manual_review = sys.argv[7] == "true"
-
-sample_dir = follow_root / sample_id
-sample_dir.mkdir(parents=True, exist_ok=True)
-(sample_dir / "sample.bin").write_bytes(sample_id.encode("utf-8"))
-(sample_dir / "sample.meta.json").write_text(
-    json.dumps(
-        {
-            "schema_version": 1,
-            "contract_version": 1,
-            "generated_at": "2026-03-25T00:00:00Z",
-            "sample_id": sample_id,
-            "queue_event_id": queue_file.name,
-            "source_queue_file": str(queue_file),
-            "source_resolver": "bind9",
-            "sample_sha1": None,
-            "sample_size": queue_file.stat().st_size,
-            "is_stateful": True,
-            "afl_tags": [],
-            "first_seen_ts": "2026-03-25T00:00:00Z",
-            "status": "completed",
-            "analysis_state": analysis_state,
-            "exclude_reason": None,
-            "aggregation_key": None,
-            "baseline_compare_key": None,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-(sample_dir / "triage.json").write_text(
-    json.dumps(
-        {
-            "schema_version": 1,
-            "generated_at": "2026-03-25T00:00:00Z",
-            "sample_id": sample_id,
-            "status": "completed",
-            "diff_class": semantic_outcome,
-            "analysis_state": analysis_state,
-            "exclude_reason": None,
-            "semantic_outcome": semantic_outcome,
-            "failure_taxonomy_version": 1,
-            "failure_bucket_primary": "semantic_diff"
-            if semantic_outcome != "no_diff"
-            else "no_failure",
-            "failure_bucket_detail": semantic_outcome,
-            "oracle_audit_candidate": oracle_audit_candidate,
-            "case_study_candidate": oracle_audit_candidate and needs_manual_review,
-            "manual_truth_status": "not_started"
-            if oracle_audit_candidate
-            else "not_applicable",
-            "filter_labels": [],
-            "cluster_key": sample_id,
-            "cache_delta_triggered": semantic_outcome == "cache_diff_interesting",
-            "interesting_delta_count": 1 if semantic_outcome == "cache_diff_interesting" else 0,
-            "needs_manual_review": needs_manual_review,
-            "notes": [],
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-PY
+	local sdir="$follow_root/$sample_id"
+	mkdir -p "$sdir"
+	printf '%s' "$sample_id" >"$sdir/sample.bin"
+	local qreal qname qsize
+	qreal="$(cd "$(dirname "$queue_file")" && pwd -P)/$(basename "$queue_file")"
+	qname="$(basename "$queue_file")"
+	qsize="$(stat -c%s "$queue_file")"
+	jq -n --arg id "$sample_id" --arg qn "$qname" --arg qr "$qreal" --argjson qs "$qsize" --arg st "$analysis_state" '{
+	  schema_version: 1,
+	  contract_version: 1,
+	  generated_at: "2026-03-25T00:00:00Z",
+	  sample_id: $id,
+	  queue_event_id: $qn,
+	  source_queue_file: $qr,
+	  source_resolver: "bind9",
+	  sample_sha1: null,
+	  sample_size: $qs,
+	  is_stateful: true,
+	  afl_tags: [],
+	  first_seen_ts: "2026-03-25T00:00:00Z",
+	  status: "completed",
+	  analysis_state: $st,
+	  exclude_reason: null,
+	  aggregation_key: null,
+	  baseline_compare_key: null
+	}' >"$sdir/sample.meta.json"
+	jq -n --arg id "$sample_id" --arg st "$analysis_state" --arg sem "$semantic_outcome" --argjson cand "$oracle_audit_candidate" --argjson rev "$needs_manual_review" '{
+	  schema_version: 1,
+	  generated_at: "2026-03-25T00:00:00Z",
+	  sample_id: $id,
+	  status: "completed",
+	  diff_class: $sem,
+	  analysis_state: $st,
+	  exclude_reason: null,
+	  semantic_outcome: $sem,
+	  failure_taxonomy_version: 1,
+	  failure_bucket_primary: (if $sem != "no_diff" then "semantic_diff" else "no_failure" end),
+	  failure_bucket_detail: $sem,
+	  oracle_audit_candidate: $cand,
+	  case_study_candidate: ($cand and $rev),
+	  manual_truth_status: (if $cand then "not_started" else "not_applicable" end),
+	  filter_labels: [],
+	  cluster_key: $id,
+	  cache_delta_triggered: ($sem == "cache_diff_interesting"),
+	  interesting_delta_count: (if $sem == "cache_diff_interesting" then 1 else 0 end),
+	  needs_manual_review: $rev,
+	  notes: []
+	}' >"$sdir/triage.json"
 }
 
 assert_report_wiring() {
@@ -300,112 +240,65 @@ assert_report_wiring() {
 	local low_sample="$3"
 	local mid_sample="$4"
 	local high_sample="$5"
-	python3 - "$text_manifest" "$json_manifest" "$low_sample" "$mid_sample" "$high_sample" <<'PY'
-import json
-import pathlib
-import sys
+	local lr mr hr
+	lr="$(cd "$(dirname "$low_sample")" && pwd -P)/$(basename "$low_sample")"
+	mr="$(cd "$(dirname "$mid_sample")" && pwd -P)/$(basename "$mid_sample")"
+	hr="$(cd "$(dirname "$high_sample")" && pwd -P)/$(basename "$high_sample")"
 
-text_manifest = pathlib.Path(sys.argv[1]).resolve()
-json_manifest = pathlib.Path(sys.argv[2]).resolve()
-low_sample = str(pathlib.Path(sys.argv[3]).resolve())
-mid_sample = str(pathlib.Path(sys.argv[4]).resolve())
-high_sample = str(pathlib.Path(sys.argv[5]).resolve())
+	jq -e --arg h "$hr" --arg m "$mr" --arg l "$lr" '
+	  (.entries | type == "array") and
+	  ([.entries[] | .sample_path] == [$h, $m, $l]) and
+	  ([.entries[] | .priority_tier] == [3, 2, 1]) and
+	  (.generated_at | type == "string" and length > 0)
+	' "$json_manifest" >/dev/null || {
+		printf 'ASSERT FAIL: semantic_frontier_manifest 顺序或字段不符合预期\n' >&2
+		cat "$json_manifest" >&2
+		exit 1
+	}
 
-payload = json.loads(json_manifest.read_text(encoding="utf-8"))
-entries = payload.get("entries")
-if not isinstance(entries, list):
-    raise SystemExit("ASSERT FAIL: semantic_frontier_manifest.entries 应为数组")
-
-expected_paths = [high_sample, mid_sample, low_sample]
-actual_paths = [entry.get("sample_path") for entry in entries]
-if actual_paths != expected_paths:
-    raise SystemExit(
-        "ASSERT FAIL: semantic_frontier_manifest sample_path 顺序不符合预期:\n"
-        f"actual={actual_paths!r}\nexpected={expected_paths!r}"
-    )
-
-generated_at = payload.get("generated_at")
-if not isinstance(generated_at, str) or not generated_at:
-    raise SystemExit(
-        f"ASSERT FAIL: semantic_frontier_manifest.generated_at 应为非空字符串，实际 {generated_at!r}"
-    )
-
-manifest_lines = text_manifest.read_text(encoding="utf-8").splitlines()
-if manifest_lines != expected_paths:
-    raise SystemExit(
-        "ASSERT FAIL: high_value manifest 未与 semantic frontier queue 路径对齐:\n"
-        f"actual={manifest_lines!r}\nexpected={expected_paths!r}"
-    )
-
-tiers = [entry.get("priority_tier") for entry in entries]
-if tiers != [3, 2, 1]:
-    raise SystemExit(
-        f"ASSERT FAIL: priority_tier 顺序不符合预期: {tiers!r} != [3, 2, 1]"
-    )
-PY
+	local expected_txt actual_txt
+	expected_txt="$(printf '%s\n%s\n%s' "$hr" "$mr" "$lr")"
+	actual_txt="$(cat "$text_manifest")"
+	[ "$actual_txt" = "$expected_txt" ] || {
+		printf 'ASSERT FAIL: high_value manifest 未与 semantic frontier queue 路径对齐\n' >&2
+		exit 1
+	}
 }
 
 assert_close_summary_semantic_context() {
-	local work_dir="$1"
+	local close_dir="$1"
 	local follow_root="$2"
-	local text_manifest="$3"
-	local json_manifest="$4"
-	SYMCC_HIGH_VALUE_MANIFEST="$text_manifest" \
-	python3 - "$ROOT_DIR" "$work_dir" "$follow_root" "$text_manifest" "$json_manifest" <<'PY'
-import json
-import pathlib
-import sys
+	local close_work="$close_dir/work"
+	mkdir -p "$close_work" "$close_dir/bind9/afl_out/master/queue"
+	cp -R "$follow_root" "$close_work/follow_diff"
+	local copy_text="$close_dir/high_value_samples.txt"
+	local copy_json="$close_dir/semantic_frontier_manifest.json"
+	env \
+		ROOT_DIR="$ROOT_DIR" \
+		WORK_DIR="$close_work" \
+		BIND9_WORK_DIR="$close_dir/bind9" \
+		SYMCC_HIGH_VALUE_MANIFEST="$copy_text" \
+		FOLLOW_DIFF_INTERVAL_SEC=0.1 \
+		FOLLOW_DIFF_WINDOW_IDLE_ROUNDS=1 \
+		"$DNSLABCTL_BIN" campaign-close --budget-sec 2 >/dev/null
 
-root_dir = pathlib.Path(sys.argv[1])
-work_dir = pathlib.Path(sys.argv[2])
-follow_root = pathlib.Path(sys.argv[3])
-text_manifest = str(pathlib.Path(sys.argv[4]).resolve())
-json_manifest = str(pathlib.Path(sys.argv[5]).resolve())
-
-sys.path.insert(0, str(root_dir))
-from tools.dns_diff.close_loop import _write_close_summary_with_context
-
-summary_path = _write_close_summary_with_context(
-    work_dir,
-    follow_root,
-    {
-        "status": "success",
-        "exit_reason": "success",
-        "exit_code": 0,
-        "phases": {},
-    },
-)
-payload = json.loads(pathlib.Path(summary_path).read_text(encoding="utf-8"))
-phase_context = payload.get("phase_context")
-if not isinstance(phase_context, dict):
-    raise SystemExit("ASSERT FAIL: close summary.phase_context 应为对象")
-
-manifest = phase_context.get("semantic_frontier_manifest")
-if not isinstance(manifest, dict):
-    raise SystemExit("ASSERT FAIL: close summary 缺少 semantic_frontier_manifest 上下文")
-
-if manifest.get("text_manifest_path") != text_manifest:
-    raise SystemExit(
-        f"ASSERT FAIL: text_manifest_path={manifest.get('text_manifest_path')!r} != {text_manifest!r}"
-    )
-if manifest.get("sidecar_path") != json_manifest:
-    raise SystemExit(
-        f"ASSERT FAIL: sidecar_path={manifest.get('sidecar_path')!r} != {json_manifest!r}"
-    )
-if manifest.get("sidecar_status") != "ok":
-    raise SystemExit(
-        f"ASSERT FAIL: sidecar_status={manifest.get('sidecar_status')!r} != 'ok'"
-    )
-if manifest.get("entry_count") != 3:
-    raise SystemExit(
-        f"ASSERT FAIL: entry_count={manifest.get('entry_count')!r} != 3"
-    )
-generated_at = manifest.get("generated_at")
-if not isinstance(generated_at, str) or not generated_at:
-    raise SystemExit(
-        f"ASSERT FAIL: generated_at 应为非空字符串，实际 {generated_at!r}"
-    )
-PY
+	local copy_text_real copy_json_real
+	copy_text_real="$(cd "$(dirname "$copy_text")" && pwd -P)/$(basename "$copy_text")"
+	copy_json_real="$(cd "$(dirname "$copy_json")" && pwd -P)/$(basename "$copy_json")"
+	jq -e --arg tp "$copy_text_real" --arg jp "$copy_json_real" '
+	  (.phase_context.semantic_frontier_manifest | type == "object") and
+	  .phase_context.semantic_frontier_manifest.path == $jp and
+	  .phase_context.semantic_frontier_manifest.sidecar_exists == true and
+	  .phase_context.semantic_frontier_manifest.sidecar_status == "present" and
+	  .phase_context.semantic_frontier_manifest.entry_count == 3 and
+	  .phase_context.triage_report.high_value_manifest == $tp and
+	  .phase_context.triage_report.semantic_frontier_manifest == $jp and
+	  (.generated_at | type == "string" and length > 0)
+	' "$close_work/campaign_close.summary.json" >/dev/null || {
+		printf 'ASSERT FAIL: close summary semantic_frontier_manifest 上下文校验失败\n' >&2
+		cat "$close_work/campaign_close.summary.json" >&2
+		exit 1
+	}
 }
 
 main() {
@@ -439,7 +332,7 @@ main() {
 	report_stdout="$work_root/report.stdout"
 	report_stderr="$work_root/report.stderr"
 	close_summary_dir="$work_root/close-summary"
-	sleep_target="$work_root/fake_target.py"
+	sleep_target="$work_root/fake_target.sh"
 
 	mkdir -p "$follow_root" "$frontier_dir" "$close_summary_dir"
 	write_sleep_target "$sleep_target"
@@ -476,14 +369,22 @@ main() {
 
 	assert_file_exists "$text_manifest"
 	assert_file_exists "$json_manifest"
-	assert_file_contains "$report_stdout" 'dns-diff: semantic frontier sidecar 已写入 '
-	assert_file_contains "$report_stdout" "path=$json_manifest"
-	assert_file_contains "$report_stdout" 'generated_at='
-	assert_file_contains "$report_stdout" 'entries=3'
-	assert_file_contains "$report_stdout" 'dns-diff: report 生成完成 '
-	assert_file_not_contains "$report_stderr" 'dns-diff: report 失败:'
+	local json_manifest_real
+	json_manifest_real="$(cd "$(dirname "$json_manifest")" && pwd -P)/$(basename "$json_manifest")"
+	jq -e --arg jm "$json_manifest_real" --arg tm "$text_manifest" '
+	  .semantic_frontier_manifest == $jm and
+	  .semantic_frontier_entry_count == 3 and
+	  .sample_count == 3 and
+	  (.high_value_manifest | type == "string" and length > 0)
+	' "$report_stdout" >/dev/null || {
+		printf 'ASSERT FAIL: report stdout JSON 校验失败\n' >&2
+		cat "$report_stdout" >&2
+		exit 1
+	}
+	assert_file_not_contains "$report_stderr" '失败'
+	assert_file_not_contains "$report_stderr" '无效'
 	assert_report_wiring "$text_manifest" "$json_manifest" "$low_sample" "$mid_sample" "$high_sample"
-	assert_close_summary_semantic_context "$close_summary_dir" "$follow_root" "$text_manifest" "$json_manifest"
+	assert_close_summary_semantic_context "$close_summary_dir" "$follow_root"
 
 	wait_for_log_line "$log_file" 'Reloaded semantic frontier snapshot from semantic JSON manifest' 5
 	wait_for_log_line "$log_file" "Running SymCC on request sample $high_sample" 6

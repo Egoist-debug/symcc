@@ -31,18 +31,7 @@ OUT_DIR="$(
 	exit 1
 }
 
-python3 - "$OUT_DIR/matrix_run_status.tsv" "$OUT_DIR/_resolver_summary/resolver_full_stack.tsv" <<'PY'
-import csv
-import pathlib
-import sys
-
-status_rows = list(csv.DictReader(pathlib.Path(sys.argv[1]).open(encoding="utf-8"), delimiter="\t"))
-summary_rows = list(csv.DictReader(pathlib.Path(sys.argv[2]).open(encoding="utf-8"), delimiter="\t"))
-
-if len(status_rows) != 5:
-    raise SystemExit(f"ASSERT FAIL: resolver 状态数应为 5，实际 {len(status_rows)}")
-if len(summary_rows) < 1:
-    raise SystemExit("ASSERT FAIL: resolver full_stack 汇总至少应有 1 条成功记录")
-PY
+awk -F'\t' 'NR>1 {n++} END { if (n != 5) { printf "ASSERT FAIL: resolver 状态数应为 5，实际 %d\n", n+0 > "/dev/stderr"; exit 1 } }' "$OUT_DIR/matrix_run_status.tsv"
+awk -F'\t' 'NR>1 {n++} END { if (n < 1) { printf "ASSERT FAIL: resolver full_stack 汇总至少应有 1 条成功记录\n" > "/dev/stderr"; exit 1 } }' "$OUT_DIR/_resolver_summary/resolver_full_stack.tsv"
 
 printf 'PASS: real multi-resolver campaign matrix generated at %s\n' "$OUT_DIR"

@@ -9,7 +9,6 @@ QUEUE_DIR="$WORKDIR/bind9-work/afl_out/master/queue"
 WORK_STATEFUL="$WORKDIR/work"
 READLINK_BLOCKER_C="$WORKDIR/readlink_blocker.c"
 READLINK_BLOCKER_SO="$WORKDIR/readlink_blocker.so"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -34,84 +33,66 @@ assert_dir_exists() {
 
 write_fake_bind9_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-dump_path = os.environ.get("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH")
-has_input = any("input=" in arg for arg in sys.argv[1:])
-ttl = "299" if has_input else "300"
-pathlib.Path(dump_path).write_text(
-    "\\n".join([
-        ";",
-        "; Cache dump of view '_default' (cache _default)",
-        ";",
-        f"example.com. {ttl} IN A 1.2.3.4",
-    ]) + "\\n",
-    encoding="utf-8",
-)
-sys.stderr.write("ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n")
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dump_path="${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}"
+ttl="300"
+for arg in "$@"; do
+	case "$arg" in
+	*input=*) ttl="299" ;;
+	esac
+done
+printf ';\n; Cache dump of view '\''_default'\'' (cache _default)\n;\nexample.com. %s IN A 1.2.3.4\n' "$ttl" >"$dump_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\n' >&2
+exit 0
+EOF
+	chmod +x "$path"
 }
 
 write_fake_dnsmasq_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_dnsmasq_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--dnsmasq-stderr-path', required=True)
-parser.add_argument('--transcript')
-parser.add_argument('--dnsmasq-bin')
-args = parser.parse_args()
-Path(args.cache_dump_path).write_text(
-    'May 10 05:49:01 dnsmasq[250875]: Host                           Address                                  Flags      Expires                  Source\\n'
-    'May 10 05:49:01 dnsmasq[250875]: ------------------------------ ---------------------------------------- ---------- ------------------------ ------------\\n'
-    'May 10 05:49:01 dnsmasq[250875]: example.com                    1.2.3.4                                  4F         Sun May 10 05:50:01 2026\\n',
-    encoding='utf-8',
-)
-Path(args.dnsmasq_stderr_path).write_text('dnsmasq-native\\n', encoding='utf-8')
-print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cache_dump_path=""
+dnsmasq_stderr_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--cache-dump-path)
+		cache_dump_path="$2"
+		shift 2
+		;;
+	--dnsmasq-stderr-path)
+		dnsmasq_stderr_path="$2"
+		shift 2
+		;;
+	--mode|--transcript|--dnsmasq-bin)
+		shift 2
+		;;
+	*)
+		shift
+		;;
+	esac
+done
+cat >"$cache_dump_path" <<'DUMP'
+May 10 05:49:01 dnsmasq[250875]: Host                           Address                                  Flags      Expires                  Source
+May 10 05:49:01 dnsmasq[250875]: ------------------------------ ---------------------------------------- ---------- ------------------------ ------------
+May 10 05:49:01 dnsmasq[250875]: example.com                    1.2.3.4                                  4F         Sun May 10 05:50:01 2026
+DUMP
+printf 'dnsmasq-native\n' >"$dnsmasq_stderr_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+EOF
+	chmod +x "$path"
 }
 
 write_readlink_blocker() {
@@ -163,7 +144,7 @@ BIND9_SRC="$WORKDIR/bind9-src"
 DNSMASQ_BUILD="$WORKDIR/dnsmasq-build"
 DNSMASQ_BIN="$DNSMASQ_BUILD/dnsmasq"
 DNSMASQ_SRC="$WORKDIR/dnsmasq-src"
-DNSMASQ_HARNESS="$WORKDIR/dnsmasq-harness.py"
+DNSMASQ_HARNESS="$WORKDIR/dnsmasq-harness.sh"
 NAMED_CONF_TEMPLATE="$ROOT_ENV/named_experiment/runtime/named.conf"
 RESPONSE_CORPUS_DIR="$ROOT_ENV/named_experiment/work/response_corpus"
 SAMPLE_FILE="$QUEUE_DIR/id:000001,orig:seed"
@@ -181,25 +162,7 @@ write_fake_dnsmasq_binary "$DNSMASQ_BIN"
 write_fake_dnsmasq_harness "$DNSMASQ_HARNESS"
 write_readlink_blocker
 
-python3 - "$SAMPLE_FILE" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-response = (
-    b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
-    b'\x07example\x03com\x00\x00\x01\x00\x01'
-    b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04'
-)
-post = b'\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-wire = bytearray(b'DST1')
-wire += bytes([1, 2])
-wire += len(query).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-path.write_bytes(wire)
-PY
+printf 'DST1\x01\x02\x1d\x00\x2d\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$SAMPLE_FILE"
 
 if ! (
 	cd /tmp
@@ -236,33 +199,23 @@ assert_file_exists "$SAMPLE_DIR/dnsmasq/dnsmasq.after.cache.txt"
 assert_dir_exists "$SAMPLE_DIR/bind9"
 assert_dir_exists "$SAMPLE_DIR/dnsmasq"
 
-python3 - "$SAMPLE_DIR" "$DNSLABCTL_BIN" <<'PY'
-import json
-import pathlib
-import sys
+jq -e '
+  .artifacts.dnsmasq_stderr == "dnsmasq/dnsmasq.stderr" and
+  .status == "completed" and
+  (.executed_resolvers | type == "array" and index("dnsmasq") != null and index("bind9") != null) and
+  .diff_detected == true and
+  (.resolver_diffs | type == "array" and length > 0) and
+  (.failure == null or .failure == {})
+' "$SAMPLE_DIR/sample.meta.json" >/dev/null || {
+	printf 'ASSERT FAIL: sample.meta.json 校验失败\n' >&2
+	cat "$SAMPLE_DIR/sample.meta.json" >&2
+	exit 1
+}
 
-sample_dir = pathlib.Path(sys.argv[1])
-dnslabctl_bin = pathlib.Path(sys.argv[2]).resolve()
-meta = json.loads((sample_dir / "sample.meta.json").read_text(encoding="utf-8"))
-triage = json.loads((sample_dir / "triage.json").read_text(encoding="utf-8"))
-artifacts = meta.get("artifacts", {})
-if artifacts.get("dnsmasq_stderr") != "dnsmasq/dnsmasq.stderr":
-    raise SystemExit(f"ASSERT FAIL: artifacts 未保留 dnsmasq_stderr: {artifacts!r}")
-if meta.get("status") != "completed":
-    raise SystemExit(f"ASSERT FAIL: sample.meta.status={meta.get('status')!r}")
-executed = meta.get("executed_resolvers")
-if not isinstance(executed, list) or "dnsmasq" not in executed or "bind9" not in executed:
-    raise SystemExit(f"ASSERT FAIL: sample.meta.executed_resolvers={executed!r}")
-if meta.get("diff_detected") is not True:
-    raise SystemExit(f"ASSERT FAIL: sample.meta.diff_detected={meta.get('diff_detected')!r}")
-resolver_diffs = meta.get("resolver_diffs")
-if not isinstance(resolver_diffs, list) or not resolver_diffs:
-    raise SystemExit(f"ASSERT FAIL: sample.meta.resolver_diffs={resolver_diffs!r}")
-if triage.get("status") != "completed_oracle_diff":
-    raise SystemExit(f"ASSERT FAIL: triage.status={triage.get('status')!r}")
-failure = meta.get("failure")
-if failure not in (None, {}):
-    raise SystemExit(f"ASSERT FAIL: 成功样本不应保留 failure: {failure!r}")
-PY
+jq -e '.status == "completed_oracle_diff"' "$SAMPLE_DIR/triage.json" >/dev/null || {
+	printf 'ASSERT FAIL: triage.json 校验失败\n' >&2
+	cat "$SAMPLE_DIR/triage.json" >&2
+	exit 1
+}
 
 printf 'PASS: dnslabctl follow-diff self executable fallback regression test passed\n'

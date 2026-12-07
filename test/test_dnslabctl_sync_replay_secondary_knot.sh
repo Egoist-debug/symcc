@@ -20,94 +20,83 @@ assert_file_exists() {
 
 write_fake_bind9_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-
-dump_path = os.environ.get("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH")
-if not dump_path:
-    sys.stderr.write("missing dump path\\n")
-    sys.exit(9)
-has_input = any("input=" in arg for arg in sys.argv[1:])
-ttl = "299" if has_input else "300"
-pathlib.Path(dump_path).write_text(
-    "\\n".join([
-        ";",
-        "; Cache dump of view '_default' (cache _default)",
-        ";",
-        f"example.com. {ttl} IN A 1.2.3.4",
-    ]) + "\\n",
-    encoding="utf-8",
-)
-sys.stderr.write("ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n")
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dump_path="${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}"
+if [ -z "$dump_path" ]; then
+	printf 'missing dump path\n' >&2
+	exit 9
+fi
+ttl="300"
+for arg in "$@"; do
+	case "$arg" in
+	*input=*) ttl="299" ;;
+	esac
+done
+printf ';\n; Cache dump of view '\''_default'\'' (cache _default)\n;\nexample.com. %s IN A 1.2.3.4\n' "$ttl" >"$dump_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\n' >&2
+exit 0
+EOF
+	chmod +x "$path"
 }
 
 write_fake_knot_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_knot_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--kresd-bin', required=True)
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--kresd-log-path', required=True)
-parser.add_argument('--transcript')
-args = parser.parse_args()
-if args.mode == 'run':
-    Path(args.cache_dump_path).write_text('KNOT_RESOLVER_CACHE_DUMP\\nCACHE_ENTRY\\texample.com\\tA\\t_\\n', encoding='utf-8')
-    print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-else:
-    Path(args.cache_dump_path).write_text('KNOT_RESOLVER_CACHE_DUMP\\n', encoding='utf-8')
-    print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0')
-Path(args.kresd_log_path).write_text('knot-native\\n', encoding='utf-8')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode=""
+cache_dump_path=""
+kresd_log_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--mode)
+		mode="$2"
+		shift 2
+		;;
+	--cache-dump-path)
+		cache_dump_path="$2"
+		shift 2
+		;;
+	--kresd-log-path)
+		kresd_log_path="$2"
+		shift 2
+		;;
+	--kresd-bin|--transcript)
+		shift 2
+		;;
+	*)
+		shift
+		;;
+	esac
+done
+if [ "$mode" = "run" ]; then
+	printf 'KNOT_RESOLVER_CACHE_DUMP\nCACHE_ENTRY\texample.com\tA\t_\n' >"$cache_dump_path"
+	printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+else
+	printf 'KNOT_RESOLVER_CACHE_DUMP\n' >"$cache_dump_path"
+	printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0\n'
+fi
+printf 'knot-native\n' >"$kresd_log_path"
+EOF
+	chmod +x "$path"
 }
 
 BIND9_TREE="$WORKDIR/bind9-afl"
 BIND9_BIN="$BIND9_TREE/bin/named/.libs/named"
 KNOT_BUILD="$WORKDIR/knot-build"
 KNOT_BIN="$KNOT_BUILD/knot-build/daemon/kresd"
-KNOT_HARNESS="$WORKDIR/knot-harness.py"
+KNOT_HARNESS="$WORKDIR/knot-harness.sh"
 RESPONSE_CORPUS_DIR="$WORKDIR/response-corpus"
 mkdir -p "$WORKDIR/bind9-source" "$WORKDIR/knot-source"
 NAMED_CONF_TEMPLATE="$WORKDIR/named.conf.template"
@@ -120,25 +109,7 @@ write_fake_knot_harness "$KNOT_HARNESS"
 printf 'options { directory "__RUNTIME_STATE_DIR__"; };\n' >"$NAMED_CONF_TEMPLATE"
 mkdir -p "$RESPONSE_CORPUS_DIR"
 
-python3 - "$SAMPLE_FILE" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-response = (
-    b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
-    b'\x07example\x03com\x00\x00\x01\x00\x01'
-    b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04'
-)
-post = b'\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-wire = bytearray(b'DST1')
-wire += bytes([1, 2])
-wire += len(query).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-path.write_bytes(wire)
-PY
+printf 'DST1\x01\x02\x1d\x00\x2d\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$SAMPLE_FILE"
 
 env \
 	KNOT_RESOLVER_HARNESS_SCRIPT="$KNOT_HARNESS" \
@@ -159,30 +130,19 @@ assert_file_exists "$RUN_ROOT/bind9/bind9.stderr"
 assert_file_exists "$RUN_ROOT/knot-resolver/knot-resolver.stderr"
 assert_file_exists "$RUN_ROOT/knot-resolver/knot-resolver.after.cache.txt"
 
-python3 - "$WORKDIR/sync-replay.json" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-if payload.get("secondary_resolver") != "knot-resolver":
-    raise SystemExit(f"ASSERT FAIL: secondary_resolver={payload.get('secondary_resolver')!r} != 'knot-resolver'")
-if "knot-resolver" not in payload:
-    raise SystemExit("ASSERT FAIL: sync-replay 输出缺少 knot-resolver 键")
-resolver_payload = payload["knot-resolver"]
-if resolver_payload.get("run_sample_exit_code") != 0:
-    raise SystemExit(f"ASSERT FAIL: knot-resolver.run_sample_exit_code={resolver_payload.get('run_sample_exit_code')!r} != 0")
-oracle = resolver_payload.get("oracle")
-if not isinstance(oracle, dict):
-    raise SystemExit("ASSERT FAIL: knot-resolver.oracle 应为对象")
-for field in (
-    "knot-resolver.parse_ok",
-    "knot-resolver.response_accepted",
-    "knot-resolver.second_query_hit",
-    "knot-resolver.cache_entry_created",
-):
-    if oracle.get(field) is not True:
-        raise SystemExit(f"ASSERT FAIL: {field}={oracle.get(field)!r} != True")
-PY
+jq -e '
+  .secondary_resolver == "knot-resolver" and
+  has("knot-resolver") and
+  .["knot-resolver"].run_sample_exit_code == 0 and
+  (.["knot-resolver"].oracle | type == "object" and
+    .["knot-resolver.parse_ok"] == true and
+    .["knot-resolver.response_accepted"] == true and
+    .["knot-resolver.second_query_hit"] == true and
+    .["knot-resolver.cache_entry_created"] == true)
+' "$WORKDIR/sync-replay.json" >/dev/null || {
+	printf 'ASSERT FAIL: sync-replay.json 校验失败\n' >&2
+	cat "$WORKDIR/sync-replay.json" >&2
+	exit 1
+}
 
 printf 'PASS: dnslabctl sync-replay secondary knot regression test passed\n'

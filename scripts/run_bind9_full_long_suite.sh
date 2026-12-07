@@ -22,7 +22,7 @@ PRODUCER_SMOKE_SEC="${PRODUCER_SMOKE_SEC:-180}"
 PRODUCER_LONG_SEC="${PRODUCER_LONG_SEC:-3600}"
 RESOLVER_LONG_BUDGET_SEC="${RESOLVER_LONG_BUDGET_SEC:-900}"
 RESOLVER_REPEAT_COUNT="${RESOLVER_REPEAT_COUNT:-5}"
-RESOLVER_REPLAY_BACKEND="${RESOLVER_REPLAY_BACKEND:-dnslabctl}"
+DNSLABCTL_BIN="${DNSLABCTL_BIN:-$ROOT_DIR/build/linux/x86_64/release/dnslabctl}"
 RESOLVER_QUEUE_LIMIT="${RESOLVER_QUEUE_LIMIT:-8}"
 RESOLVERS="${RESOLVERS:-unbound dnsmasq smartdns maradns knot-resolver}"
 RESOLVER_RESULT_ROOT_BASE="${RESOLVER_RESULT_ROOT_BASE:-$SUITE_ROOT/resolver_long_matrix}"
@@ -55,7 +55,6 @@ usage() {
   PRODUCER_LONG_SEC=3600
   RESOLVER_LONG_BUDGET_SEC=900
   RESOLVER_REPEAT_COUNT=5
-  RESOLVER_REPLAY_BACKEND=dnslabctl
   RESOLVER_QUEUE_LIMIT=8
   RESOLVERS="unbound dnsmasq smartdns maradns knot-resolver"
   DRY_RUN=1
@@ -95,11 +94,11 @@ preflight() {
 		return 0
 	fi
 
-	for cmd in python3 timeout make xmake; do
+	for cmd in timeout make xmake jq; do
 		require_cmd "$cmd"
 	done
 
-	require_file "$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
+	require_file "$DNSLABCTL_BIN"
 	require_file "$ROOT_DIR/experiments/resolvers.lock.json"
 	require_dir "$(resolver_src_root bind9)"
 	require_dir "$(bind9_afl_tree)"
@@ -140,28 +139,10 @@ ensure_producer_feedback_files() {
 	mkdir -p "$PRODUCER_WORK_DIR"
 	[ -f "$PRODUCER_HIGH_VALUE_MANIFEST" ] || : >"$PRODUCER_HIGH_VALUE_MANIFEST"
 	[ -f "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST" ] && return 0
-	python3 - "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST" "$PRODUCER_WORK_DIR" <<'PY'
-import datetime
-import json
-import pathlib
-import sys
-
-manifest_path = pathlib.Path(sys.argv[1])
-root = pathlib.Path(sys.argv[2]).resolve()
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": datetime.datetime.now(datetime.timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z"),
-    "root": str(root),
-    "entries": [],
-}
-manifest_path.write_text(
-    json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
-PY
+	"$DNSLABCTL_BIN" frontier-sync \
+		--init-only \
+		--json-manifest "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST" \
+		--producer-root "$PRODUCER_WORK_DIR"
 }
 
 run_producer() {
@@ -219,80 +200,12 @@ sync_live_seeds() {
 	fi
 
 	mkdir -p "$LIVE_QUEUE_DIR"
-	python3 - "$LIVE_SEED_MANIFEST" "$PRODUCER_QUEUE_DIR" "$PRODUCER_PROVENANCE_FILE" "$LIVE_QUEUE_DIR" "$LIVE_PROVENANCE_FILE" <<'PY'
-import datetime
-import hashlib
-import json
-import pathlib
-import shutil
-import sys
-
-manifest_path = pathlib.Path(sys.argv[1])
-source_queue = pathlib.Path(sys.argv[2])
-source_provenance = pathlib.Path(sys.argv[3])
-target_queue = pathlib.Path(sys.argv[4])
-target_provenance = pathlib.Path(sys.argv[5])
-
-target_queue.mkdir(parents=True, exist_ok=True)
-target_provenance.parent.mkdir(parents=True, exist_ok=True)
-
-copied = 0
-if source_queue.is_dir():
-    for source_file in sorted(source_queue.iterdir()):
-        # AFL 持久模式写队列先落 <name>.tmp 再原子 rename；把 .tmp
-        # 当作源会导致拷贝中途源被 rename 而 FileNotFoundError，
-        # 并让 .tmp 残留进 live queue。只同步最终名文件。
-        if not source_file.is_file() or source_file.name.endswith(".tmp"):
-            continue
-        target_file = target_queue / source_file.name
-        if target_file.exists():
-            continue
-        tmp_file = target_file.with_name(target_file.name + ".tmp")
-        try:
-            shutil.copy2(source_file, tmp_file)
-        except FileNotFoundError:
-            # AFL 在拷贝期间原子替换了源文件，下轮同步再取
-            continue
-        tmp_file.replace(target_file)
-        copied += 1
-
-if source_provenance.is_file():
-    tmp_provenance = target_provenance.with_name(target_provenance.name + ".tmp")
-    shutil.copy2(source_provenance, tmp_provenance)
-    tmp_provenance.replace(target_provenance)
-
-digest = hashlib.sha1()
-files = []
-for path in sorted(target_queue.iterdir()):
-    if not path.is_file():
-        continue
-    data = path.read_bytes()
-    digest.update(path.name.encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(str(len(data)).encode("ascii"))
-    digest.update(b"\0")
-    digest.update(hashlib.sha1(data).hexdigest().encode("ascii"))
-    digest.update(b"\0")
-    files.append({"name": path.name, "size": len(data)})
-
-payload = {
-    "source_queue_dir": str(source_queue.resolve()),
-    "source_provenance_file": str(source_provenance.resolve()),
-    "target_queue_dir": str(target_queue.resolve()),
-    "target_provenance_file": str(target_provenance.resolve()),
-    "live_seed_batch_id": digest.hexdigest() if files else None,
-    "file_count": len(files),
-    "copied_count": copied,
-    "files": files,
-    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-}
-tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
-tmp_manifest.write_text(
-    json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
-tmp_manifest.replace(manifest_path)
-PY
+	"$DNSLABCTL_BIN" live-seed-sync \
+		--manifest "$LIVE_SEED_MANIFEST" \
+		--source-queue "$PRODUCER_QUEUE_DIR" \
+		--source-provenance "$PRODUCER_PROVENANCE_FILE" \
+		--target-queue "$LIVE_QUEUE_DIR" \
+		--target-provenance "$LIVE_PROVENANCE_FILE"
 	printf 'live seed handoff: %s\n' "$LIVE_QUEUE_DIR"
 }
 
@@ -330,124 +243,11 @@ scan_resolver_feedback() {
 	fi
 
 	ensure_producer_feedback_files
-	python3 - "$RESOLVER_FEEDBACK_ROOT" "$PRODUCER_HIGH_VALUE_MANIFEST" "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST" "$PRODUCER_WORK_DIR" <<'PY'
-import datetime
-import json
-import pathlib
-import sys
-
-feedback_root = pathlib.Path(sys.argv[1])
-text_manifest = pathlib.Path(sys.argv[2])
-json_manifest = pathlib.Path(sys.argv[3])
-producer_root = pathlib.Path(sys.argv[4]).resolve()
-producer_queue = producer_root / "afl_out" / "master" / "queue"
-
-def utc_now() -> str:
-    return (
-        datetime.datetime.now(datetime.timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
-
-def coerce_tier(value) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return 0
-    return max(0, min(value, 3))
-
-def producer_queue_equivalent(sample: pathlib.Path) -> pathlib.Path:
-    sample_name = sample.name
-    candidate_names = [sample_name]
-    marker = ",orig:"
-    if marker in sample_name:
-        candidate_names.append(sample_name.split(marker, 1)[1])
-
-    seen_names: set[str] = set()
-    for candidate_name in candidate_names:
-        if not candidate_name or candidate_name in seen_names:
-            continue
-        seen_names.add(candidate_name)
-        candidate = producer_queue / candidate_name
-        if not candidate.is_file():
-            continue
-        try:
-            if candidate.resolve() == sample.resolve() or candidate.read_bytes() == sample.read_bytes():
-                return candidate.resolve()
-        except OSError:
-            continue
-    return sample
-
-def normalize_entry(entry: dict, source_manifest: pathlib.Path) -> dict | None:
-    sample_path = entry.get("sample_path")
-    if not isinstance(sample_path, str) or not sample_path.strip():
-        return None
-    resolved_sample = pathlib.Path(sample_path).expanduser().resolve()
-    if not resolved_sample.is_file():
-        return None
-    producer_sample = producer_queue_equivalent(resolved_sample)
-    priority_tier = coerce_tier(entry.get("priority_tier"))
-    if priority_tier <= 0:
-        return None
-    return {
-        "sample_path": str(producer_sample),
-        "sample_id": str(entry.get("sample_id") or producer_sample.name),
-        "analysis_state": str(entry.get("analysis_state") or "unknown"),
-        "semantic_outcome": str(entry.get("semantic_outcome") or "unknown"),
-        "oracle_audit_candidate": bool(entry.get("oracle_audit_candidate")),
-        "needs_manual_review": bool(entry.get("needs_manual_review")),
-        "priority_tier": priority_tier,
-        "source_manifest": str(source_manifest.resolve()),
-    }
-
-entries_by_path: dict[str, dict] = {}
-if feedback_root.is_dir():
-    for manifest_path in sorted(feedback_root.rglob("semantic_frontier_manifest.json")):
-        try:
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        raw_entries = payload.get("entries")
-        if not isinstance(raw_entries, list):
-            continue
-        for raw_entry in raw_entries:
-            if not isinstance(raw_entry, dict):
-                continue
-            entry = normalize_entry(raw_entry, manifest_path)
-            if entry is None:
-                continue
-            existing = entries_by_path.get(entry["sample_path"])
-            if existing is None or entry["priority_tier"] > existing["priority_tier"]:
-                entries_by_path[entry["sample_path"]] = entry
-
-def sort_key(entry: dict) -> tuple[int, str, str]:
-    return (-int(entry["priority_tier"]), entry["semantic_outcome"], entry["sample_path"])
-
-entries = sorted(entries_by_path.values(), key=sort_key)
-text_manifest.parent.mkdir(parents=True, exist_ok=True)
-json_manifest.parent.mkdir(parents=True, exist_ok=True)
-
-tmp_text = text_manifest.with_name(text_manifest.name + ".tmp")
-tmp_text.write_text(
-    "".join(f"{entry['sample_path']}\n" for entry in entries),
-    encoding="utf-8",
-)
-tmp_text.replace(text_manifest)
-
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": utc_now(),
-    "root": str(producer_root),
-    "feedback_result_root": str(feedback_root.resolve()),
-    "entries": entries,
-}
-tmp_json = json_manifest.with_name(json_manifest.name + ".tmp")
-tmp_json.write_text(
-    json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
-tmp_json.replace(json_manifest)
-print(f"entries={len(entries)}")
-PY
+	"$DNSLABCTL_BIN" frontier-sync \
+		--feedback-root "$RESOLVER_FEEDBACK_ROOT" \
+		--text-manifest "$PRODUCER_HIGH_VALUE_MANIFEST" \
+		--json-manifest "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST" \
+		--producer-root "$PRODUCER_WORK_DIR"
 	printf 'resolver feedback: %s\n' "$PRODUCER_SEMANTIC_FRONTIER_MANIFEST"
 }
 
@@ -506,8 +306,6 @@ resolver_long() {
 		printf 'REPEAT_COUNT=%s\n' "$RESOLVER_REPEAT_COUNT"
 		printf 'QUEUE_LIMIT=%s\n' "$RESOLVER_QUEUE_LIMIT"
 		printf 'RESOLVERS=%s\n' "$RESOLVERS"
-		printf 'REPLAY_BACKEND=%s\n' "$RESOLVER_REPLAY_BACKEND"
-		printf 'DNS_DIFF_REPLAY_BACKEND=%s\n' "$RESOLVER_REPLAY_BACKEND"
 		printf 'command=%s\n' "$ROOT_DIR/scripts/run_real_campaign_matrix_multi_resolver.sh"
 		printf 'summary=%s\n' "$summary_dir"
 		return 0
@@ -529,8 +327,6 @@ resolver_long() {
 		env \
 				RESULT_ROOT_BASE="$RESOLVER_RESULT_ROOT_BASE" \
 				STAMP="$STAMP" \
-				REPLAY_BACKEND="$RESOLVER_REPLAY_BACKEND" \
-				DNS_DIFF_REPLAY_BACKEND="$RESOLVER_REPLAY_BACKEND" \
 				PRODUCER_QUEUE_DIR="$LIVE_QUEUE_DIR" \
 				PRODUCER_PROVENANCE_FILE="$LIVE_PROVENANCE_FILE" \
 				RESPONSE_CORPUS_DIR="$(default_response_corpus_dir)" \

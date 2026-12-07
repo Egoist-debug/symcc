@@ -174,7 +174,7 @@ package("llvm")
 package_end()
 
 add_requires("llvm", {system = true})
-add_requires("z3", {system = true})
+add_requires("z3", {system = true, optional = true})
 
 option("backend")
     set_default("qsym")

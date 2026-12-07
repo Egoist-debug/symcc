@@ -13,7 +13,7 @@ PRODUCER_SMOKE_SEC="${PRODUCER_SMOKE_SEC:-180}"
 PRODUCER_DURATION_SEC="${PRODUCER_DURATION_SEC:-3600}"
 RESOLVER_VARIANT_BUDGET_SEC="${RESOLVER_VARIANT_BUDGET_SEC:-900}"
 RESOLVER_REPEAT_COUNT="${RESOLVER_REPEAT_COUNT:-1}"
-RESOLVER_REPLAY_BACKEND="${RESOLVER_REPLAY_BACKEND:-python}"
+DNSLABCTL_BIN="${DNSLABCTL_BIN:-$ROOT_DIR/build/linux/x86_64/release/dnslabctl}"
 RESOLVERS="${RESOLVERS:-unbound dnsmasq smartdns maradns knot-resolver}"
 CAPABILITY_OUTPUT_DIR="$SUITE_ROOT/_resolver_capability"
 
@@ -41,15 +41,15 @@ latest_run_dir() {
 
 preflight() {
 	local cmd
-	for cmd in python3 timeout make xmake; do
+	for cmd in timeout make xmake jq; do
 		command -v "$cmd" >/dev/null 2>&1 || {
 			printf '缺少命令: %s\n' "$cmd" >&2
 			exit 1
 		}
 	done
 
-	[ -x "$ROOT_DIR/build/linux/x86_64/release/dnslabctl" ] || {
-		printf '缺少可执行文件: %s\n' "$ROOT_DIR/build/linux/x86_64/release/dnslabctl" >&2
+	[ -x "$DNSLABCTL_BIN" ] || {
+		printf '缺少可执行文件: %s\n' "$DNSLABCTL_BIN" >&2
 		exit 1
 	}
 	[ -f "$ROOT_DIR/experiments/resolvers.lock.json" ] || {
@@ -122,7 +122,6 @@ run_matrix() {
 	local repeat_count="$3"
 	env \
 		RESULT_ROOT_BASE="$result_root_base" \
-		REPLAY_BACKEND="$RESOLVER_REPLAY_BACKEND" \
 		PRODUCER_QUEUE_DIR="$PRODUCER_WORK_DIR/afl_out/master/queue" \
 		PRODUCER_PROVENANCE_FILE="$PRODUCER_WORK_DIR/producer_seed_provenance.json" \
 		RESPONSE_CORPUS_DIR="$(default_response_corpus_dir)" \
@@ -152,7 +151,7 @@ capability_report() {
 		exit 1
 	}
 	mkdir -p "$CAPABILITY_OUTPUT_DIR"
-	python3 -m tools.dns_diff.cli resolver-capability-report \
+	"$DNSLABCTL_BIN" resolver-capability-report \
 		--replay-matrix-dir "$replay_matrix_root" \
 		--matrix-batch-dir "$resolver_matrix_root" \
 		--output-dir "$CAPABILITY_OUTPUT_DIR"

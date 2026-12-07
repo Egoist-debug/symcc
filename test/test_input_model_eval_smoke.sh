@@ -2,9 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-input-model-eval.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -27,73 +26,58 @@ OUTPUT_DIR="$WORKDIR/out"
 
 mkdir -p "$BIND9_TREE/bin/named/.libs" "$LEGACY_RESPONSE_DIR"
 
-python3 - "$BIND9_BIN" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-
-sample_path = None
-for arg in sys.argv[1:]:
-    if 'input=' in arg:
-        sample_path = pathlib.Path(arg.split('input=', 1)[1])
-        break
-if sample_path is None:
-    raise SystemExit('missing input path')
-data = sample_path.read_bytes()
-has_response_dir = bool(os.environ.get('NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR'))
-if os.environ.get('TEST_ORACLE_MODE') == 'missing':
-    summary = '原始失败日志：缺少 oracle\\n'
-elif data.startswith(b'DST1'):
-    summary = 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\\n'
-elif data.startswith(b'\\x12\\x34'):
-    if has_response_dir:
-        summary = 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n'
-    else:
-        summary = 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0\\n'
-else:
-    summary = 'ORACLE_SUMMARY parse_ok=0 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0\\n'
-dump_path = os.environ.get('NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH')
-if dump_path:
-    pathlib.Path(dump_path).write_text('cache\\n', encoding='utf-8')
-sys.stderr.write(summary)
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+cat >"$BIND9_BIN" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+sample_path=""
+for arg in "$@"; do
+	case "$arg" in
+	*input=*)
+		sample_path="${arg#*input=}"
+		break
+		;;
+	esac
+done
+if [ -z "$sample_path" ]; then
+	printf 'missing input path\n' >&2
+	exit 1
+fi
+magic4="$(head -c 4 "$sample_path" | tr '\0' '?')"
+first2_hex="$(head -c 2 "$sample_path" | od -An -tx1 | tr -d ' \n')"
+if [ "${TEST_ORACLE_MODE:-}" = "missing" ]; then
+	summary='原始失败日志：缺少 oracle'
+elif [ "$magic4" = "DST1" ]; then
+	summary='ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0'
+elif [ "$first2_hex" = "1234" ]; then
+	if [ -n "${NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR:-}" ]; then
+		summary='ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0'
+	else
+		summary='ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0'
+	fi
+else
+	summary='ORACLE_SUMMARY parse_ok=0 resolver_fetch_started=0 response_accepted=0 second_query_hit=0 cache_entry_created=0 timeout=0'
+fi
+if [ -n "${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}" ]; then
+	printf 'cache\n' >"$NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH"
+fi
+printf '%s\n' "$summary" >&2
+exit 0
+EOF
+chmod +x "$BIND9_BIN"
 
 printf 'options { directory "__RUNTIME_STATE_DIR__"; };\n' >"$NAMED_CONF_TEMPLATE"
 
-python3 - "$WORKDIR" <<'PY'
-from pathlib import Path
-import sys
+printf '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$WORKDIR/query.bin"
+printf '\x56\x78\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04' >"$LEGACY_RESPONSE_DIR/resp.bin"
+printf '\x9a\xbc\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$WORKDIR/post.bin"
+{
+	printf 'DST1\x01\x00\x1d\x00\x1d\x00\x2d\x00'
+	cat "$WORKDIR/query.bin" "$LEGACY_RESPONSE_DIR/resp.bin" "$WORKDIR/post.bin"
+} >"$WORKDIR/dst1.bin"
+cp "$WORKDIR/query.bin" "$WORKDIR/legacy.bin"
+printf '\x99\x88\x77\x66\x55' >"$WORKDIR/random.bin"
 
-root = Path(sys.argv[1])
-qname = b'\x07example\x03com\x00'
-query = bytes.fromhex('123401000001000000000000') + qname + bytes.fromhex('00010001')
-response = bytes.fromhex('567881800001000100000000') + qname + bytes.fromhex('00010001c00c000100010000003c000401020304')
-post = bytes.fromhex('9abc01000001000000000000') + qname + bytes.fromhex('00010001')
-wire = bytearray(b'DST1')
-wire += bytes([1, 0])
-wire += len(query).to_bytes(2, 'little')
-wire += len(post).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-(root / 'dst1.bin').write_bytes(wire)
-(root / 'query.bin').write_bytes(query)
-(root / 'legacy.bin').write_bytes(query)
-(root / 'random.bin').write_bytes(b'\x99\x88\x77\x66\x55')
-(root / 'legacy_responses' / 'resp.bin').write_bytes(response)
-PY
-
-python3 -m tools.dns_diff.cli input-model-eval \
+"$DNSLABCTL_BIN" input-model-eval \
   --output-dir "$OUTPUT_DIR" \
   --bind9-tree "$BIND9_TREE" \
   --named-conf-template "$NAMED_CONF_TEMPLATE" \
@@ -106,41 +90,49 @@ python3 -m tools.dns_diff.cli input-model-eval \
 assert_file_exists "$OUTPUT_DIR/summary.tsv"
 assert_file_exists "$OUTPUT_DIR/summary.json"
 
-python3 - "$OUTPUT_DIR/summary.tsv" <<'PY'
-import csv
-import hashlib
-import json
-import pathlib
-import sys
+awk -F'\t' '
+  NR==1 {for(i=1;i<=NF;i++) c[$i]=i; next}
+  {
+    m=$c["model_name"]
+    par[m]=$c["parse_accept_rate"]
+    epc[m]=$c["effective_post_check_rate"]
+    rar[m]=$c["response_accept_rate"]
+  }
+  END {
+    if (par["dst1_transcript"] != "1.000000") exit 1
+    if (epc["dst1_transcript"] != "1.000000") exit 2
+    if (rar["query_only"] != "0.000000") exit 3
+    if (rar["legacy_response_tail"] != "1.000000") exit 4
+    if (par["random_packet"] != "0.000000") exit 5
+  }
+' "$OUTPUT_DIR/summary.tsv" || {
+	printf 'ASSERT FAIL: summary.tsv 指标不符合预期\n' >&2
+	cat "$OUTPUT_DIR/summary.tsv" >&2
+	exit 1
+}
 
-rows = {row["model_name"]: row for row in csv.DictReader(pathlib.Path(sys.argv[1]).open(encoding="utf-8"), delimiter="\t")}
-if rows["dst1_transcript"]["parse_accept_rate"] != "1.000000":
-    raise SystemExit("ASSERT FAIL: dst1 parse_accept_rate 非 1")
-if rows["dst1_transcript"]["effective_post_check_rate"] != "1.000000":
-    raise SystemExit("ASSERT FAIL: dst1 effective_post_check_rate 非 1")
-if rows["query_only"]["response_accept_rate"] != "0.000000":
-    raise SystemExit("ASSERT FAIL: query_only response_accept_rate 非 0")
-if rows["legacy_response_tail"]["response_accept_rate"] != "1.000000":
-    raise SystemExit("ASSERT FAIL: legacy_response_tail response_accept_rate 非 1")
-if rows["random_packet"]["parse_accept_rate"] != "0.000000":
-    raise SystemExit("ASSERT FAIL: random_packet parse_accept_rate 非 0")
-root = pathlib.Path(sys.argv[1]).parent
-for model in rows:
-    meta = json.loads((root / model / "sample-01/sample.meta.json").read_text())
-    snapshot = pathlib.Path(meta["snapshot_path"])
-    assert meta["sha256"] == hashlib.sha256(snapshot.read_bytes()).hexdigest()
-    assert meta["byte_length"] == len(snapshot.read_bytes())
-    assert meta["snapshot_path"] != meta["source_path"]
-    assert "input=" + meta["snapshot_path"] in meta["command"][-1]
-    if model in ("query_only", "legacy_response_tail"):
-        assert meta["input_relation"]["status"] == "verified"
-    if model == "random_packet":
-        assert meta["input_relation"]["status"] == "negative_control"
-        assert meta["input_relation"]["semantic_equivalence_claimed"] is False
-PY
+for model in dst1_transcript query_only legacy_response_tail random_packet; do
+	meta="$OUTPUT_DIR/$model/sample-01/sample.meta.json"
+	snapshot="$(jq -r '.snapshot_path' "$meta")"
+	sha="$(sha256sum "$snapshot" | awk '{print $1}')"
+	sz="$(stat -c%s "$snapshot")"
+	jq -e --arg sha "$sha" --argjson sz "$sz" --arg m "$model" '
+	  .snapshot_path as $sp |
+	  .sha256 == $sha and
+	  .byte_length == $sz and
+	  $sp != .source_path and
+	  (.command[-1] | contains("input=" + $sp)) and
+	  (if ($m == "query_only" or $m == "legacy_response_tail") then .input_relation.status == "verified" else true end) and
+	  (if $m == "random_packet" then (.input_relation.status == "negative_control" and .input_relation.semantic_equivalence_claimed == false) else true end)
+	' "$meta" >/dev/null || {
+		printf 'ASSERT FAIL: %s sample.meta.json 校验失败\n' "$model" >&2
+		cat "$meta" >&2
+		exit 1
+	}
+done
 
 set +e
-TEST_ORACLE_MODE=missing python3 -m tools.dns_diff.cli input-model-eval \
+TEST_ORACLE_MODE=missing "$DNSLABCTL_BIN" input-model-eval \
   --output-dir "$WORKDIR/missing" \
   --bind9-tree "$BIND9_TREE" \
   --named-conf-template "$NAMED_CONF_TEMPLATE" \
@@ -152,18 +144,9 @@ TEST_ORACLE_MODE=missing python3 -m tools.dns_diff.cli input-model-eval \
 status=$?
 set -e
 test "$status" -eq 4
-python3 - "$WORKDIR/missing" <<'PY'
-import csv
-import json
-import sys
-from pathlib import Path
 
-root = Path(sys.argv[1])
-payload = json.loads((root / "summary.json").read_text())
-assert all(row["parse_accept_rate"] is None for row in payload["rows"])
-rows = list(csv.DictReader((root / "summary.tsv").read_text().splitlines(), delimiter="\t"))
-assert all(row["parse_accept_rate"] == "NA" for row in rows)
-assert (root / "dst1_transcript/sample-01/bind9.stderr").read_text() == "原始失败日志：缺少 oracle\n"
-PY
+jq -e '[.rows[] | .parse_accept_rate == null] | all' "$WORKDIR/missing/summary.json" >/dev/null
+awk -F'\t' 'NR==1 {for(i=1;i<=NF;i++) if($i=="parse_accept_rate") c=i; next} {if($c!="NA") exit 1}' "$WORKDIR/missing/summary.tsv"
+[ "$(cat "$WORKDIR/missing/dst1_transcript/sample-01/bind9.stderr")" = "原始失败日志：缺少 oracle" ]
 
 printf 'PASS: input model eval smoke test passed\n'

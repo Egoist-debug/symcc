@@ -204,7 +204,7 @@ int main() {
   dnslab::ReportArtifact Artifact;
   Artifact.Kind = "summary";
   Artifact.Path = "campaign_reports/2026-05-09/summary.json";
-  Artifact.RegenerateCommand = "python3 -m tools.dns_diff.cli campaign-report";
+  Artifact.RegenerateCommand = "dnslabctl campaign-report";
 
   const auto Bundle = dnslab::buildEvidenceBundle(
       std::optional<std::string>("run-001"), std::nullopt, Comparability,

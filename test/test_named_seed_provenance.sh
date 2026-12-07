@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAMED_WRAPPER="$ROOT_DIR/named_experiment/run_named_afl_symcc.sh"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-named-seed-provenance.XXXXXX")"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -25,62 +24,37 @@ assert_seed_provenance_payload() {
 	local expected_source_dir="$3"
 	local expected_stable_input_dir="$4"
 	local expected_method="$5"
-	python3 - "$path" "$expected_cold_start" "$expected_source_dir" "$expected_stable_input_dir" "$expected_method" <<'PY'
-import json
-import pathlib
-import sys
+	local exp_src exp_stable src_val stable_val
+	exp_src="$(cd "$expected_source_dir" && pwd -P)"
+	exp_stable="$(cd "$expected_stable_input_dir" && pwd -P)"
+	src_val="$(jq -r '.seed_source_dir // ""' "$path")"
+	stable_val="$(jq -r '.stable_input_dir // ""' "$path")"
+	[ -d "$src_val" ] && src_val="$(cd "$src_val" && pwd -P)"
+	[ -d "$stable_val" ] && stable_val="$(cd "$stable_val" && pwd -P)"
 
-path = pathlib.Path(sys.argv[1])
-expected_cold_start = sys.argv[2] == "true"
-expected_source_dir = pathlib.Path(sys.argv[3]).resolve()
-expected_stable_input_dir = pathlib.Path(sys.argv[4]).resolve()
-expected_method = sys.argv[5]
-
-payload = json.loads(path.read_text(encoding="utf-8"))
-required_fields = {
-    "cold_start",
-    "seed_source_dir",
-    "seed_materialization_method",
-    "seed_snapshot_id",
-    "regen_seeds",
-    "refilter_queries",
-    "stable_input_dir",
-    "recorded_at",
-}
-missing = required_fields - set(payload.keys())
-if missing:
-    raise SystemExit(f"ASSERT FAIL: seed provenance 缺少字段 {sorted(missing)!r}")
-
-if payload.get("cold_start") is not expected_cold_start:
-    raise SystemExit(
-        f"ASSERT FAIL: cold_start={payload.get('cold_start')!r} != {expected_cold_start!r}"
-    )
-if pathlib.Path(payload.get("seed_source_dir", "")).resolve() != expected_source_dir:
-    raise SystemExit(
-        "ASSERT FAIL: seed_source_dir="
-        f"{payload.get('seed_source_dir')!r} != {str(expected_source_dir)!r}"
-    )
-if pathlib.Path(payload.get("stable_input_dir", "")).resolve() != expected_stable_input_dir:
-    raise SystemExit(
-        "ASSERT FAIL: stable_input_dir="
-        f"{payload.get('stable_input_dir')!r} != {str(expected_stable_input_dir)!r}"
-    )
-if payload.get("seed_materialization_method") != expected_method:
-    raise SystemExit(
-        "ASSERT FAIL: seed_materialization_method="
-        f"{payload.get('seed_materialization_method')!r} != {expected_method!r}"
-    )
-if payload.get("regen_seeds") is not False:
-    raise SystemExit("ASSERT FAIL: regen_seeds 应为 false")
-if payload.get("refilter_queries") is not False:
-    raise SystemExit("ASSERT FAIL: refilter_queries 应为 false")
-snapshot_id = payload.get("seed_snapshot_id")
-if not isinstance(snapshot_id, str) or len(snapshot_id) != 40:
-    raise SystemExit(f"ASSERT FAIL: seed_snapshot_id 非法: {snapshot_id!r}")
-recorded_at = payload.get("recorded_at")
-if not isinstance(recorded_at, str) or not recorded_at:
-    raise SystemExit(f"ASSERT FAIL: recorded_at 非法: {recorded_at!r}")
-PY
+	jq -e --argjson cs "$expected_cold_start" --arg m "$expected_method" '
+	  has("cold_start") and has("seed_source_dir") and has("seed_materialization_method") and
+	  has("seed_snapshot_id") and has("regen_seeds") and has("refilter_queries") and
+	  has("stable_input_dir") and has("recorded_at") and
+	  .cold_start == $cs and
+	  .seed_materialization_method == $m and
+	  .regen_seeds == false and
+	  .refilter_queries == false and
+	  (.seed_snapshot_id | type == "string" and length == 40) and
+	  (.recorded_at | type == "string" and length > 0)
+	' "$path" >/dev/null || {
+		printf 'ASSERT FAIL: seed provenance 校验失败: %s\n' "$path" >&2
+		cat "$path" >&2
+		exit 1
+	}
+	[ "$src_val" = "$exp_src" ] || {
+		printf 'ASSERT FAIL: seed_source_dir=%s != %s\n' "$src_val" "$exp_src" >&2
+		exit 1
+	}
+	[ "$stable_val" = "$exp_stable" ] || {
+		printf 'ASSERT FAIL: stable_input_dir=%s != %s\n' "$stable_val" "$exp_stable" >&2
+		exit 1
+	}
 }
 
 SCENARIO_WORK="$WORKDIR/work"
@@ -95,7 +69,6 @@ mkdir -p "$STABLE_INPUT_DIR" "$SOURCE_DIR" "$RESPONSE_DIR"
 printf 'stable-seed\n' >"$STABLE_INPUT_DIR/id_000000_seed"
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$SCENARIO_WORK" \
 	FUZZ_PROFILE=poison-stateful \
 	REGEN_SEEDS=0 \
@@ -119,7 +92,6 @@ assert_seed_provenance_payload \
 	"reused_filtered_corpus"
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
 	WORK_DIR="$SCENARIO_WORK" \
 	FUZZ_PROFILE=poison-stateful \
 	bash -c '
@@ -156,13 +128,9 @@ done
 env -u PRODUCER_RANDOM_SEED WORK_DIR="$SCENARIO_WORK" bash -c '
 	source "$1"
 	initialize_execution_identity
-	python3 - "$PRODUCER_RANDOM_SEED" "$PRODUCER_RUN_ID" <<'"'"'PY'"'"'
-import sys
-import uuid
-
-assert 0 <= int(sys.argv[1]) <= 2**63 - 1
-uuid.UUID(hex=sys.argv[2])
-PY
+	[[ "$PRODUCER_RANDOM_SEED" =~ ^[0-9]+$ ]]
+	[ "$PRODUCER_RANDOM_SEED" -le 9223372036854775807 ]
+	[[ "$PRODUCER_RUN_ID" =~ ^[0-9a-f]{32}$ ]]
 ' _ "$NAMED_WRAPPER"
 
 # 非法输入必须在 prepare/stop/cleanup 和 manifest 写入之前拒绝。

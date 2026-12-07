@@ -7,19 +7,46 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
+      - name: Install C++ and CLI dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nlohmann-json3-dev libssl-dev libcli11-dev uuid-dev jq
       - name: Set up xmake
         uses: xmake-io/setup-xmake-action@v1
         with:
           xmake-version: latest
-      - name: Build dnslabctl backend
+      - name: Build dnslabctl and C++ test targets
         shell: bash
         run: |
-          xmake f -c
+          xmake f -c -y
           xmake build dnslabctl
+          xmake build -g tests
+      - name: Run dnslab_core C++ unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            dnslab_core_json_parser_test \
+            dnslab_core_transcript_test \
+            dnslab_core_contract_test \
+            dnslab_core_lock_test \
+            dnslab_core_reporting_test \
+            dnslab_core_oracle_test \
+            dnslab_core_concrete_adapters_test \
+            dnslab_core_cache_analysis_test \
+            dnslab_core_experiment_config_test \
+            dnslab_core_replay_failure_test \
+            dnslab_core_native_replay_harness_test \
+            dnslab_core_statistics_test \
+            dnslab_core_triage_and_cache_test \
+            dnslab_core_aggregation_test \
+            dnslab_core_input_model_and_matrix_test \
+            dnslab_core_publication_audit_test \
+            dnslabctl_batch_secondary_test
+          do
+            xmake run "$target"
+          done
       - name: Run DNS diff regression scripts
         shell: bash
         run: |

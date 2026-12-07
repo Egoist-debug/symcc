@@ -24,11 +24,125 @@ std::optional<T> normalizeOptional(const std::optional<T> &Input) {
 }
 
 bool isIsoTimestamp(const std::string &Input) {
-  if (Input.size() < 20U) {
+  return parseIso8601UtcMicros(Input, true).has_value();
+}
+
+std::optional<int> parseFixedDigits(std::string_view Input, size_t Start,
+                                    size_t Count) {
+  if (Start + Count > Input.size()) {
+    return std::nullopt;
+  }
+  int Value = 0;
+  for (size_t Index = 0; Index < Count; ++Index) {
+    const unsigned char Ch = static_cast<unsigned char>(Input[Start + Index]);
+    if (Ch < '0' || Ch > '9') {
+      return std::nullopt;
+    }
+    Value = Value * 10 + static_cast<int>(Ch - '0');
+  }
+  return Value;
+}
+
+int daysInMonth(int Year, int Month) {
+  static constexpr int kDays[] = {31, 28, 31, 30, 31, 30,
+                                  31, 31, 30, 31, 30, 31};
+  if (Month < 1 || Month > 12) {
+    return 0;
+  }
+  if (Month == 2) {
+    const bool Leap =
+        (Year % 4 == 0 && Year % 100 != 0) || (Year % 400 == 0);
+    return Leap ? 29 : 28;
+  }
+  return kDays[Month - 1];
+}
+
+// Howard Hinnant civil-from/to-days formula (UTC epoch 1970-01-01).
+std::int64_t daysFromCivil(int Year, int Month, int Day) {
+  Year -= Month <= 2 ? 1 : 0;
+  const std::int64_t Era = (Year >= 0 ? Year : Year - 399) / 400;
+  const unsigned Yoe = static_cast<unsigned>(Year - Era * 400);
+  const unsigned Doy =
+      (153U * static_cast<unsigned>(Month + (Month > 2 ? -3 : 9)) + 2U) / 5U +
+      static_cast<unsigned>(Day - 1);
+  const unsigned Doe = Yoe * 365U + Yoe / 4U - Yoe / 100U + Doy;
+  return Era * 146097LL + static_cast<std::int64_t>(Doe) - 719468LL;
+}
+
+bool isBlankText(std::string_view Input) {
+  for (const unsigned char Ch : Input) {
+    if (Ch != ' ' && Ch != '\t' && Ch != '\r' && Ch != '\n') {
+      return false;
+    }
+  }
+  return true;
+}
+
+const json::Value *findJsonField(const json::Value::Object &Object,
+                                 const std::string &Key) {
+  const auto It = Object.find(Key);
+  return It == Object.end() ? nullptr : &It->second;
+}
+
+bool isJsonNonEmptyString(const json::Value *Val) {
+  if (Val == nullptr) {
     return false;
   }
-  return Input[4] == '-' && Input[7] == '-' && Input[10] == 'T' &&
-         Input.back() == 'Z';
+  if (const auto *Str = std::get_if<std::string>(&Val->storage())) {
+    return !isBlankText(*Str);
+  }
+  return false;
+}
+
+std::optional<std::int64_t> getStrictJsonInt(const json::Value *Val) {
+  if (Val == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto *IntVal = std::get_if<std::int64_t>(&Val->storage())) {
+    return *IntVal;
+  }
+  return std::nullopt;
+}
+
+bool isJsonBool(const json::Value *Val) {
+  return Val != nullptr && std::holds_alternative<bool>(Val->storage());
+}
+
+bool isJsonNull(const json::Value *Val) {
+  return Val == nullptr ||
+         std::holds_alternative<std::nullptr_t>(Val->storage());
+}
+
+std::vector<std::string> validateSharedJsonFields(
+    const json::Value::Object &Data, bool RequireSampleId,
+    const std::vector<std::string> &RequiredFields) {
+  std::vector<std::string> Errors;
+  const auto *SchemaVer = findJsonField(Data, "schema_version");
+  const auto SchemaInt = getStrictJsonInt(SchemaVer);
+  if (!SchemaInt.has_value() || *SchemaInt < 1) {
+    Errors.push_back("schema_version 必须是 >=1 的整数");
+  }
+  const auto *GenAt = findJsonField(Data, "generated_at");
+  if (!isJsonNonEmptyString(GenAt)) {
+    Errors.push_back("generated_at 必须是非空字符串");
+  } else {
+    const auto &Str = std::get<std::string>(GenAt->storage());
+    if (!parseIso8601UtcMicros(Str, false).has_value()) {
+      Errors.push_back("generated_at 必须是 ISO-8601 时间戳");
+    }
+  }
+  const auto *SampleIdVal = findJsonField(Data, "sample_id");
+  if (RequireSampleId && !isJsonNonEmptyString(SampleIdVal)) {
+    Errors.push_back("sample_id 为必填且必须是非空字符串");
+  } else if (!isJsonNull(SampleIdVal) && !isJsonNonEmptyString(SampleIdVal)) {
+    Errors.push_back("sample_id 若提供则必须是非空字符串");
+  }
+  for (const auto &Field : RequiredFields) {
+    if (Data.find(Field) == Data.end()) {
+      Errors.push_back("缺少必填字段: " + Field);
+    }
+  }
+  return Errors;
 }
 
 AggregationKey normalizeAggregationKey(const AggregationKey &Input,
@@ -160,6 +274,87 @@ void sortUnique(std::vector<std::string> &Values) {
 }
 
 } // namespace
+
+std::optional<std::int64_t> parseIso8601UtcMicros(std::string_view Input,
+                                                  bool RequireTimezone) {
+  if (Input.size() < 19U) {
+    return std::nullopt;
+  }
+  if (Input[4] != '-' || Input[7] != '-' ||
+      (Input[10] != 'T' && Input[10] != ' ') || Input[13] != ':' ||
+      Input[16] != ':') {
+    return std::nullopt;
+  }
+  const auto Year = parseFixedDigits(Input, 0, 4);
+  const auto Month = parseFixedDigits(Input, 5, 2);
+  const auto Day = parseFixedDigits(Input, 8, 2);
+  const auto Hour = parseFixedDigits(Input, 11, 2);
+  const auto Minute = parseFixedDigits(Input, 14, 2);
+  const auto Second = parseFixedDigits(Input, 17, 2);
+  if (!Year.has_value() || !Month.has_value() || !Day.has_value() ||
+      !Hour.has_value() || !Minute.has_value() || !Second.has_value()) {
+    return std::nullopt;
+  }
+  if (*Year < 1 || *Month < 1 || *Month > 12 ||
+      *Day < 1 || *Day > daysInMonth(*Year, *Month) ||
+      *Hour < 0 || *Hour > 23 || *Minute < 0 || *Minute > 59 ||
+      *Second < 0 || *Second > 59) {
+    return std::nullopt;
+  }
+
+  size_t Cursor = 19;
+  std::int64_t Micros = 0;
+  if (Cursor < Input.size() && Input[Cursor] == '.') {
+    ++Cursor;
+    size_t FracDigits = 0;
+    std::int64_t Scale = 100000LL;
+    while (Cursor < Input.size() && Input[Cursor] >= '0' &&
+           Input[Cursor] <= '9') {
+      if (FracDigits < 6) {
+        Micros += static_cast<std::int64_t>(Input[Cursor] - '0') * Scale;
+        Scale /= 10;
+      }
+      ++FracDigits;
+      ++Cursor;
+    }
+    if (FracDigits == 0) {
+      return std::nullopt;
+    }
+  }
+
+  std::int64_t TzOffsetSec = 0;
+  if (Cursor == Input.size()) {
+    if (RequireTimezone) {
+      return std::nullopt;
+    }
+  } else if (Input[Cursor] == 'Z') {
+    if (Cursor + 1 != Input.size()) {
+      return std::nullopt;
+    }
+  } else if (Input[Cursor] == '+' || Input[Cursor] == '-') {
+    if (Cursor + 6 != Input.size() || Input[Cursor + 3] != ':') {
+      return std::nullopt;
+    }
+    const auto TzHour = parseFixedDigits(Input, Cursor + 1, 2);
+    const auto TzMinute = parseFixedDigits(Input, Cursor + 4, 2);
+    if (!TzHour.has_value() || !TzMinute.has_value() ||
+        *TzHour > 23 || *TzMinute > 59) {
+      return std::nullopt;
+    }
+    const std::int64_t Sign = Input[Cursor] == '+' ? 1 : -1;
+    TzOffsetSec = Sign * (static_cast<std::int64_t>(*TzHour) * 3600LL +
+                          static_cast<std::int64_t>(*TzMinute) * 60LL);
+  } else {
+    return std::nullopt;
+  }
+
+  const std::int64_t TotalSeconds =
+      daysFromCivil(*Year, *Month, *Day) * 86400LL +
+      static_cast<std::int64_t>(*Hour) * 3600LL +
+      static_cast<std::int64_t>(*Minute) * 60LL +
+      static_cast<std::int64_t>(*Second) - TzOffsetSec;
+  return TotalSeconds * 1000000LL + Micros;
+}
 
 std::string utcTimestampNow() {
   const auto Now = std::chrono::system_clock::now();
@@ -308,6 +503,217 @@ std::vector<std::string> validateSampleMeta(const SampleMeta &Input) {
     Errors.insert(Errors.end(), NestedErrors.begin(), NestedErrors.end());
   }
   return Errors;
+}
+
+std::vector<std::string>
+validateSeedProvenanceJson(const json::Value::Object &Data) {
+  static const std::vector<std::string> kSeedFields = {
+      "cold_start",     "seed_source_dir", "seed_materialization_method",
+      "seed_snapshot_id", "regen_seeds",   "refilter_queries",
+      "stable_input_dir", "recorded_at",
+  };
+  static const std::vector<std::string> kBoolFields = {
+      "cold_start",
+      "regen_seeds",
+      "refilter_queries",
+  };
+  static const std::vector<std::string> kStrFields = {
+      "seed_source_dir", "seed_materialization_method", "seed_snapshot_id",
+      "stable_input_dir", "recorded_at",
+  };
+
+  std::vector<std::string> Errors;
+  for (const auto &Field : kSeedFields) {
+    if (Data.find(Field) == Data.end()) {
+      Errors.push_back("缺少字段: " + Field);
+    }
+  }
+  for (const auto &Field : kBoolFields) {
+    if (!isJsonBool(findJsonField(Data, Field))) {
+      Errors.push_back(Field + " 必须是布尔值");
+    }
+  }
+  for (const auto &Field : kStrFields) {
+    const auto *Val = findJsonField(Data, Field);
+    if (!isJsonNull(Val) && !isJsonNonEmptyString(Val)) {
+      Errors.push_back(Field + " 若提供则必须是非空字符串");
+    }
+  }
+  if (const auto *RecordedAt = findJsonField(Data, "recorded_at");
+      isJsonNonEmptyString(RecordedAt)) {
+    const auto &Str = std::get<std::string>(RecordedAt->storage());
+    if (!parseIso8601UtcMicros(Str, false).has_value()) {
+      Errors.push_back("recorded_at 必须是 ISO-8601 时间戳");
+    }
+  }
+  if (Data.count("transcript_format_version")) {
+    const auto *Val = findJsonField(Data, "transcript_format_version");
+    if (!isJsonNull(Val)) {
+      const auto Parsed = getStrictJsonInt(Val);
+      if (!Parsed.has_value() || *Parsed < 1) {
+        Errors.push_back("transcript_format_version 若提供则必须是 >=1 的整数");
+      }
+    }
+  }
+  if (Data.count("transcript_max_responses")) {
+    const auto *Val = findJsonField(Data, "transcript_max_responses");
+    if (!isJsonNull(Val)) {
+      const auto Parsed = getStrictJsonInt(Val);
+      if (!Parsed.has_value() || *Parsed < 1) {
+        Errors.push_back("transcript_max_responses 若提供则必须是 >=1 的整数");
+      }
+    }
+  }
+  if (Data.count("response_preserve")) {
+    const auto *Val = findJsonField(Data, "response_preserve");
+    if (!isJsonNull(Val)) {
+      const auto Parsed = getStrictJsonInt(Val);
+      if (!Parsed.has_value() || *Parsed < 0) {
+        Errors.push_back("response_preserve 若提供则必须是 >=0 的整数");
+      }
+    }
+  }
+  return Errors;
+}
+
+std::vector<std::string>
+validateSampleMetaJson(const json::Value::Object &Data) {
+  static const std::vector<std::string> kSampleMetaRequired = {
+      "schema_version",     "contract_version",  "generated_at",
+      "sample_id",          "queue_event_id",    "source_queue_file",
+      "source_resolver",    "sample_sha1",       "sample_size",
+      "is_stateful",        "afl_tags",          "first_seen_ts",
+      "status",             "analysis_state",    "exclude_reason",
+      "aggregation_key",    "baseline_compare_key",
+  };
+  static const std::vector<std::string> kAggFields = {
+      "resolver_pair",     "producer_profile", "input_model",
+      "source_queue_dir",  "budget_sec",       "seed_timeout_sec",
+      "variant_name",      "ablation_status",  "contract_version",
+  };
+  static const std::vector<std::string> kBaseFields = {
+      "resolver_pair",    "producer_profile", "input_model",
+      "source_queue_dir", "budget_sec",       "seed_timeout_sec",
+      "repeat_count",     "contract_version",
+  };
+
+  json::Value::Object Normalized = Data;
+  auto SchemaInt = getStrictJsonInt(findJsonField(Normalized, "schema_version"));
+  auto ContractInt =
+      getStrictJsonInt(findJsonField(Normalized, "contract_version"));
+  const int EffectiveContract =
+      (ContractInt.has_value() && *ContractInt >= 1)
+          ? static_cast<int>(*ContractInt)
+          : ((SchemaInt.has_value() && *SchemaInt >= 1)
+                 ? static_cast<int>(*SchemaInt)
+                 : kContractVersion);
+  Normalized["contract_version"] = static_cast<std::int64_t>(EffectiveContract);
+  const auto *StateVal = findJsonField(Normalized, "analysis_state");
+  std::string EffectiveState = "unknown";
+  if (StateVal != nullptr) {
+    if (const auto *StateStr = std::get_if<std::string>(&StateVal->storage())) {
+      if (*StateStr == "included" || *StateStr == "excluded" ||
+          *StateStr == "unknown") {
+        EffectiveState = *StateStr;
+      }
+    }
+  }
+  Normalized["analysis_state"] = EffectiveState;
+  if (const auto *Exc = findJsonField(Normalized, "exclude_reason");
+      !isJsonNonEmptyString(Exc)) {
+    Normalized["exclude_reason"] = json::Value();
+  }
+  const auto NormalizeKeyObj = [&](const std::string &KeyName,
+                                   const std::vector<std::string> &Fields) {
+    json::Value::Object KeyObj;
+    if (const auto *Existing = findJsonField(Normalized, KeyName);
+        Existing != nullptr) {
+      if (const auto *ExistingObj =
+              std::get_if<json::Value::Object>(&Existing->storage())) {
+        KeyObj = *ExistingObj;
+      }
+    }
+    for (const auto &F : Fields) {
+      if (F == "contract_version") {
+        KeyObj[F] = static_cast<std::int64_t>(EffectiveContract);
+      } else if (KeyObj.find(F) == KeyObj.end()) {
+        KeyObj[F] = json::Value();
+      }
+    }
+    Normalized[KeyName] = std::move(KeyObj);
+  };
+  NormalizeKeyObj("aggregation_key", kAggFields);
+  NormalizeKeyObj("baseline_compare_key", kBaseFields);
+
+  auto Errors =
+      validateSharedJsonFields(Normalized, true, kSampleMetaRequired);
+  const auto *StatusVal = findJsonField(Normalized, "status");
+  if (!isJsonNull(StatusVal)) {
+    bool OkStatus = false;
+    if (const auto *S = std::get_if<std::string>(&StatusVal->storage())) {
+      OkStatus = (*S == "pending" || *S == "running" || *S == "completed" ||
+                  *S == "failed" || *S == "skipped");
+    }
+    if (!OkStatus) {
+      Errors.push_back(
+          "status 必须是 pending/running/completed/failed/skipped 之一");
+    }
+  }
+  const auto *ExcludeReason = findJsonField(Normalized, "exclude_reason");
+  if (!isJsonNull(ExcludeReason) && !isJsonNonEmptyString(ExcludeReason)) {
+    Errors.push_back("exclude_reason 若提供则必须是非空字符串");
+  }
+  if (EffectiveState == "excluded" && isJsonNull(ExcludeReason)) {
+    Errors.push_back("analysis_state=excluded 时必须提供 exclude_reason");
+  }
+  const auto CheckKey = [&](const std::string &KeyName,
+                            const std::vector<std::string> &Fields) {
+    const auto *Val = findJsonField(Normalized, KeyName);
+    const auto *Obj =
+        Val ? std::get_if<json::Value::Object>(&Val->storage()) : nullptr;
+    if (Obj == nullptr) {
+      Errors.push_back(KeyName + " 必须是对象");
+      return;
+    }
+    for (const auto &F : Fields) {
+      if (Obj->find(F) == Obj->end()) {
+        Errors.push_back(KeyName + " 缺少字段: " + F);
+      }
+    }
+    const auto Ver = getStrictJsonInt(findJsonField(*Obj, "contract_version"));
+    if (!Ver.has_value() || *Ver < 1) {
+      Errors.push_back(KeyName + ".contract_version 必须是 >=1 的整数");
+    } else if (*Ver != EffectiveContract) {
+      Errors.push_back(KeyName + ".contract_version 必须与 contract_version 一致");
+    }
+  };
+  CheckKey("aggregation_key", kAggFields);
+  CheckKey("baseline_compare_key", kBaseFields);
+
+  if (const auto *SpVal = findJsonField(Data, "seed_provenance");
+      !isJsonNull(SpVal)) {
+    const auto *SpObj = std::get_if<json::Value::Object>(&SpVal->storage());
+    if (SpObj == nullptr) {
+      Errors.push_back("seed_provenance 必须是对象");
+    } else {
+      for (const auto &Err : validateSeedProvenanceJson(*SpObj)) {
+        Errors.push_back("seed_provenance." + Err);
+      }
+    }
+  }
+  return Errors;
+}
+
+std::vector<std::string>
+validateStateFingerprintJson(const json::Value::Object &Data) {
+  static const std::vector<std::string> kFpRequired = {
+      "bind9.forwarding_path",    "bind9.retry_seen",
+      "bind9.msg_cache_seen",     "bind9.rrset_cache_seen",
+      "bind9.negative_cache_seen","unbound.forwarding_path",
+      "unbound.retry_seen",       "unbound.msg_cache_seen",
+      "unbound.rrset_cache_seen", "unbound.negative_cache_seen",
+  };
+  return validateSharedJsonFields(Data, false, kFpRequired);
 }
 
 std::vector<std::string>
@@ -463,11 +869,15 @@ json::Value toJson(const SeedProvenance &Input) {
   Output["regen_seeds"] = Input.RegenSeeds;
   Output["refilter_queries"] = Input.RefilterQueries;
   json::setOptional(Output, "stable_input_dir", Input.StableInputDir);
-  json::setOptional(Output, "transcript_format_version",
-                    Input.TranscriptFormatVersion);
-  json::setOptional(Output, "transcript_max_responses",
-                    Input.TranscriptMaxResponses);
-  json::setOptional(Output, "response_preserve", Input.ResponsePreserve);
+  if (Input.TranscriptFormatVersion.has_value()) {
+    Output["transcript_format_version"] = *Input.TranscriptFormatVersion;
+  }
+  if (Input.TranscriptMaxResponses.has_value()) {
+    Output["transcript_max_responses"] = *Input.TranscriptMaxResponses;
+  }
+  if (Input.ResponsePreserve.has_value()) {
+    Output["response_preserve"] = *Input.ResponsePreserve;
+  }
   json::setOptional(Output, "recorded_at", Input.RecordedAt);
   return Output;
 }

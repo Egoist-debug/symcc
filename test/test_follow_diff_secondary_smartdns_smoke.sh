@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-follow-diff-secondary-smartdns.XXXXXX")"
 QUEUE_DIR="$WORKDIR/bind9-work/afl_out/master/queue"
 WORK_STATEFUL="$WORKDIR/work"
-export PYTHONDONTWRITEBYTECODE=1
 
 cleanup() {
 	rm -rf "$WORKDIR"
@@ -22,101 +22,62 @@ assert_file_exists() {
 
 write_fake_bind9_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-script = """#!/usr/bin/env python3
-import os
-import pathlib
-import sys
-dump_path = os.environ.get("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH")
-has_input = any("input=" in arg for arg in sys.argv[1:])
-ttl = "299" if has_input else "300"
-pathlib.Path(dump_path).write_text(
-    "\\n".join([
-        ";",
-        "; Cache dump of view '_default' (cache _default)",
-        ";",
-        f"example.com. {ttl} IN A 1.2.3.4",
-    ]) + "\\n",
-    encoding="utf-8",
-)
-sys.stderr.write("ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\\n")
-sys.exit(0)
-"""
-path.write_text(script, encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dump_path="${NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH:-}"
+ttl="300"
+for arg in "$@"; do
+	case "$arg" in
+	*input=*) ttl="299" ;;
+	esac
+done
+printf ';\n; Cache dump of view '\''_default'\'' (cache _default)\n;\nexample.com. %s IN A 1.2.3.4\n' "$ttl" >"$dump_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=0 cache_entry_created=0 timeout=0\n' >&2
+exit 0
+EOF
+	chmod +x "$path"
 }
 
 write_fake_smartdns_binary() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	printf '#!/bin/sh\nexit 0\n' >"$path"
+	chmod +x "$path"
 }
 
 write_fake_smartdns_harness() {
 	local path="$1"
-	python3 - "$path" <<'PY'
-import pathlib
-import stat
-import struct
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(
-    """#!/usr/bin/env python3
-import argparse
-import struct
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument('--mode', required=True)
-parser.add_argument('--cache-dump-path', required=True)
-parser.add_argument('--smartdns-log-path', required=True)
-parser.add_argument('--transcript')
-parser.add_argument('--smartdns-bin')
-args = parser.parse_args()
-packet = (
-    b'\\x56\\x78\\x81\\x80\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x00'
-    b'\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01'
-    b'\\xc0\\x0c\\x00\\x01\\x00\\x01\\x00\\x00\\x02\\x58\\x00\\x04\\x01\\x02\\x03\\x04'
-)
-info = bytearray(344)
-info[0:len(b'example.com')] = b'example.com'
-struct.pack_into('<i', info, 256, 1)
-struct.pack_into('<I', info, 292, 0)
-struct.pack_into('<i', info, 296, 600)
-struct.pack_into('<i', info, 300, 0)
-struct.pack_into('<i', info, 304, 6)
-struct.pack_into('<i', info, 308, -1)
-struct.pack_into('<q', info, 328, 111)
-struct.pack_into('<q', info, 336, 222)
-payload = struct.pack('<Q32sI4x', 0x6548634163536E44, b'cache ver 1.3\\0', 1)
-payload += struct.pack('<I4x', 0x64526352)
-payload += bytes(info)
-payload += struct.pack('<i4xqI4x', 1, len(packet), 0x61546144)
-payload += packet
-Path(args.cache_dump_path).write_bytes(payload)
-Path(args.smartdns_log_path).write_text('smartdns-native\\n', encoding='utf-8')
-print('ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0')
-""",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+	mkdir -p "$(dirname "$path")"
+	cat >"$path" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cache_dump_path=""
+smartdns_log_path=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--cache-dump-path) cache_dump_path="$2"; shift 2 ;;
+	--smartdns-log-path) smartdns_log_path="$2"; shift 2 ;;
+	--mode|--transcript|--smartdns-bin) shift 2 ;;
+	*) shift ;;
+	esac
+done
+z245="$(printf '%.0s00' {1..245})"
+z32="$(printf '%.0s00' {1..32})"
+z16="$(printf '%.0s00' {1..16})"
+hex_payload="446e536341634865"
+hex_payload+="63616368652076657220312e3300000000000000000000000000000000000000"
+hex_payload+="01000000000000005263526400000000"
+hex_payload+="6578616d706c652e636f6d${z245}"
+hex_payload+="01000000${z32}00000000580200000000000006000000ffffffff${z16}6f00000000000000de00000000000000"
+hex_payload+="01000000000000002d000000000000004461546100000000"
+hex_payload+="567881800001000100000000076578616d706c6503636f6d0000010001c00c0001000100000258000401020304"
+printf '%s' "$hex_payload" | xxd -r -p >"$cache_dump_path"
+printf 'smartdns-native\n' >"$smartdns_log_path"
+printf 'ORACLE_SUMMARY parse_ok=1 resolver_fetch_started=1 response_accepted=1 second_query_hit=1 cache_entry_created=1 timeout=0\n'
+EOF
+	chmod +x "$path"
 }
 
 BIND9_TREE="$WORKDIR/bind9-afl"
@@ -124,7 +85,7 @@ BIND9_BIN="$BIND9_TREE/bin/named/.libs/named"
 SMARTDNS_BUILD_ROOT="$WORKDIR/smartdns-build"
 SMARTDNS_BUILD="$SMARTDNS_BUILD_ROOT/smartdns-build"
 SMARTDNS_BIN="$SMARTDNS_BUILD/src/smartdns"
-SMARTDNS_HARNESS="$WORKDIR/smartdns-harness.py"
+SMARTDNS_HARNESS="$WORKDIR/smartdns-harness.sh"
 NAMED_CONF_TEMPLATE="$WORKDIR/named.conf.template"
 RESPONSE_CORPUS_DIR="$WORKDIR/response_corpus"
 SAMPLE_FILE="$QUEUE_DIR/id:000001,orig:seed"
@@ -136,29 +97,9 @@ write_fake_smartdns_harness "$SMARTDNS_HARNESS"
 printf 'options { directory "__RUNTIME_STATE_DIR__"; };\n' >"$NAMED_CONF_TEMPLATE"
 mkdir -p "$RESPONSE_CORPUS_DIR"
 printf 'seed\n' >"$RESPONSE_CORPUS_DIR/seed.txt"
-python3 - "$SAMPLE_FILE" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-response = (
-    b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
-    b'\x07example\x03com\x00\x00\x01\x00\x01'
-    b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04'
-)
-post = b'\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-wire = bytearray(b'DST1')
-wire += bytes([1, 2])
-wire += len(query).to_bytes(2, 'little')
-wire += len(response).to_bytes(2, 'little')
-wire += query + response + post
-path.write_bytes(wire)
-PY
+printf 'DST1\x01\x02\x1d\x00\x2d\x00\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04\x56\x78\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01' >"$SAMPLE_FILE"
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 	ROOT_DIR="$ROOT_DIR" \
 	WORK_DIR="$WORK_STATEFUL" \
 	BIND9_WORK_DIR="$WORKDIR/bind9-work" \
@@ -168,7 +109,7 @@ env \
 	SMARTDNS_HARNESS_SCRIPT="$SMARTDNS_HARNESS" \
 	BIND9_NAMED_CONF_TEMPLATE="$NAMED_CONF_TEMPLATE" \
 	RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
-	python3 -m tools.dns_diff.cli follow-diff-once >/dev/null
+	"$DNSLABCTL_BIN" follow-diff-once >/dev/null
 
 SAMPLE_META="$(find "$WORK_STATEFUL/follow_diff" -maxdepth 2 -mindepth 2 -type f -name sample.meta.json | sort | head -n 1)"
 assert_file_exists "$SAMPLE_META"
@@ -179,44 +120,59 @@ assert_file_exists "$SAMPLE_DIR/cache_diff.json"
 assert_file_exists "$SAMPLE_DIR/triage.json"
 assert_file_exists "$SAMPLE_DIR/smartdns/smartdns.native.log"
 
-python3 - "$SAMPLE_DIR" <<'PY'
-import json
-import pathlib
-import sys
+jq -e '
+  .artifacts.smartdns_stderr == "smartdns/smartdns.stderr" and
+  .aggregation_key.resolver_pair == "bind9_vs_smartdns" and
+  .baseline_compare_key.resolver_pair == "bind9_vs_smartdns"
+' "$SAMPLE_DIR/sample.meta.json" >/dev/null || {
+	printf 'ASSERT FAIL: sample.meta.json 校验失败\n' >&2
+	exit 1
+}
 
-sample_dir = pathlib.Path(sys.argv[1])
-meta = json.loads((sample_dir / "sample.meta.json").read_text(encoding="utf-8"))
-oracle = json.loads((sample_dir / "oracle.json").read_text(encoding="utf-8"))
-triage = json.loads((sample_dir / "triage.json").read_text(encoding="utf-8"))
-cache_diff = json.loads((sample_dir / "cache_diff.json").read_text(encoding="utf-8"))
+jq -e '.["smartdns.parse_ok"] == true' "$SAMPLE_DIR/oracle.json" >/dev/null || {
+	printf 'ASSERT FAIL: oracle 缺少 smartdns.parse_ok\n' >&2
+	exit 1
+}
 
-artifacts = meta.get("artifacts", {})
-if artifacts.get("smartdns_stderr") != "smartdns/smartdns.stderr":
-    raise SystemExit(f"ASSERT FAIL: sample.meta.artifacts 未保留 smartdns stderr: {artifacts!r}")
-if oracle.get("smartdns.parse_ok") is not True:
-    raise SystemExit(f"ASSERT FAIL: oracle 缺少 smartdns.parse_ok: {oracle!r}")
-if triage.get("status") != "completed_oracle_diff":
-    raise SystemExit(f"ASSERT FAIL: triage.status={triage.get('status')!r}")
-if "unbound" not in cache_diff:
-    raise SystemExit(f"ASSERT FAIL: cache_diff 缺少 unbound 兼容槽位: {cache_diff!r}")
-PY
+jq -e '.status == "completed_oracle_diff"' "$SAMPLE_DIR/triage.json" >/dev/null || {
+	printf 'ASSERT FAIL: triage.status 校验失败\n' >&2
+	exit 1
+}
+
+jq -e 'has("unbound")' "$SAMPLE_DIR/cache_diff.json" >/dev/null || {
+	printf 'ASSERT FAIL: cache_diff 缺少 unbound 兼容槽位\n' >&2
+	exit 1
+}
 
 env \
-	PYTHONDONTWRITEBYTECODE=1 \
-	PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 	ROOT_DIR="$ROOT_DIR" \
 	WORK_DIR="$WORK_STATEFUL" \
 	BIND9_WORK_DIR="$WORKDIR/bind9-work" \
 	DNS_DIFF_SECONDARY_RESOLVER=smartdns \
-	python3 - <<'PY'
-from tools.dns_diff.follow_diff import _build_follow_diff_comparability_keys, _collect_config
+	FOLLOW_DIFF_INTERVAL_SEC=0.1 \
+	FOLLOW_DIFF_WINDOW_IDLE_ROUNDS=1 \
+	BIND9_AFL_TREE="$BIND9_TREE" \
+	SMARTDNS_BUILD_TREE="$SMARTDNS_BUILD_ROOT" \
+	SMARTDNS_HARNESS_SCRIPT="$SMARTDNS_HARNESS" \
+	BIND9_NAMED_CONF_TEMPLATE="$NAMED_CONF_TEMPLATE" \
+	RESPONSE_CORPUS_DIR="$RESPONSE_CORPUS_DIR" \
+	"$DNSLABCTL_BIN" follow-diff-window --budget-sec 5 >/dev/null
 
-config = _collect_config()
-aggregation_key, baseline_compare_key = _build_follow_diff_comparability_keys(config, budget_sec=5)
-if aggregation_key.get("resolver_pair") != "bind9_vs_smartdns":
-    raise SystemExit(f"ASSERT FAIL: aggregation_key.resolver_pair={aggregation_key.get('resolver_pair')!r}")
-if baseline_compare_key.get("resolver_pair") != "bind9_vs_smartdns":
-    raise SystemExit(f"ASSERT FAIL: baseline_compare_key.resolver_pair={baseline_compare_key.get('resolver_pair')!r}")
-PY
+jq -e '
+  .aggregation_key.resolver_pair == "bind9_vs_smartdns" and
+  .baseline_compare_key.resolver_pair == "bind9_vs_smartdns"
+' "$WORK_STATEFUL/follow_diff.state.json" >/dev/null || {
+	printf 'ASSERT FAIL: follow_diff.state.json resolver_pair 校验失败\n' >&2
+	cat "$WORK_STATEFUL/follow_diff.state.json" >&2
+	exit 1
+}
+
+jq -e '
+  .aggregation_key.resolver_pair == "bind9_vs_smartdns" and
+  .baseline_compare_key.resolver_pair == "bind9_vs_smartdns"
+' "$WORK_STATEFUL/follow_diff.window.summary.json" >/dev/null || {
+	printf 'ASSERT FAIL: follow_diff.window.summary.json resolver_pair 校验失败\n' >&2
+	exit 1
+}
 
 printf 'PASS: follow diff secondary smartdns smoke test passed\n'

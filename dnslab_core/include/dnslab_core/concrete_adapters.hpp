@@ -33,7 +33,7 @@ struct UnboundAdapterConfig {
 struct DnsmasqAdapterConfig {
   std::filesystem::path WorkspaceRoot;
   int BuildJobs = 2;
-  std::filesystem::path HarnessScriptPath;
+  std::optional<std::filesystem::path> HarnessOverridePath = std::nullopt;
   std::optional<std::filesystem::path> SourceFallbackPath;
   std::optional<std::filesystem::path> BinaryPathOverride;
 };
@@ -41,7 +41,7 @@ struct DnsmasqAdapterConfig {
 struct SmartdnsAdapterConfig {
   std::filesystem::path WorkspaceRoot;
   int BuildJobs = 2;
-  std::filesystem::path HarnessScriptPath;
+  std::optional<std::filesystem::path> HarnessOverridePath = std::nullopt;
   std::optional<std::filesystem::path> SourceFallbackPath;
   std::optional<std::filesystem::path> BinaryPathOverride;
 };
@@ -49,14 +49,14 @@ struct SmartdnsAdapterConfig {
 struct MaradnsAdapterConfig {
   std::filesystem::path WorkspaceRoot;
   int BuildJobs = 2;
-  std::filesystem::path HarnessScriptPath;
+  std::optional<std::filesystem::path> HarnessOverridePath = std::nullopt;
   std::optional<std::filesystem::path> SourceFallbackPath;
   std::optional<std::filesystem::path> BinaryPathOverride;
 };
 
 struct KnotResolverAdapterConfig {
   std::filesystem::path WorkspaceRoot;
-  std::filesystem::path HarnessScriptPath;
+  std::optional<std::filesystem::path> HarnessOverridePath = std::nullopt;
   std::optional<std::filesystem::path> SourceFallbackPath;
   std::optional<std::filesystem::path> BinaryPathOverride;
 };

@@ -4,20 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 resolve_helper_bin() {
-  python3 - "$ROOT_DIR" <<'PY'
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-candidates = [
-    root / "build/linux/x86_64/release/symcc_fuzzing_helper",
-    root / "util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper",
-]
-existing = [path for path in candidates if path.is_file() and path.stat().st_mode & 0o111]
-if not existing:
-    raise SystemExit(1)
-print(max(existing, key=lambda path: path.stat().st_mtime))
-PY
+  find \
+    "$ROOT_DIR/build/linux/x86_64/release/symcc_fuzzing_helper" \
+    "$ROOT_DIR/util/symcc_fuzzing_cpp/build/linux/x86_64/release/symcc_fuzzing_helper" \
+    -maxdepth 0 -type f -executable 2>/dev/null | xargs -r ls -1t | head -n 1 | grep .
 }
 
 ensure_helper_bin() {
@@ -57,156 +47,121 @@ assert_file_not_contains() {
 assert_running_sequence() {
   local log_file="$1"
   shift
-  python3 - "$log_file" "$@" <<'PY'
-import pathlib
-import sys
-
-log_path = pathlib.Path(sys.argv[1])
-expected = sys.argv[2:]
-lines = []
-for line in log_path.read_text(encoding="utf-8").splitlines():
-    marker = "Running SymCC on request sample "
-    if marker in line:
-        lines.append(line.split(marker, 1)[1])
-
-actual = lines[: len(expected)]
-if actual != expected:
-    full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-    raise SystemExit(
-        "ASSERT FAIL: helper 处理顺序不符合预期:\n"
-        f"actual={actual!r}\nexpected={expected!r}\nlog=\n{full_log}"
-    )
-PY
+  local -a expected=("$@")
+  local -a actual=()
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" == *"Running SymCC on request sample "* ]]; then
+      actual+=("${line#*Running SymCC on request sample }")
+    fi
+  done <"$log_file"
+  local n="${#expected[@]}"
+  if [ "${#actual[@]}" -lt "$n" ]; then
+    printf 'ASSERT FAIL: helper 处理序列过短 actual=%s expected=%s\n' "${actual[*]-}" "${expected[*]}" >&2
+    cat "$log_file" >&2 || true
+    exit 1
+  fi
+  local i
+  for ((i = 0; i < n; i++)); do
+    if [ "${actual[$i]}" != "${expected[$i]}" ]; then
+      printf 'ASSERT FAIL: helper 处理顺序不符合预期[%d]: actual=%s expected=%s\n' "$i" "${actual[$i]}" "${expected[$i]}" >&2
+      cat "$log_file" >&2 || true
+      exit 1
+    fi
+  done
 }
 
 assert_all_copy_counts_zero() {
-  local log_file="$1"
-  python3 - "$log_file" <<'PY'
-import pathlib
-import re
-import sys
-
-log_path = pathlib.Path(sys.argv[1])
-pattern = re.compile(r"Generated (\d+) test cases, copied (\d+) to AFL queue")
-matches = []
-for line in log_path.read_text(encoding="utf-8").splitlines():
-    match = pattern.search(line)
-    if match:
-        matches.append((line, int(match.group(2))))
-
-if not matches:
-    full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-    raise SystemExit(
-        "ASSERT FAIL: 未找到 AFL queue copy summary:\n"
-        f"log=\n{full_log}"
-    )
-
-non_zero = [line for line, copied in matches if copied != 0]
-if non_zero:
-    full_log = log_path.read_text(encoding="utf-8") if log_path.exists() else "<missing log>"
-    raise SystemExit(
-        "ASSERT FAIL: semantic-only 调度不应向 AFL queue 复制新样本:\n"
-        f"offending_lines={non_zero!r}\nlog=\n{full_log}"
-    )
-PY
+  local log_file="$1" seen=0 line=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ Generated\ [0-9]+\ test\ cases,\ copied\ ([0-9]+)\ to\ AFL\ queue ]]; then
+      seen=1
+      if [ "${BASH_REMATCH[1]}" -ne 0 ]; then
+        printf 'ASSERT FAIL: semantic-only 调度不应向 AFL queue 复制新样本: %s\n' "$line" >&2
+        cat "$log_file" >&2 || true
+        exit 1
+      fi
+    fi
+  done <"$log_file"
+  if [ "$seen" -eq 0 ]; then
+    printf 'ASSERT FAIL: 未找到 AFL queue copy summary\n' >&2
+    cat "$log_file" >&2 || true
+    exit 1
+  fi
 }
 
 assert_no_symcc_queue_samples() {
   local queue_dir="$1"
-  python3 - "$queue_dir" <<'PY'
-import pathlib
-import sys
-
-queue_dir = pathlib.Path(sys.argv[1])
-symcc_samples = sorted(
-    path.name for path in queue_dir.iterdir() if path.is_file() and path.name.endswith(",symcc")
-)
-if symcc_samples:
-    raise SystemExit(
-        "ASSERT FAIL: semantic-only 选择不应生成新的 AFL ',symcc' 队列样本:\n"
-        f"queue_dir={queue_dir}\nactual={symcc_samples!r}"
-    )
-PY
+  local found
+  found="$(find "$queue_dir" -maxdepth 1 -type f -name '*,symcc' | sort)"
+  if [ -n "$found" ]; then
+    printf 'ASSERT FAIL: semantic-only 选择不应生成新的 AFL ,symcc 队列样本:\n%s\n' "$found" >&2
+    exit 1
+  fi
 }
 
 write_json_manifest() {
   local manifest_path="$1"
   local root_path="$2"
   shift 2
-  python3 - "$manifest_path" "$root_path" "$@" <<'PY'
-import json
-import pathlib
-import sys
-
-manifest_path = pathlib.Path(sys.argv[1])
-root_path = pathlib.Path(sys.argv[2])
-entries = []
-for spec in sys.argv[3:]:
-    sample_path, tier = spec.split(":::", 1)
-    sample_name = pathlib.Path(sample_path).name
-    entries.append(
-        {
-            "sample_path": sample_path,
-            "sample_id": sample_name,
-            "analysis_state": "included" if int(tier) >= 3 else "excluded",
-            "semantic_outcome": "oracle_diff" if int(tier) >= 3 else "no_diff",
-            "oracle_audit_candidate": int(tier) >= 2,
-            "needs_manual_review": int(tier) >= 1,
-            "priority_tier": int(tier),
-        }
-    )
-
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": "2026-03-25T00:00:00Z",
-    "root": str(root_path),
-    "entries": entries,
-}
-manifest_path.parent.mkdir(parents=True, exist_ok=True)
-manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-PY
+  mkdir -p "$(dirname "$manifest_path")"
+  {
+    local spec sample_path tier sample_name
+    for spec in "$@"; do
+      sample_path="${spec%%:::*}"
+      tier="${spec#*:::}"
+      sample_name="$(basename "$sample_path")"
+      jq -n --arg p "$sample_path" --arg n "$sample_name" --argjson t "$tier" '{
+        sample_path: $p,
+        sample_id: $n,
+        analysis_state: (if $t >= 3 then "included" else "excluded" end),
+        semantic_outcome: (if $t >= 3 then "oracle_diff" else "no_diff" end),
+        oracle_audit_candidate: ($t >= 2),
+        needs_manual_review: ($t >= 1),
+        priority_tier: $t
+      }'
+    done
+  } | jq -s --arg r "$root_path" '{
+    contract_name: "semantic_frontier_manifest",
+    contract_version: 1,
+    generated_at: "2026-03-25T00:00:00Z",
+    root: $r,
+    entries: .
+  }' >"$manifest_path"
 }
 
 write_feedback_json_manifest() {
   local manifest_path="$1"
   local root_path="$2"
   shift 2
-  python3 - "$manifest_path" "$root_path" "$@" <<'PY'
-import json
-import pathlib
-import sys
-
-manifest_path = pathlib.Path(sys.argv[1])
-root_path = pathlib.Path(sys.argv[2])
-entries = []
-for spec in sys.argv[3:]:
-    sample_path, tier = spec.split(":::", 1)
-    sample_name = pathlib.Path(sample_path).name
-    entries.append(
-        {
-            "sample_path": sample_path,
-            "sample_id": sample_name,
-            "analysis_state": "included" if int(tier) >= 3 else "excluded",
-            "semantic_outcome": "oracle_diff" if int(tier) >= 3 else "no_diff",
-            "oracle_audit_candidate": int(tier) >= 2,
-            "needs_manual_review": int(tier) >= 1,
-            "priority_tier": int(tier),
-            "source_manifest": str((root_path / "resolver" / "semantic_frontier_manifest.json").resolve()),
-        }
-    )
-
-payload = {
-    "contract_name": "semantic_frontier_manifest",
-    "contract_version": 1,
-    "generated_at": "2026-03-25T00:00:00Z",
-    "root": str(root_path),
-    "feedback_result_root": str((root_path / "resolver-feedback").resolve()),
-    "entries": entries,
-}
-manifest_path.parent.mkdir(parents=True, exist_ok=True)
-manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-PY
+  mkdir -p "$(dirname "$manifest_path")" "$root_path/resolver" "$root_path/resolver-feedback"
+  local src_manifest feedback_root spec sample_path tier sample_name
+  src_manifest="$(cd "$root_path/resolver" && pwd -P)/semantic_frontier_manifest.json"
+  feedback_root="$(cd "$root_path/resolver-feedback" && pwd -P)"
+  {
+    for spec in "$@"; do
+      sample_path="${spec%%:::*}"
+      tier="${spec#*:::}"
+      sample_name="$(basename "$sample_path")"
+      jq -n --arg p "$sample_path" --arg n "$sample_name" --argjson t "$tier" --arg sm "$src_manifest" '{
+        sample_path: $p,
+        sample_id: $n,
+        analysis_state: (if $t >= 3 then "included" else "excluded" end),
+        semantic_outcome: (if $t >= 3 then "oracle_diff" else "no_diff" end),
+        oracle_audit_candidate: ($t >= 2),
+        needs_manual_review: ($t >= 1),
+        priority_tier: $t,
+        source_manifest: $sm
+      }'
+    done
+  } | jq -s --arg r "$root_path" --arg fr "$feedback_root" '{
+    contract_name: "semantic_frontier_manifest",
+    contract_version: 1,
+    generated_at: "2026-03-25T00:00:00Z",
+    root: $r,
+    feedback_result_root: $fr,
+    entries: .
+  }' >"$manifest_path"
 }
 
 prepare_fixture() {
@@ -224,20 +179,8 @@ prepare_fixture() {
 
 write_sleep_target() {
   local path="$1"
-  python3 - "$path" <<'PY'
-import pathlib
-import stat
-import sys
-
-path = pathlib.Path(sys.argv[1])
-path.write_text(
-    "#!/usr/bin/env python3\n"
-    "import time\n"
-    "time.sleep(2.0)\n",
-    encoding="utf-8",
-)
-path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+  printf '#!/usr/bin/env bash\nsleep 2.0\n' >"$path"
+  chmod +x "$path"
 }
 
 wait_for_log_line() {
@@ -298,7 +241,7 @@ scenario_bad_json_reload_keeps_last_known_good() {
   text_manifest="$work_root/high_value_samples.txt"
   json_manifest="$work_root/semantic_frontier_manifest.json"
   log_file="$work_root/helper.log"
-  sleep_target="$work_root/fake_target.py"
+  sleep_target="$work_root/fake_target.sh"
 
   printf 'tier3\n' > "$tier3_sample"
   printf 'tier2\n' > "$tier2_sample"

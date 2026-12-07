@@ -3,12 +3,15 @@
 #include "dnslab_core/cache_analysis.hpp"
 #include "dnslab_core/evidence_contract.hpp"
 #include "dnslab_core/experiment_config.hpp"
+#include "dnslab_core/json_parser.hpp"
 #include "dnslab_core/process.hpp"
 #include "dnslab_core/reporting.hpp"
 #include "dnslab_core/transcript.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -77,21 +80,6 @@ struct RecoveryAudit {
   std::optional<std::string> Detail;
 };
 
-struct FollowDiffStateData {
-  std::optional<std::string> RunId;
-  std::optional<std::string> LastExitReason;
-  std::optional<std::string> LastAttemptTs;
-  std::optional<std::string> LastScanTs;
-  std::optional<std::string> LastQueueEventId;
-  std::optional<std::string> RunningSampleId;
-  std::optional<json::Value::Object> AggregationKey;
-  std::optional<json::Value::Object> BaselineCompareKey;
-  size_t RetryCount = 0;
-  size_t CompletedCount = 0;
-  size_t FailedCount = 0;
-  size_t ScannedCount = 0;
-};
-
 struct PhaseRecord {
   std::string Status = "not_started";
   std::string StartedAt;
@@ -144,262 +132,6 @@ void writeJsonFile(const std::filesystem::path &OutputPath,
   writeTextFile(OutputPath, Payload.dump(2) + "\n");
 }
 
-class JsonParser {
-public:
-  explicit JsonParser(const std::string &Input) : Input_(Input) {}
-
-  json::Value parse() {
-    auto Value = parseValue();
-    skipWhitespace();
-    if (Position_ != Input_.size()) {
-      fail("存在多余尾随字符");
-    }
-    return Value;
-  }
-
-private:
-  const std::string &Input_;
-  size_t Position_ = 0;
-
-  [[noreturn]] void fail(const std::string &Reason) const {
-    throw std::runtime_error("JSON 解析失败: byte=" +
-                             std::to_string(Position_) + " reason=" + Reason);
-  }
-
-  void skipWhitespace() {
-    while (Position_ < Input_.size() &&
-           std::isspace(static_cast<unsigned char>(Input_[Position_]))) {
-      ++Position_;
-    }
-  }
-
-  bool consumeIf(char Expected) {
-    skipWhitespace();
-    if (Position_ < Input_.size() && Input_[Position_] == Expected) {
-      ++Position_;
-      return true;
-    }
-    return false;
-  }
-
-  void expect(char Expected) {
-    if (!consumeIf(Expected)) {
-      fail(std::string("期望字符 ") + Expected);
-    }
-  }
-
-  void expectLiteral(const std::string &Literal) {
-    skipWhitespace();
-    if (Input_.compare(Position_, Literal.size(), Literal) != 0) {
-      fail("期望字面量 " + Literal);
-    }
-    Position_ += Literal.size();
-  }
-
-  static void appendUtf8(std::string &Output, std::uint32_t CodePoint) {
-    if (CodePoint <= 0x7FU) {
-      Output.push_back(static_cast<char>(CodePoint));
-      return;
-    }
-    if (CodePoint <= 0x7FFU) {
-      Output.push_back(static_cast<char>(0xC0U | ((CodePoint >> 6) & 0x1FU)));
-      Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-      return;
-    }
-    if (CodePoint <= 0xFFFFU) {
-      Output.push_back(static_cast<char>(0xE0U | ((CodePoint >> 12) & 0x0FU)));
-      Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 6) & 0x3FU)));
-      Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-      return;
-    }
-    Output.push_back(static_cast<char>(0xF0U | ((CodePoint >> 18) & 0x07U)));
-    Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 12) & 0x3FU)));
-    Output.push_back(static_cast<char>(0x80U | ((CodePoint >> 6) & 0x3FU)));
-    Output.push_back(static_cast<char>(0x80U | (CodePoint & 0x3FU)));
-  }
-
-  std::string parseString() {
-    skipWhitespace();
-    if (Position_ >= Input_.size() || Input_[Position_] != '"') {
-      fail("期望字符串");
-    }
-
-    ++Position_;
-    std::string Output;
-    while (Position_ < Input_.size()) {
-      const char Current = Input_[Position_++];
-      if (Current == '"') {
-        return Output;
-      }
-      if (Current != '\\') {
-        Output.push_back(Current);
-        continue;
-      }
-
-      if (Position_ >= Input_.size()) {
-        fail("转义序列不完整");
-      }
-      const char Escaped = Input_[Position_++];
-      switch (Escaped) {
-      case '"':
-      case '\\':
-      case '/':
-        Output.push_back(Escaped);
-        break;
-      case 'b':
-        Output.push_back('\b');
-        break;
-      case 'f':
-        Output.push_back('\f');
-        break;
-      case 'n':
-        Output.push_back('\n');
-        break;
-      case 'r':
-        Output.push_back('\r');
-        break;
-      case 't':
-        Output.push_back('\t');
-        break;
-      case 'u': {
-        if (Position_ + 4 > Input_.size()) {
-          fail("Unicode 转义不完整");
-        }
-        std::uint32_t CodePoint = 0;
-        for (int Index = 0; Index < 4; ++Index) {
-          const char Hex = Input_[Position_++];
-          CodePoint <<= 4;
-          if (Hex >= '0' && Hex <= '9') {
-            CodePoint |= static_cast<std::uint32_t>(Hex - '0');
-          } else if (Hex >= 'a' && Hex <= 'f') {
-            CodePoint |= static_cast<std::uint32_t>(10 + Hex - 'a');
-          } else if (Hex >= 'A' && Hex <= 'F') {
-            CodePoint |= static_cast<std::uint32_t>(10 + Hex - 'A');
-          } else {
-            fail("Unicode 转义非法");
-          }
-        }
-        appendUtf8(Output, CodePoint);
-        break;
-      }
-      default:
-        fail(std::string("不支持的转义序列 \\") + Escaped);
-      }
-    }
-
-    fail("字符串缺少结束引号");
-  }
-
-  json::Value parseNumber() {
-    skipWhitespace();
-    const auto Begin = Position_;
-    if (Position_ < Input_.size() && Input_[Position_] == '-') {
-      ++Position_;
-    }
-    if (Position_ >= Input_.size() ||
-        !std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-      fail("数字格式非法");
-    }
-    while (Position_ < Input_.size() &&
-           std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-      ++Position_;
-    }
-    bool IsDouble = false;
-    if (Position_ < Input_.size() && Input_[Position_] == '.') {
-      IsDouble = true;
-      ++Position_;
-      while (Position_ < Input_.size() &&
-             std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        ++Position_;
-      }
-    }
-    if (Position_ < Input_.size() &&
-        (Input_[Position_] == 'e' || Input_[Position_] == 'E')) {
-      IsDouble = true;
-      ++Position_;
-      if (Position_ < Input_.size() &&
-          (Input_[Position_] == '+' || Input_[Position_] == '-')) {
-        ++Position_;
-      }
-      while (Position_ < Input_.size() &&
-             std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        ++Position_;
-      }
-    }
-    const auto Text = Input_.substr(Begin, Position_ - Begin);
-    if (IsDouble) {
-      return json::Value(std::stod(Text));
-    }
-    return json::Value(static_cast<std::int64_t>(std::stoll(Text)));
-  }
-
-  json::Value parseArray() {
-    expect('[');
-    json::Value::Array Items;
-    skipWhitespace();
-    if (consumeIf(']')) {
-      return json::Value(std::move(Items));
-    }
-    while (true) {
-      Items.emplace_back(parseValue());
-      skipWhitespace();
-      if (consumeIf(']')) {
-        return json::Value(std::move(Items));
-      }
-      expect(',');
-    }
-  }
-
-  json::Value parseObject() {
-    expect('{');
-    json::Value::Object Output;
-    skipWhitespace();
-    if (consumeIf('}')) {
-      return json::Value(std::move(Output));
-    }
-    while (true) {
-      const auto Key = parseString();
-      expect(':');
-      Output[Key] = parseValue();
-      skipWhitespace();
-      if (consumeIf('}')) {
-        return json::Value(std::move(Output));
-      }
-      expect(',');
-    }
-  }
-
-  json::Value parseValue() {
-    skipWhitespace();
-    if (Position_ >= Input_.size()) {
-      fail("意外结束");
-    }
-    switch (Input_[Position_]) {
-    case '{':
-      return parseObject();
-    case '[':
-      return parseArray();
-    case '"':
-      return json::Value(parseString());
-    case 't':
-      expectLiteral("true");
-      return json::Value(true);
-    case 'f':
-      expectLiteral("false");
-      return json::Value(false);
-    case 'n':
-      expectLiteral("null");
-      return json::Value();
-    default:
-      if (Input_[Position_] == '-' ||
-          std::isdigit(static_cast<unsigned char>(Input_[Position_]))) {
-        return parseNumber();
-      }
-      fail(std::string("未知值起始字符 ") + Input_[Position_]);
-    }
-  }
-};
-
 const json::Value *findObjectValue(const json::Value::Object &Object,
                                    const std::string &Key) {
   const auto Found = Object.find(Key);
@@ -414,7 +146,7 @@ loadObjectIfPresent(const std::filesystem::path &InputPath) {
   if (!std::filesystem::is_regular_file(InputPath)) {
     return std::nullopt;
   }
-  const auto Parsed = JsonParser(readTextFile(InputPath)).parse();
+  const auto Parsed = json::parse(readTextFile(InputPath));
   if (const auto *Object = std::get_if<json::Value::Object>(&Parsed.storage())) {
     return *Object;
   }
@@ -505,7 +237,7 @@ std::filesystem::path resolveSelfExecutable() {
   }
   std::error_code Error;
   const auto SelfPath = std::filesystem::read_symlink("/proc/self/exe", Error);
-  if (!Error && !SelfPath.empty()) {
+  if (!Error && !SelfPath.empty() && SelfPath.filename() == "dnslabctl") {
     return normalizePath(SelfPath);
   }
   return normalizePath(std::filesystem::current_path() /
@@ -948,45 +680,7 @@ readSampleStatus(const std::filesystem::path &SampleDir) {
 }
 
 FollowDiffStateData loadState(const std::filesystem::path &StatePath) {
-  FollowDiffStateData State;
-  const auto Payload = loadObjectIfPresent(StatePath);
-  if (!Payload.has_value()) {
-    return State;
-  }
-  State.RunId = coerceOptionalText(findObjectValue(*Payload, "run_id"));
-  State.LastExitReason =
-      coerceOptionalText(findObjectValue(*Payload, "last_exit_reason"));
-  State.LastAttemptTs =
-      coerceOptionalText(findObjectValue(*Payload, "last_attempt_ts"));
-  State.LastScanTs =
-      coerceOptionalText(findObjectValue(*Payload, "last_scan_ts"));
-  State.LastQueueEventId =
-      coerceOptionalText(findObjectValue(*Payload, "last_queue_event_id"));
-  State.RunningSampleId =
-      coerceOptionalText(findObjectValue(*Payload, "running_sample_id"));
-  if (const auto *AggregationValue =
-          findObjectValue(*Payload, "aggregation_key")) {
-    if (const auto *Object =
-            std::get_if<json::Value::Object>(&AggregationValue->storage())) {
-      State.AggregationKey = *Object;
-    }
-  }
-  if (const auto *BaselineValue =
-          findObjectValue(*Payload, "baseline_compare_key")) {
-    if (const auto *Object =
-            std::get_if<json::Value::Object>(&BaselineValue->storage())) {
-      State.BaselineCompareKey = *Object;
-    }
-  }
-  State.RetryCount = static_cast<size_t>(
-      coerceInt64(findObjectValue(*Payload, "retry_count"), 0));
-  State.CompletedCount = static_cast<size_t>(
-      coerceInt64(findObjectValue(*Payload, "completed_count"), 0));
-  State.FailedCount = static_cast<size_t>(
-      coerceInt64(findObjectValue(*Payload, "failed_count"), 0));
-  State.ScannedCount = static_cast<size_t>(
-      coerceInt64(findObjectValue(*Payload, "scanned_count"), 0));
-  return State;
+  return loadFollowDiffStateStrict(StatePath);
 }
 
 void saveState(const std::filesystem::path &StatePath,
@@ -1063,7 +757,7 @@ enum class SampleProcessStatus {
 
 SampleProcessStatus parseSyncReplayEnvelope(
     const CommandResult &Result, const SampleIdentity &ExpectedIdentity) {
-  const auto Parsed = JsonParser(Result.StdoutText).parse();
+  const auto Parsed = json::parse(Result.StdoutText);
   const auto *Envelope =
       std::get_if<json::Value::Object>(&Parsed.storage());
   if (Envelope == nullptr) {
@@ -1789,6 +1483,8 @@ write_summary:
                                                      : json::Value::Object{};
     PhaseContext["triage_report"] = toJson(ReportArtifacts);
     PhaseContext["campaign_report"] = toJson(CampaignArtifacts);
+    PhaseContext["semantic_frontier_manifest"] =
+        inspectSemanticFrontierSidecar(Config.OutputRoot, Config.WorkDir);
     Summary["phase_context"] = PhaseContext;
     writeJsonFile(Config.CampaignCloseSummaryPath, json::Value(Summary));
   }
@@ -1835,6 +1531,260 @@ json::Value toJson(const CampaignCloseArtifacts &Input) {
   Output["semantic_frontier_entry_count"] =
       static_cast<std::int64_t>(Input.SemanticFrontierEntryCount);
   return json::Value(Output);
+}
+
+FollowDiffStateData
+loadFollowDiffStateStrict(const std::filesystem::path &StatePath) {
+  FollowDiffStateData State;
+  std::error_code Error;
+  if (!std::filesystem::exists(StatePath, Error)) {
+    return State;
+  }
+
+  json::Value::Object Payload;
+  const auto ResolvedPath = normalizePath(StatePath);
+  try {
+    Payload = json::loadRequiredJsonObject(ResolvedPath);
+  } catch (const json::JsonArtifactError &Err) {
+    if (Err.status() == "type_mismatch_fallback") {
+      throw std::runtime_error("follow-diff 状态文件无效: path=" +
+                               ResolvedPath.string() +
+                               " reason=JSON 顶层类型无效（期望 object）");
+    }
+    throw std::runtime_error("follow-diff 状态文件无效: path=" +
+                             ResolvedPath.string() +
+                             " reason=" + Err.what());
+  }
+
+  for (const auto *Key :
+       {"schema_version", "last_scan_ts", "last_queue_event_id",
+        "running_sample_id", "completed_count", "failed_count",
+        "aggregation_key", "baseline_compare_key"}) {
+    if (Payload.find(Key) == Payload.end()) {
+      throw std::runtime_error("follow-diff 状态文件无效: path=" +
+                               ResolvedPath.string() +
+                               " reason=字段校验失败: 缺少必需字段 " +
+                               std::string(Key));
+    }
+  }
+
+  const auto SchemaVer =
+      json::getStrictInt64(findObjectValue(Payload, "schema_version"));
+  const auto Completed =
+      json::getStrictInt64(findObjectValue(Payload, "completed_count"));
+  const auto Failed =
+      json::getStrictInt64(findObjectValue(Payload, "failed_count"));
+  if (!SchemaVer.has_value() || *SchemaVer != 1 || !Completed.has_value() ||
+      *Completed < 0 || !Failed.has_value() || *Failed < 0) {
+    throw std::runtime_error("follow-diff 状态文件无效: path=" +
+                             ResolvedPath.string() +
+                             " reason=字段校验失败: 数值或版本字段非法");
+  }
+
+  State.RunId = coerceOptionalText(findObjectValue(Payload, "run_id"));
+  State.LastExitReason =
+      coerceOptionalText(findObjectValue(Payload, "last_exit_reason"));
+  State.LastAttemptTs =
+      coerceOptionalText(findObjectValue(Payload, "last_attempt_ts"));
+  State.LastScanTs =
+      coerceOptionalText(findObjectValue(Payload, "last_scan_ts"));
+  State.LastQueueEventId =
+      coerceOptionalText(findObjectValue(Payload, "last_queue_event_id"));
+  State.RunningSampleId =
+      coerceOptionalText(findObjectValue(Payload, "running_sample_id"));
+  if (const auto *AggregationValue =
+          findObjectValue(Payload, "aggregation_key")) {
+    if (const auto *Object =
+            std::get_if<json::Value::Object>(&AggregationValue->storage())) {
+      State.AggregationKey = *Object;
+    }
+  }
+  if (const auto *BaselineValue =
+          findObjectValue(Payload, "baseline_compare_key")) {
+    if (const auto *Object =
+            std::get_if<json::Value::Object>(&BaselineValue->storage())) {
+      State.BaselineCompareKey = *Object;
+    }
+  }
+  State.RetryCount = static_cast<size_t>(
+      coerceInt64(findObjectValue(Payload, "retry_count"), 0));
+  State.CompletedCount = static_cast<size_t>(*Completed);
+  State.FailedCount = static_cast<size_t>(*Failed);
+  State.ScannedCount = static_cast<size_t>(
+      coerceInt64(findObjectValue(Payload, "scanned_count"), 0));
+  return State;
+}
+
+json::Value::Object inspectSemanticFrontierSidecar(
+    const std::filesystem::path &FollowRoot,
+    const std::optional<std::filesystem::path> &WorkDir) {
+  std::filesystem::path SidecarPath;
+  if (const char *EnvManifest = std::getenv("SYMCC_HIGH_VALUE_MANIFEST");
+      EnvManifest != nullptr && *EnvManifest != '\0') {
+    SidecarPath = normalizePath(EnvManifest).parent_path() /
+                  "semantic_frontier_manifest.json";
+  } else {
+    SidecarPath = normalizePath(FollowRoot) / "semantic_frontier_manifest.json";
+  }
+  (void)WorkDir;
+
+  json::Value::Object Result;
+  Result["path"] = SidecarPath.string();
+  std::error_code Error;
+  if (!std::filesystem::exists(SidecarPath, Error)) {
+    Result["sidecar_status"] = "missing";
+    Result["sidecar_exists"] = false;
+    Result["entry_count"] = static_cast<std::int64_t>(0);
+    return Result;
+  }
+
+  try {
+    const auto Obj = json::loadRequiredJsonObject(SidecarPath);
+    const auto *EntriesVal = findObjectValue(Obj, "entries");
+    const auto *Entries =
+        EntriesVal == nullptr
+            ? nullptr
+            : std::get_if<json::Value::Array>(&EntriesVal->storage());
+    if (Entries == nullptr) {
+      throw std::runtime_error("entries 必须是数组");
+    }
+    Result["sidecar_status"] = "present";
+    Result["sidecar_exists"] = true;
+    Result["entry_count"] = static_cast<std::int64_t>(Entries->size());
+    return Result;
+  } catch (const std::exception &Err) {
+    throw std::runtime_error("semantic frontier sidecar 无效: path=" +
+                             SidecarPath.string() + " reason=" + Err.what());
+  }
+}
+
+std::filesystem::path writeCampaignCloseSummaryWithContext(
+    const std::filesystem::path &WorkDir,
+    const std::filesystem::path &FollowRoot,
+    const json::Value::Object &BaseSummary,
+    const std::string &SecondaryResolver) {
+  const auto ResolvedWork = normalizePath(WorkDir);
+  const auto ResolvedFollow = normalizePath(FollowRoot);
+  std::filesystem::create_directories(ResolvedWork);
+  std::filesystem::create_directories(ResolvedFollow);
+
+  const auto StatePath = ResolvedWork / kFollowDiffStateFileName;
+  const auto WindowSummaryPath = ResolvedWork / kFollowDiffWindowSummaryFileName;
+  const auto CloseSummaryPath = ResolvedWork / kCampaignCloseSummaryFileName;
+
+  const auto StatePayload = loadObjectIfPresent(StatePath);
+  const auto WindowSummaryPayload = loadObjectIfPresent(WindowSummaryPath);
+
+  json::Value::Object Summary = BaseSummary;
+  if (Summary.find("generated_at") == Summary.end()) {
+    Summary["generated_at"] = utcTimestampNow();
+  }
+  json::Value::Object PhaseContext;
+  PhaseContext["follow_diff_state"] = StatePayload.has_value()
+                                          ? json::Value(*StatePayload)
+                                          : json::Value::Object{};
+  PhaseContext["follow_diff_window_summary"] =
+      WindowSummaryPayload.has_value() ? json::Value(*WindowSummaryPayload)
+                                       : json::Value::Object{};
+  PhaseContext["semantic_frontier_manifest"] =
+      inspectSemanticFrontierSidecar(ResolvedFollow, ResolvedWork);
+  (void)SecondaryResolver;
+  Summary["phase_context"] = std::move(PhaseContext);
+  json::atomicWriteJson(CloseSummaryPath, json::Value(Summary));
+  return CloseSummaryPath;
+}
+
+std::filesystem::path defaultFollowDiffRoot() {
+  const auto RootDir = resolveRootDir();
+  const auto WorkDir = resolveWorkDir(RootDir);
+  return resolveOutputRoot(WorkDir);
+}
+
+namespace {
+
+std::atomic<bool> gFollowDiffStopRequested{false};
+
+extern "C" void handleFollowDiffStopSignal(int /*Signal*/) {
+  gFollowDiffStopRequested.store(true);
+}
+
+struct ScopedSignalStopGuard {
+  using Handler = void (*)(int);
+  Handler PrevInt = nullptr;
+  Handler PrevTerm = nullptr;
+
+  ScopedSignalStopGuard() {
+    gFollowDiffStopRequested.store(false);
+    PrevInt = std::signal(SIGINT, handleFollowDiffStopSignal);
+    PrevTerm = std::signal(SIGTERM, handleFollowDiffStopSignal);
+  }
+
+  ~ScopedSignalStopGuard() {
+    if (PrevInt != SIG_ERR) {
+      std::signal(SIGINT, PrevInt);
+    }
+    if (PrevTerm != SIG_ERR) {
+      std::signal(SIGTERM, PrevTerm);
+    }
+  }
+};
+
+} // namespace
+
+int runFollowDiffLoop() {
+  const auto Config = collectConfig();
+  std::filesystem::create_directories(Config.WorkDir);
+  std::filesystem::create_directories(Config.OutputRoot);
+
+  auto State = loadState(Config.StatePath);
+  State.RunId.reset();
+  State.AggregationKey.reset();
+  State.BaselineCompareKey.reset();
+  saveState(Config.StatePath, State);
+
+  recoverRunningSample(Config, State, std::nullopt, 1.0);
+  std::cerr << "dns-diff: follow-diff 单 worker 轮询启动，source="
+            << Config.SourceDir.string() << "，interval=" << Config.IntervalSec
+            << "s，state=" << Config.StatePath.string() << '\n';
+
+  ScopedSignalStopGuard SignalGuard;
+  const int MaxRounds = []() {
+    if (const char *Env = std::getenv("DNSLAB_FOLLOW_DIFF_MAX_ROUNDS");
+        Env != nullptr && *Env != '\0') {
+      try {
+        return std::stoi(Env);
+      } catch (const std::exception &) {
+        return 0;
+      }
+    }
+    return 0;
+  }();
+
+  int Round = 0;
+  while (!gFollowDiffStopRequested.load()) {
+    const auto Summary =
+        processQueueEntries(Config, false, std::nullopt, 1.0, State);
+    backfillExistingSampleContracts(Config, 1.0);
+    State.LastScanTs = utcTimestampNow();
+    State.LastQueueEventId = Summary.LastQueueEventId;
+    State.ScannedCount = Summary.Scanned;
+    saveState(Config.StatePath, State);
+
+    ++Round;
+    if (MaxRounds > 0 && Round >= MaxRounds) {
+      break;
+    }
+
+    auto Remaining = std::chrono::duration<double>(Config.IntervalSec);
+    while (Remaining > std::chrono::duration<double>::zero() &&
+           !gFollowDiffStopRequested.load()) {
+      const auto Slice = std::min(
+          Remaining, std::chrono::duration<double>(0.1));
+      std::this_thread::sleep_for(Slice);
+      Remaining -= Slice;
+    }
+  }
+  return 0;
 }
 
 } // namespace dnslab

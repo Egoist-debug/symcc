@@ -23,7 +23,7 @@ SYMCC_TREE="${SYMCC_TREE:-}"
 
 HELPER_BIN="$ROOT_DIR/build/linux/x86_64/release/symcc_fuzzing_helper"
 GEN_INPUT_BIN="$ROOT_DIR/build/linux/x86_64/release/gen_input"
-DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
+DNSLABCTL_BIN="${DNSLABCTL_BIN:-$ROOT_DIR/build/linux/x86_64/release/dnslabctl}"
 DST1_MUTATOR_LIBRARY="${DST1_MUTATOR_LIBRARY:-$ROOT_DIR/build/linux/x86_64/release/libafl_dst1_mutator.so}"
 AFL_FUZZ_BIN="${AFL_FUZZ_BIN:-/usr/local/bin/afl-fuzz}"
 AFL_CC_BIN="${AFL_CC_BIN:-/usr/local/bin/afl-clang-fast}"
@@ -142,7 +142,7 @@ usage() {
   3. 运行产物默认写入 named_experiment/work/，可通过 WORK_DIR 覆盖。
   4. start 默认清理旧的 afl_out 和当前日志；如需保留可设置 RESET_OUTPUT=0。
   5. FUZZ_PROFILE 支持 legacy-response-tail 与 poison-stateful，默认 poison-stateful。
-  6. 本脚本保持 producer-only；差分跟随、解析与汇总入口统一留在 unbound 外壳 / Python CLI。
+  6. 本脚本保持 producer-only；差分跟随、解析与汇总入口统一留在 unbound 外壳 / C++ dnslabctl CLI。
 
 常用环境变量:
   FUZZ_PROFILE=poison-stateful
@@ -206,35 +206,10 @@ locked_tag_for() {
 	local resolver="$1"
 
 	[ -f "$RESOLVERS_LOCK_FILE" ] || return 1
-	if [ -x "$DNSLABCTL_BIN" ]; then
-		if "$DNSLABCTL_BIN" lock-resolved-tag \
-			--lock-file "$RESOLVERS_LOCK_FILE" \
-			--resolver "$resolver"
-		then
-			return 0
-		fi
-	fi
-
-	command -v python3 >/dev/null 2>&1 || return 1
-
-	python3 - "$RESOLVERS_LOCK_FILE" "$resolver" <<'PY'
-import json
-import pathlib
-import sys
-
-lock_path = pathlib.Path(sys.argv[1])
-resolver = sys.argv[2]
-payload = json.loads(lock_path.read_text(encoding="utf-8"))
-for entry in payload.get("resolvers", []):
-    if entry.get("resolver") != resolver:
-        continue
-    tag = entry.get("resolved_tag") or entry.get("desired_tag")
-    if not isinstance(tag, str) or not tag:
-        raise SystemExit(1)
-    print(tag)
-    raise SystemExit(0)
-raise SystemExit(1)
-PY
+	[ -x "$DNSLABCTL_BIN" ] || return 1
+	"$DNSLABCTL_BIN" lock-resolved-tag \
+		--lock-file "$RESOLVERS_LOCK_FILE" \
+		--resolver "$resolver"
 }
 
 resolve_bind9_tree_layout_defaults() {
@@ -357,7 +332,7 @@ write_seed_provenance_sidecar() {
 	local stable_input_dir="$3"
 	local materialization_method="$4"
 
-	command -v python3 >/dev/null 2>&1 || die "缺少命令: python3"
+	require_file "$DNSLABCTL_BIN"
 	mkdir -p "$(dirname "$SEED_PROVENANCE_FILE")"
 
 	env \
@@ -371,76 +346,7 @@ write_seed_provenance_sidecar() {
 		SEED_PROVENANCE_TRANSCRIPT_FORMAT_VERSION="$TRANSCRIPT_FORMAT_VERSION" \
 		SEED_PROVENANCE_TRANSCRIPT_MAX_RESPONSES="$TRANSCRIPT_MAX_RESPONSES" \
 		SEED_PROVENANCE_RESPONSE_PRESERVE="$RESPONSE_PRESERVE" \
-		python3 - <<'PY'
-import datetime
-import hashlib
-import json
-import os
-from pathlib import Path
-
-
-def env_bool(name: str) -> bool:
-    return os.environ.get(name, "0") == "1"
-
-
-def optional_path(name: str):
-    value = os.environ.get(name, "").strip()
-    return str(Path(value).resolve()) if value else None
-
-
-def env_int(name: str):
-    value = os.environ.get(name, "").strip()
-    if value == "":
-        return None
-    return int(value)
-
-
-def snapshot_dir(path_text: str | None):
-    if not path_text:
-        return None
-    path = Path(path_text)
-    if not path.is_dir():
-        return None
-    digest = hashlib.sha1()
-    file_count = 0
-    for candidate in sorted(path.rglob("*")):
-        if not candidate.is_file():
-            continue
-        file_count += 1
-        rel_path = candidate.relative_to(path).as_posix()
-        data = candidate.read_bytes()
-        digest.update(rel_path.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(str(len(data)).encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(hashlib.sha1(data).hexdigest().encode("ascii"))
-        digest.update(b"\0")
-    if file_count == 0:
-        return None
-    return digest.hexdigest()
-
-
-stable_input_dir = optional_path("SEED_PROVENANCE_STABLE_INPUT_DIR")
-payload = {
-    "cold_start": env_bool("SEED_PROVENANCE_COLD_START"),
-    "seed_source_dir": optional_path("SEED_PROVENANCE_SOURCE_DIR"),
-    "seed_materialization_method": os.environ.get("SEED_PROVENANCE_METHOD", "").strip() or None,
-    "seed_snapshot_id": snapshot_dir(stable_input_dir),
-    "regen_seeds": env_bool("SEED_PROVENANCE_REGEN_SEEDS"),
-    "refilter_queries": env_bool("SEED_PROVENANCE_REFILTER_QUERIES"),
-    "stable_input_dir": stable_input_dir,
-    "transcript_format_version": env_int("SEED_PROVENANCE_TRANSCRIPT_FORMAT_VERSION"),
-    "transcript_max_responses": env_int("SEED_PROVENANCE_TRANSCRIPT_MAX_RESPONSES"),
-    "response_preserve": env_int("SEED_PROVENANCE_RESPONSE_PRESERVE"),
-    "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-}
-
-output_path = Path(os.environ["SEED_PROVENANCE_OUT"])
-output_path.write_text(
-    json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
-PY
+		"$DNSLABCTL_BIN" producer-manifest --seed-provenance-write
 
 	log "producer seed provenance 已写出: $SEED_PROVENANCE_FILE"
 }
@@ -453,58 +359,28 @@ show_seed_provenance_summary() {
 		return 0
 	fi
 
-	if ! command -v python3 >/dev/null 2>&1; then
-		printf '  %-14s %s\n' "status" "python3-missing"
+	if [ ! -x "$DNSLABCTL_BIN" ]; then
+		printf '  %-14s %s\n' "status" "dnslabctl-missing"
 		return 0
 	fi
 
-	python3 - "$SEED_PROVENANCE_FILE" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-
-print(f"  {'status':14s} ready")
-print(f"  {'method':14s} {payload.get('seed_materialization_method') or '<unset>'}")
-print(f"  {'cold_start':14s} {payload.get('cold_start')}")
-print(f"  {'seed_source':14s} {payload.get('seed_source_dir') or '<unset>'}")
-print(f"  {'stable_input':14s} {payload.get('stable_input_dir') or '<unset>'}")
-print(f"  {'snapshot_id':14s} {payload.get('seed_snapshot_id') or '<unset>'}")
-print(f"  {'transcript_format_version':28s} {payload.get('transcript_format_version')}")
-print(f"  {'transcript_max_responses':28s} {payload.get('transcript_max_responses')}")
-print(f"  {'response_preserve':28s} {payload.get('response_preserve')}")
-PY
+	"$DNSLABCTL_BIN" producer-manifest --seed-provenance-show --file "$SEED_PROVENANCE_FILE"
 }
 
 validate_producer_random_seed() {
 	# AFL++ 的 rand_set_seed 接收 s64；拒绝 strtoul 会静默截断或转换的输入。
-	python3 - "$PRODUCER_RANDOM_SEED" <<'PY'
-import re
-import sys
-
-seed = sys.argv[1]
-if seed and (
-    re.fullmatch(r"[0-9]+", seed) is None
-    or len(seed.lstrip("0")) > 19
-    or int(seed.lstrip("0") or "0") > 2**63 - 1
-):
-    raise SystemExit("PRODUCER_RANDOM_SEED 必须是 0..9223372036854775807 的十进制整数")
-PY
+	require_file "$DNSLABCTL_BIN"
+	"$DNSLABCTL_BIN" producer-manifest --validate-seed="$PRODUCER_RANDOM_SEED"
 }
 
 initialize_execution_identity() {
 	local identity=""
 	validate_producer_random_seed || die "非法 PRODUCER_RANDOM_SEED，未初始化执行身份"
-	identity="$(python3 - "$PRODUCER_RANDOM_SEED" <<'PY'
-import secrets
-import sys
-import uuid
-
-seed = sys.argv[1] if sys.argv[1] else str(secrets.randbelow(2**31 - 1) + 1)
-print(uuid.uuid4().hex, seed)
-PY
-)"
+	if [ -n "$PRODUCER_RANDOM_SEED" ]; then
+		identity="$("$DNSLABCTL_BIN" producer-manifest --init-identity --seed="$PRODUCER_RANDOM_SEED")"
+	else
+		identity="$("$DNSLABCTL_BIN" producer-manifest --init-identity)"
+	fi
 	read -r PRODUCER_RUN_ID PRODUCER_RANDOM_SEED <<<"$identity"
 	AFL_MASTER_STARTED=0
 	AFL_SECONDARY_STARTED=0
@@ -539,6 +415,7 @@ write_execution_manifest() {
 	secondary_pid="$(component_pid "$SECONDARY_PID" "$SECONDARY_SESSION" || true)"
 	symcc_pid="$(component_pid "$HELPER_PID" "$HELPER_SESSION" || true)"
 
+	require_file "$DNSLABCTL_BIN"
 	env \
 		EXECUTION_MANIFEST_OUT="$EXECUTION_MANIFEST_FILE" \
 		EXECUTION_MANIFEST_STATUS="$status" \
@@ -564,197 +441,13 @@ write_execution_manifest() {
 		EXECUTION_MANIFEST_MASTER_COMMAND="$AFL_MASTER_COMMAND" \
 		EXECUTION_MANIFEST_SECONDARY_COMMAND="$AFL_SECONDARY_COMMAND" \
 		EXECUTION_MANIFEST_SYMCC_COMMAND="$SYMCC_HELPER_COMMAND" \
-		python3 - <<'PY'
-import datetime
-import hashlib
-import json
-import os
-import re
-from pathlib import Path
-
-
-def now_utc() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def env_bool(name: str) -> bool:
-    return os.environ.get(name, "0") == "1"
-
-
-def env_int(name: str):
-    value = os.environ.get(name, "").strip()
-    return int(value) if value else None
-
-
-def queue_snapshot(queue_dir: Path) -> dict:
-    digest = hashlib.sha256()
-    file_count = 0
-    size_bytes = 0
-    if queue_dir.is_dir():
-        files = sorted(
-            path for path in queue_dir.rglob("*")
-            if path.is_file() and not path.name.endswith(".meta.json")
-        )
-    else:
-        files = []
-    for path in files:
-        relative_path = path.relative_to(queue_dir).as_posix()
-        size = path.stat().st_size
-        file_count += 1
-        size_bytes += size
-        digest.update(relative_path.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(str(size).encode("ascii"))
-        digest.update(b"\0")
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        digest.update(b"\0")
-    sha256 = digest.hexdigest()
-    return {
-        "path": str(queue_dir.resolve()),
-        "snapshot_id": sha256,
-        "algorithm": "sha256-relative-path-size-content-v2",
-        "file_count": file_count,
-        "size_bytes": size_bytes,
-        "sha256": sha256,
-    }
-
-
-def inferred_variant(toggles: dict) -> str:
-    configured = os.environ.get("EXECUTION_MANIFEST_VARIANT", "").strip()
-    if configured:
-        return configured
-    signature = tuple(toggles[name] for name in (
-        "ENABLE_DST1_MUTATOR", "ENABLE_CACHE_DELTA", "ENABLE_TRIAGE", "ENABLE_SYMCC"
-    ))
-    return {
-        ("1", "1", "1", "1"): "full_stack",
-        ("1", "1", "1", "0"): "afl_only",
-        ("0", "1", "1", "1"): "no_mutator",
-        ("1", "0", "1", "1"): "no_cache_delta",
-    }.get(signature, "custom")
-
-
-def inferred_repeat_index(work_dir: Path) -> int:
-    configured = env_int("EXECUTION_MANIFEST_REPEAT_INDEX")
-    if configured is not None:
-        return configured
-    match = re.fullmatch(r"run-(\d+)", work_dir.name)
-    return int(match.group(1)) if match else 1
-
-
-def component(existing: dict, *, enabled: bool, started_env: str, pid_env: str, command: str, status: str, exit_code):
-    if status != "running" and existing:
-        enabled = existing["enabled"]
-        command = existing.get("command_summary")
-    started_value = os.environ.get(started_env, "").strip()
-    started = started_value == "1" if started_value else bool(existing.get("started", False))
-    pid_value = env_int(pid_env)
-    pid = pid_value if pid_value is not None else existing.get("pid")
-    if not enabled:
-        started = False
-        pid = None
-    return {
-        "enabled": enabled,
-        "started": started,
-        "pid": pid,
-        # 编排器退出码不等于子进程退出码；后台/tmux 未收集的状态保持未知。
-        "exit_status": None,
-        "command_summary": command if enabled and command else None,
-    }
-
-
-output_path = Path(os.environ["EXECUTION_MANIFEST_OUT"])
-work_dir = Path(os.environ["EXECUTION_MANIFEST_WORK_DIR"]).resolve()
-queue_dir = Path(os.environ["EXECUTION_MANIFEST_QUEUE_DIR"])
-status = os.environ["EXECUTION_MANIFEST_STATUS"]
-exit_code = env_int("EXECUTION_MANIFEST_EXIT_CODE")
-existing = {}
-if output_path.is_file():
-    try:
-        existing = json.loads(output_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        existing = {}
-
-new_toggles = {
-    "ENABLE_DST1_MUTATOR": os.environ["EXECUTION_MANIFEST_ENABLE_DST1_MUTATOR"],
-    "ENABLE_CACHE_DELTA": os.environ["EXECUTION_MANIFEST_ENABLE_CACHE_DELTA"],
-    "ENABLE_TRIAGE": os.environ["EXECUTION_MANIFEST_ENABLE_TRIAGE"],
-    "ENABLE_SYMCC": os.environ["EXECUTION_MANIFEST_ENABLE_SYMCC"],
-}
-toggles = existing.get("toggles", new_toggles) if status != "running" else new_toggles
-if status == "running":
-    run_id = os.environ.get("EXECUTION_MANIFEST_RUN_ID", "").strip()
-    random_seed = int(os.environ["EXECUTION_MANIFEST_RANDOM_SEED"].lstrip("0") or "0")
-else:
-    run_id = existing.get("producer_run_id")
-    random_seed = existing.get("random_seed")
-variant_name = existing.get("variant_name") if status != "running" else None
-repeat_index = existing.get("repeat_index") if status != "running" else None
-variant_name = variant_name or inferred_variant(toggles)
-repeat_index = repeat_index or inferred_repeat_index(work_dir)
-started_at = existing.get("started_at") or now_utc()
-components_existing = existing.get("components", {}) if isinstance(existing.get("components"), dict) else {}
-
-payload = {
-    "contract_name": "rq3_producer_execution_manifest",
-    "contract_version": 1,
-    "execution_mode": (
-        "independent_producer_generation" if status == "running"
-        else existing.get("execution_mode")
-    ),
-    "status": status,
-    "exit_code": exit_code,
-    "producer_run_id": run_id,
-    "random_seed": random_seed,
-    "variant_name": variant_name,
-    "repeat_index": repeat_index,
-    "producer_profile": os.environ["EXECUTION_MANIFEST_PROFILE"],
-    "run_dir": str(work_dir),
-    "started_at": started_at,
-    "finished_at": None if status == "running" else now_utc(),
-    "toggles": toggles,
-    "queue_snapshot": queue_snapshot(queue_dir),
-    "components": {
-        "afl_master": component(
-            components_existing.get("afl_master", {}), enabled=True,
-            started_env="EXECUTION_MANIFEST_MASTER_STARTED", pid_env="EXECUTION_MANIFEST_MASTER_PID",
-            command=os.environ["EXECUTION_MANIFEST_MASTER_COMMAND"], status=status, exit_code=exit_code,
-        ),
-        "afl_secondary": component(
-            components_existing.get("afl_secondary", {}),
-            enabled=env_bool("EXECUTION_MANIFEST_ENABLE_SECONDARY"),
-            started_env="EXECUTION_MANIFEST_SECONDARY_STARTED", pid_env="EXECUTION_MANIFEST_SECONDARY_PID",
-            command=os.environ["EXECUTION_MANIFEST_SECONDARY_COMMAND"], status=status, exit_code=exit_code,
-        ),
-        "symcc": component(
-            components_existing.get("symcc", {}), enabled=env_bool("EXECUTION_MANIFEST_ENABLE_SYMCC"),
-            started_env="EXECUTION_MANIFEST_SYMCC_STARTED", pid_env="EXECUTION_MANIFEST_SYMCC_PID",
-            command=os.environ["EXECUTION_MANIFEST_SYMCC_COMMAND"], status=status, exit_code=exit_code,
-        ),
-    },
-}
-output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-PY
+		"$DNSLABCTL_BIN" producer-manifest --write
 }
 
 execution_manifest_is_running() {
 	[ -f "$EXECUTION_MANIFEST_FILE" ] || return 1
-	python3 - "$EXECUTION_MANIFEST_FILE" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-raise SystemExit(0 if (
-    payload.get("status") == "running"
-    and payload.get("execution_mode") == "independent_producer_generation"
-) else 1)
-PY
+	[ -x "$DNSLABCTL_BIN" ] || return 1
+	"$DNSLABCTL_BIN" producer-manifest --check-running --manifest "$EXECUTION_MANIFEST_FILE"
 }
 
 finish_execution_manifest() {
@@ -767,59 +460,8 @@ finish_execution_manifest() {
 validate_transcript_seed_v2_two_part() {
 	local sample="$1"
 
-	python3 - "$sample" <<'PY'
-from pathlib import Path
-import struct
-import sys
-
-sample_path = Path(sys.argv[1])
-data = sample_path.read_bytes()
-
-if len(data) < 10:
-    raise SystemExit(f"{sample_path}: transcript seed 太短，无法解析现行 DST1 header")
-
-if data[:4] != b"DST1":
-    raise SystemExit(f"{sample_path}: transcript magic 非 DST1，拒绝作为现行 DST1 seed")
-
-response_count = data[4]
-reserved_or_version = data[5]
-query_len = struct.unpack_from("<H", data, 6)[0]
-post_check_len = struct.unpack_from("<H", data, 8)[0]
-max_responses = 16
-
-if response_count > max_responses:
-    raise SystemExit(
-        f"{sample_path}: response_count={response_count} 超出上限 {max_responses}"
-    )
-
-offset = 10
-length_table_bytes = response_count * 2
-if len(data) < offset + length_table_bytes:
-    raise SystemExit(f"{sample_path}: transcript seed 不完整，缺少 response length 表")
-
-response_lengths = []
-for _ in range(response_count):
-    response_lengths.append(struct.unpack_from("<H", data, offset)[0])
-    offset += 2
-
-expected_total = offset + query_len + sum(response_lengths) + post_check_len
-actual_total = len(data)
-if (
-    reserved_or_version == 0
-    and query_len > 0
-    and expected_total == actual_total
-):
-    raise SystemExit(0)
-
-if reserved_or_version == 0:
-    raise SystemExit(
-        f"{sample_path}: transcript version=0，布局不符合现行 DST1 两段式格式"
-    )
-
-raise SystemExit(
-    f"{sample_path}: transcript header[5]={reserved_or_version}，布局不符合现行 DST1 两段式格式"
-)
-PY
+	require_file "$DNSLABCTL_BIN"
+	"$DNSLABCTL_BIN" transcript-validate "$sample"
 }
 
 validate_transcript_corpus_dir_or_die() {
@@ -1853,12 +1495,9 @@ start_all() {
 		SYMCC_HIGH_VALUE_MANIFEST="$SYMCC_HIGH_VALUE_MANIFEST"
 	)
 	# Z3 的 random_seed 是 unsigned int；保留 AFL 原值，显式记录 solver 的低 32 位。
-	symcc_random_seed="$(python3 - "$PRODUCER_RANDOM_SEED" <<'PY'
-import sys
-
-print(int(sys.argv[1].lstrip("0") or "0") % 2**32)
-PY
-)"
+	local seed_dec="${PRODUCER_RANDOM_SEED#"${PRODUCER_RANDOM_SEED%%[!0]*}"}"
+	seed_dec="${seed_dec:-0}"
+	symcc_random_seed="$(( 10#$seed_dec & 4294967295 ))"
 	helper_env+=(SYMCC_RANDOM_SEED="$symcc_random_seed")
 	if [ "$FUZZ_PROFILE" != "poison-stateful" ]; then
 		helper_env+=(RESPONSE_PRESERVE="$RESPONSE_PRESERVE")

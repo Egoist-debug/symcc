@@ -14,34 +14,12 @@ resolver_locked_tag() {
 	local lock_file="${RESOLVERS_LOCK_FILE:-$ROOT_DIR/experiments/resolvers.lock.json}"
 	resolver="$(resolver_normalize_name "$1")"
 
-	if [ -x "$dnslabctl_bin" ] && [ -f "$lock_file" ]; then
-		if "$dnslabctl_bin" lock-resolved-tag --lock-file "$lock_file" --resolver "$resolver" 2>/dev/null; then
+	if [ -x "$dnslabctl_bin" ]; then
+		if "$dnslabctl_bin" lock-resolved-tag --lock-file "$lock_file" --resolver "$resolver" --fallback "$fallback" 2>/dev/null; then
 			return 0
 		fi
 	fi
-
-	python3 - "$lock_file" "$resolver" "$fallback" <<'PY'
-import json
-import pathlib
-import sys
-
-lock_file = pathlib.Path(sys.argv[1])
-resolver = sys.argv[2]
-fallback = sys.argv[3]
-if lock_file.is_file():
-    try:
-        payload = json.loads(lock_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        payload = {}
-    for entry in payload.get("resolvers", []):
-        if entry.get("resolver") != resolver:
-            continue
-        tag = (entry.get("resolved_tag") or entry.get("desired_tag") or "").strip()
-        if tag:
-            print(tag)
-            raise SystemExit(0)
-print(fallback)
-PY
+	printf '%s\n' "$fallback"
 }
 
 resolver_src_root() {

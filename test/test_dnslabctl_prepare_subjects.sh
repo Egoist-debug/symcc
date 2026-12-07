@@ -13,20 +13,11 @@ trap cleanup EXIT
 assert_json_array_size() {
 	local path="$1"
 	local expected="$2"
-	python3 - "$path" "$expected" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-expected = int(sys.argv[2])
-if not isinstance(payload, list):
-    raise SystemExit("ASSERT FAIL: 顶层 JSON 不是数组")
-if len(payload) != expected:
-    raise SystemExit(
-        f"ASSERT FAIL: JSON 数组长度 {len(payload)} != {expected}"
-    )
-PY
+	jq -e --argjson n "$expected" '(type == "array") and (length == $n)' "$path" >/dev/null || {
+		printf 'ASSERT FAIL: JSON 数组长度非预期 (%s, expected=%s)\n' "$path" "$expected" >&2
+		cat "$path" >&2
+		exit 1
+	}
 }
 
 assert_json_record() {
@@ -34,29 +25,14 @@ assert_json_record() {
 	local resolver="$2"
 	local expected_tag="$3"
 	local expected_root="$4"
-	python3 - "$path" "$resolver" "$expected_tag" "$expected_root" <<'PY'
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-resolver = sys.argv[2]
-expected_tag = sys.argv[3]
-expected_root = sys.argv[4]
-for record in payload:
-    if record.get("resolver") != resolver:
-        continue
-    if record.get("tag") != expected_tag:
-        raise SystemExit(
-            f"ASSERT FAIL: {resolver}.tag={record.get('tag')!r} != {expected_tag!r}"
-        )
-    if record.get("subject_root") != expected_root:
-        raise SystemExit(
-            f"ASSERT FAIL: {resolver}.subject_root={record.get('subject_root')!r} != {expected_root!r}"
-        )
-    raise SystemExit(0)
-raise SystemExit(f"ASSERT FAIL: 缺少 resolver 记录 {resolver}")
-PY
+	jq -e --arg r "$resolver" --arg t "$expected_tag" --arg root "$expected_root" '
+	  ([.[] | select(.resolver == $r)] | length == 1) and
+	  ([.[] | select(.resolver == $r) | (.tag == $t and .subject_root == $root)] | all)
+	' "$path" >/dev/null || {
+		printf 'ASSERT FAIL: resolver 记录校验失败 (%s)\n' "$resolver" >&2
+		cat "$path" >&2
+		exit 1
+	}
 }
 
 mkdir -p \
