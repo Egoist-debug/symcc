@@ -564,8 +564,21 @@ FormatGeneratorResult FormatAwareGenerator::run() {
 void FormatAwareGenerator::processWorkItem(FormatWorkItem &Item) {
   const bool UseTailFocus = shouldApplyTailFocus();
 
-  // Run SymCC on the current input
-  auto RunResult = Runner_->run(Item.RawBytes);
+  // Run SymCC on the current input (restricting to post-question payload when frozen)
+  std::string SymbolicRanges;
+  bool NoSymbolicInput = false;
+  if (Config_.FreezeDNSHeaderQuestion) {
+    auto QuestionEnd = getQuestionSectionEnd(Item.RawBytes);
+    if (QuestionEnd && *QuestionEnd < Item.RawBytes.size()) {
+      SymbolicRanges = std::to_string(*QuestionEnd) + ":" +
+                       std::to_string(Item.RawBytes.size());
+    } else {
+      // No post-question payload bytes exist: run concretely rather than
+      // falling back to full-input symbolization over frozen header/question.
+      NoSymbolicInput = true;
+    }
+  }
+  auto RunResult = Runner_->run(Item.RawBytes, SymbolicRanges, NoSymbolicInput);
   Stats_.TotalSymCCRuns++;
 
   if (RunResult.Accepted) {
@@ -1572,7 +1585,16 @@ DNSQueryResponseGenerator::exploreResponseVariants(const std::vector<uint8_t> &B
     std::vector<uint8_t> FullPacket = Header;
     FullPacket.insert(FullPacket.end(), Current.begin(), Current.end());
 
-    auto RunResult = Runner_->run(FullPacket);
+    std::string SymbolicRanges;
+    bool NoSymbolicInput = false;
+    if (Header.size() < FullPacket.size()) {
+      SymbolicRanges = std::to_string(Header.size()) + ":" +
+                       std::to_string(FullPacket.size());
+    } else {
+      NoSymbolicInput = true;
+    }
+    auto RunResult =
+        Runner_->run(FullPacket, SymbolicRanges, NoSymbolicInput);
 
     for (const auto &TestCase : RunResult.GeneratedTestCases) {
       if (TestCase.size() <= PreserveBytes) {
@@ -1749,7 +1771,16 @@ HybridDNSGenerator::explorePayload(const std::vector<uint8_t> &Header,
       continue;
     }
 
-    auto RunResult = Runner_->run(FullPacket);
+    std::string SymbolicRanges;
+    bool NoSymbolicInput = false;
+    if (Header.size() < FullPacket.size()) {
+      SymbolicRanges = std::to_string(Header.size()) + ":" +
+                       std::to_string(FullPacket.size());
+    } else {
+      NoSymbolicInput = true;
+    }
+    auto RunResult =
+        Runner_->run(FullPacket, SymbolicRanges, NoSymbolicInput);
 
     for (const auto &TestCase : RunResult.GeneratedTestCases) {
       if (TestCase.size() <= Header.size()) {

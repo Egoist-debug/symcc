@@ -1,7 +1,6 @@
 #include "../include/SymCCRunner.h"
 #include "BinaryFormat.h"
 #include "FormatAwareGenerator.h"
-#include "ThreePhaseGenerator.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -741,60 +740,6 @@ int main(int Argc, char *Argv[]) {
                 << "  Total generated: " << ValidInputs.size() << "\n"
                 << "  Accepted inputs: " << AcceptedInputs.size() << "\n"
                 << "  Generated-only inputs: " << GeneratedOnlyInputs.size() << "\n";
-
-      const auto &RunStats = Runner->getStats();
-      const double AcceptanceRate =
-          RunStats.TotalRuns > 0
-              ? (100.0 * static_cast<double>(RunStats.AcceptedRuns) /
-                 static_cast<double>(RunStats.TotalRuns))
-              : 0.0;
-      std::cerr << "  SymCC runs: " << RunStats.TotalRuns << "\n"
-                << "  Timeout runs: " << RunStats.TimeoutRuns << "\n"
-                << "  SymCC acceptance rate: " << AcceptanceRate << "%\n";
-    } else if (Opts.ThreePhaseMode) {
-      std::cerr << "Using three-phase algorithm (init -> expand -> complete)\n";
-
-      geninput::GeneratorConfig GenCfg;
-      GenCfg.MaxIterations = Opts.MaxIterations;
-      // Phase budget: 10% init, 40% expand, 50% complete (prevents Phase 3 starvation)
-      GenCfg.Phase1MaxIterations = std::max<size_t>(1, Opts.MaxIterations / 10);
-      GenCfg.Phase2MaxIterations = std::max<size_t>(1, Opts.MaxIterations * 4 / 10);
-      GenCfg.MaxInputLength = Opts.MaxLength;
-      GenCfg.OnlyPrintable = Opts.PrintableOnly;
-
-      geninput::ThreePhaseGenerator Generator(GenCfg);
-      Generator.setRunner(Runner);
-
-      if (!Opts.SeedInput.empty()) {
-        std::vector<uint8_t> Seed(Opts.SeedInput.begin(), Opts.SeedInput.end());
-        Generator.addSeed(Seed);
-      } else {
-        Generator.addSeed(Format->createSeed());
-      }
-
-      if (Opts.Verbose) {
-        Generator.setProgressCallback(
-            [](size_t Iter, size_t QueueSize, size_t ValidCount) {
-              std::cerr << "\rIteration: " << Iter << ", Queue: " << QueueSize
-                        << ", Valid: " << ValidCount << std::flush;
-            });
-      }
-
-      ValidInputs = Generator.run();
-      AcceptedInputs = ValidInputs;
-
-      if (Opts.Verbose) {
-        std::cerr << "\n";
-      }
-
-      const auto &Stats = Generator.getStats();
-      std::cerr << "Three-phase generation complete:\n"
-                << "  Phase 1 iterations: " << Stats.Phase1Iterations << "\n"
-                << "  Phase 2 iterations: " << Stats.Phase2Iterations << "\n"
-                << "  Phase 3 iterations: " << Stats.Phase3Iterations << "\n"
-                << "  Stems collected: " << Stats.TotalStemsCollected << "\n"
-                << "  Stem injections: " << Stats.StemInjections << "\n"
-                << "  Valid inputs found: " << ValidInputs.size() << "\n";
 
       const auto &RunStats = Runner->getStats();
       const double AcceptanceRate =

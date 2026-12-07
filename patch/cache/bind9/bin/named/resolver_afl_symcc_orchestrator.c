@@ -450,6 +450,39 @@ use_afl_persistent_driver(void) {
 	       getenv("__AFL_SHM_ID") != NULL || getenv("AFL_CMIN") != NULL;
 }
 
+extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
+	__attribute__((weak));
+extern void _sym_flush_selective_stats(void) __attribute__((weak));
+
+static bool
+shadow_probe_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
+		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
+				 ? 1
+				 : 0;
+	}
+	return cached == 1;
+}
+
+static size_t
+shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
+	size_t sym_count = 0;
+	size_t idx;
+	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
+		return 0;
+	}
+	for (idx = 0; idx < len; idx++) {
+		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
+				     true) != NULL)
+		{
+			sym_count++;
+		}
+	}
+	return sym_count;
+}
+
 static bool
 persistent_debug_enabled(void) {
 	return getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL;
@@ -715,6 +748,9 @@ print_stats_and_exit(
 		orchestrator->oracle_timeouts,
 		counters.received, counters.replied, counters.parse_errors);
 	fflush(NULL);
+	if (_sym_flush_selective_stats != NULL) {
+		_sym_flush_selective_stats();
+	}
 	_exit(0);
 }
 
@@ -1023,6 +1059,18 @@ execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
 		return ISC_R_FAILURE;
 	}
 
+	if (shadow_probe_enabled()) {
+		size_t resp_i;
+		for (resp_i = 0; resp_i < transcript.response_count; resp_i++) {
+			fprintf(stderr,
+				"SHADOW_PROBE hop=orchestrator_response idx=%zu len=%zu sym_bytes=%zu\n",
+				resp_i, transcript.response_lens[resp_i],
+				shadow_probe_count_bytes(
+					transcript.responses[resp_i],
+					transcript.response_lens[resp_i]));
+		}
+	}
+
 	oracle.parse_ok = true;
 
 	named_resolver_afl_symcc_mutator_server_set_responses(
@@ -1192,6 +1240,12 @@ request_injector_thread(void *arg) {
 
 	length = read_request_bytes(orchestrator->config, request,
 				      sizeof(request));
+	if (shadow_probe_enabled() && length > 0) {
+		fprintf(stderr,
+			"SHADOW_PROBE hop=orchestrator_read len=%zd sym_bytes=%zu\n",
+			length,
+			shadow_probe_count_bytes(request, (size_t)length));
+	}
 	if (length > 0 && input_length_supported(request, (size_t)length)) {
 		(void)execute_input_case(orchestrator, request, (size_t)length,
 					 timeout_ms);
@@ -1334,5 +1388,8 @@ named_resolver_afl_symcc_orchestrator_stop(void) {
 	memset(&g_orchestrator, 0, sizeof(g_orchestrator));
 	g_initialized = false;
 	fflush(NULL);
+	if (_sym_flush_selective_stats != NULL) {
+		_sym_flush_selective_stats();
+	}
 	_exit(0);
 }

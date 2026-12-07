@@ -72,11 +72,15 @@ void SymCCRunner::cleanupOutputDir(const std::string &Dir) {
   rmdir(Dir.c_str());
 }
 
-RunResult SymCCRunner::run(const std::vector<uint8_t> &Input) {
+RunResult SymCCRunner::run(const std::vector<uint8_t> &Input,
+                           const std::string &SymbolicRanges,
+                           bool NoSymbolicInput) {
   RunResult Result;
   Stats_.TotalRuns++;
 
   std::string OutputDir = prepareOutputDir();
+  const std::string EffectiveRanges =
+      !SymbolicRanges.empty() ? SymbolicRanges : Config_.SymbolicRanges;
 
   char TmpInput[] = "/tmp/symcc_input_XXXXXX";
   int InputFd = mkstemp(TmpInput);
@@ -99,6 +103,13 @@ RunResult SymCCRunner::run(const std::vector<uint8_t> &Input) {
 
   if (Pid == 0) {
     setenv("SYMCC_OUTPUT_DIR", OutputDir.c_str(), 1);
+    if (NoSymbolicInput) {
+      unsetenv("SYMCC_SYMBOLIC_RANGES");
+      setenv("SYMCC_NO_SYMBOLIC_INPUT", "1", 1);
+    } else if (!EffectiveRanges.empty()) {
+      unsetenv("SYMCC_NO_SYMBOLIC_INPUT");
+      setenv("SYMCC_SYMBOLIC_RANGES", EffectiveRanges.c_str(), 1);
+    }
 
     int NullFd = open("/dev/null", O_WRONLY);
     if (NullFd >= 0) {

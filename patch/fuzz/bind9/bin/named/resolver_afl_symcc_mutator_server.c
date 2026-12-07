@@ -72,6 +72,37 @@ static named_resolver_afl_symcc_mutator_server_t *g_server = NULL;
  */
 extern void symcc_make_symbolic(const void *start, size_t byte_length)
 	__attribute__((weak));
+extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
+	__attribute__((weak));
+
+static bool
+mutator_shadow_probe_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
+		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
+				 ? 1
+				 : 0;
+	}
+	return cached == 1;
+}
+
+static size_t
+mutator_shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
+	size_t sym_count = 0;
+	size_t idx;
+	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
+		return 0;
+	}
+	for (idx = 0; idx < len; idx++) {
+		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
+				     true) != NULL)
+		{
+			sym_count++;
+		}
+	}
+	return sym_count;
+}
 
 static void
 named_resolver_afl_symcc_mark_response_symbolic(const unsigned char *buf,
@@ -534,6 +565,14 @@ named_resolver_afl_symcc_mutator_dispatch_hook(
 	if (response_len < 0) {
 		g_server->parse_errors++;
 		return ISC_R_TIMEDOUT;
+	}
+
+	if (mutator_shadow_probe_enabled()) {
+		fprintf(stderr,
+			"SHADOW_PROBE hop=mutator_response len=%d sym_bytes=%zu\n",
+			response_len,
+			mutator_shadow_probe_count_bytes(
+				response_buf, (size_t)response_len));
 	}
 
 	response->base = response_buf;

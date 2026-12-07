@@ -909,6 +909,118 @@ void testDST1ValidationContract() {
             << std::endl;
 }
 
+void testFreezeDnsPassesSymbolicRanges() {
+  std::cout << "=== Testing FreezeDNSHeaderQuestion SYMCC_SYMBOLIC_RANGES ==="
+            << std::endl;
+
+  const std::string OutDir = createTempDirectory();
+  const std::string CaptureFile = OutDir + "/captured_ranges.txt";
+  char ScriptPath[] = "/tmp/gen_input_ranges_probeXXXXXX";
+  const int Fd = mkstemp(ScriptPath);
+  if (Fd < 0) {
+    std::cerr << "ASSERT FAIL: mkstemp failed\n";
+    std::abort();
+  }
+  close(Fd);
+
+  {
+    std::ofstream Script(ScriptPath);
+    if (!Script.is_open()) {
+      std::cerr << "ASSERT FAIL: failed to open probe script\n";
+      std::abort();
+    }
+    Script << "#!/bin/sh\n";
+    Script << "cat >/dev/null\n";
+    Script << "printf 'R=%s|NO=%s\\n' \"${SYMCC_SYMBOLIC_RANGES:-}\" "
+              "\"${SYMCC_NO_SYMBOLIC_INPUT:-}\" >> \""
+           << CaptureFile << "\"\n";
+    Script << "exit 0\n";
+  }
+  if (chmod(ScriptPath, 0755) != 0) {
+    std::cerr << "ASSERT FAIL: chmod failed\n";
+    std::abort();
+  }
+
+  const auto Query = DNSPacketBuilder::buildQuery("www.example.com", 1);
+  const auto Seed = DNSPacketBuilder::buildResponseFromQuery(
+      Query, {192, 0, 2, 77}, 1, 300);
+  const size_t QuestionEnd = Query.size();
+  if (Seed.size() <= QuestionEnd) {
+    std::cerr << "ASSERT FAIL: Seed size <= QuestionEnd\n";
+    std::abort();
+  }
+
+  // Valid header+question-only DNS response (empty answer/authority/additional).
+  const auto EmptyPayloadSeed = DNSPacketBuilder()
+                                    .setID(0x5555)
+                                    .asResponse()
+                                    .setRecursionDesired(true)
+                                    .setRecursionAvailable(true)
+                                    .addQuestion("www.example.com", 1, 1)
+                                    .build();
+  if (EmptyPayloadSeed.size() != QuestionEnd) {
+    std::cerr << "ASSERT FAIL: EmptyPayloadSeed size mismatch\n";
+    std::abort();
+  }
+
+  RunConfig Cfg;
+  Cfg.ProgramPath = ScriptPath;
+  Cfg.OutputDir = OutDir;
+  Cfg.TimeoutSec = 5;
+  Cfg.UseStdin = true;
+
+  auto Runner = std::make_shared<SymCCRunner>(Cfg);
+  FormatGeneratorConfig GenCfg;
+  GenCfg.MaxIterations = 1;
+  GenCfg.FreezeDNSHeaderQuestion = true;
+  GenCfg.EnableFieldMutation = false;
+
+  auto DnsRespFormat = BinaryFormatFactory::createDNSResponse();
+  FormatAwareGenerator Generator(DnsRespFormat, GenCfg);
+  Generator.setRunner(Runner);
+  Generator.addSeed(Seed);
+  Generator.run();
+
+  FormatAwareGenerator EmptyPayloadGenerator(DnsRespFormat, GenCfg);
+  EmptyPayloadGenerator.setRunner(Runner);
+  EmptyPayloadGenerator.addSeed(EmptyPayloadSeed);
+  EmptyPayloadGenerator.run();
+
+  Runner->run(Seed, "12:20");
+
+  std::ifstream Capture(CaptureFile);
+  std::string FirstCapture;
+  std::string EmptyPayloadCapture;
+  std::string ExplicitCapture;
+  std::getline(Capture, FirstCapture);
+  std::getline(Capture, EmptyPayloadCapture);
+  std::getline(Capture, ExplicitCapture);
+  const std::string ExpectedFirst =
+      "R=" + std::to_string(QuestionEnd) + ":" + std::to_string(Seed.size()) +
+      "|NO=";
+  const std::string ExpectedEmpty = "R=|NO=1";
+  const std::string ExpectedExplicit = "R=12:20|NO=";
+  if (FirstCapture != ExpectedFirst || EmptyPayloadCapture != ExpectedEmpty ||
+      ExplicitCapture != ExpectedExplicit) {
+    std::cerr << "ASSERT FAIL: expected '" << ExpectedFirst << "', '"
+              << ExpectedEmpty << "', '" << ExpectedExplicit << "'; got '"
+              << FirstCapture << "', '" << EmptyPayloadCapture << "', '"
+              << ExplicitCapture
+              << "' (total_runs=" << Runner->getStats().TotalRuns << ")"
+              << std::endl;
+    std::abort();
+  }
+
+  unlink(ScriptPath);
+  std::error_code Ec;
+  std::filesystem::remove_all(OutDir, Ec);
+
+  std::cout << "FreezeDNSHeaderQuestion SYMCC_SYMBOLIC_RANGES PASSED ("
+            << FirstCapture << ", " << EmptyPayloadCapture << ", "
+            << ExplicitCapture << ")" << std::endl
+            << std::endl;
+}
+
 int main() {
   std::cout << "gen_input DNS Format Tests" << std::endl;
   std::cout << "==========================" << std::endl << std::endl;
@@ -923,6 +1035,7 @@ int main() {
   testDST1CoupledQuestionMutations();
   testStatefulGeneratorFairBudget();
   testDST1ValidationContract();
+  testFreezeDnsPassesSymbolicRanges();
   testFormatAwareGeneratorTimeoutStop();
   testDNSParserValidation();
   testInvalidDNSPackets();

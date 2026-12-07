@@ -1,42 +1,40 @@
-
-# Clang tooling
+# Clang tooling & editor caches
 compile_commands.json
 .clangd
 .cache
 
-# Build directories
-*build*
+# Build directories & xmake caches
+build/
+build-*/
+cmake-build-*/
+.xmake/
+.xmake-global/
+.xmake-home/
+
+# Python / linter caches
 .ruff_cache*
+*__pycache__/
+*.pyc
 
-# xmake cache
-.xmake*
+# Local agent / IDE tooling
+AGENTS.md
+.sisyphus/
+.ace-tool/
+.serena/
+.claude/
+.vscode/
+.codex/
+.agents/
 
-# python cache
-*__pycache__*
-
+# Local paper drafts (preserve tracked Trellis task checkpoint)
 *paper*
-
-# 保留本次 Trellis 任务检查点，不改变其他论文产物的忽略规则。
 !docs/trellis/tasks/10-30-symcc-paper-completion/
 !docs/trellis/tasks/10-30-symcc-paper-completion/**
 
-# AGENTS
-AGENTS.md
-.sisyphus
-.ace-tool
-.serena
-.claude
-.vscode
-.codex
-.agents
-
-# named experiment artifacts
+# Local experiment workdirs and fetched subject trees
 named_experiment/work*
-
-# unbound test
 unbound-1.24*
 unbound_experiment/work*
-
-experiments/subjects
-experiments/runs
-experiments/results
+experiments/subjects/
+experiments/runs/
+experiments/results/

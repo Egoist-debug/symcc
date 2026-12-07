@@ -15,7 +15,10 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -53,6 +56,37 @@
 
 extern void named_resolver_afl_symcc_orchestrator_dispatchmgr_ready(
 	dns_dispatchmgr_t *mgr) __attribute__((weak));
+extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
+	__attribute__((weak));
+
+static bool
+dispatch_shadow_probe_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
+		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
+				 ? 1
+				 : 0;
+	}
+	return cached == 1;
+}
+
+static size_t
+dispatch_shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
+	size_t sym_count = 0;
+	size_t idx;
+	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
+		return 0;
+	}
+	for (idx = 0; idx < len; idx++) {
+		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
+				     true) != NULL)
+		{
+			sym_count++;
+		}
+	}
+	return sym_count;
+}
 
 typedef ISC_LIST(dns_dispentry_t) dns_displist_t;
 
@@ -557,6 +591,7 @@ udp_dispatch_response(dns_dispentry_t *resp, isc_result_t eresult,
 	int match, timeout = 0;
 	dispatch_cb_t response = NULL;
 	isc_time_t now;
+	bool from_udpresphook = false;
 
 	REQUIRE(VALID_RESPONSE(resp));
 	REQUIRE(VALID_DISPATCH(resp->disp));
@@ -680,9 +715,22 @@ next:
 	udp_dispatch_getnext(resp, timeout);
 
 done:
+	from_udpresphook =
+		(disp->mgr->udpresphook != NULL &&
+		 source == disp->mgr->udpresphook);
 	UNLOCK(&disp->lock);
 
 	if (response != NULL) {
+		if (from_udpresphook && eresult == ISC_R_SUCCESS &&
+		    region != NULL && region->base != NULL &&
+		    dispatch_shadow_probe_enabled())
+		{
+			fprintf(stderr,
+				"SHADOW_PROBE hop=dispatch_udpresphook len=%u sym_bytes=%zu\n",
+				region->length,
+				dispatch_shadow_probe_count_bytes(
+					region->base, region->length));
+		}
 		dispentry_log(resp, LVL(90), "UDP read callback on %p: %s",
 			      source, isc_result_totext(eresult));
 		response(eresult, region, resp->arg);

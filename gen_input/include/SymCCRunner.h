@@ -13,6 +13,7 @@ struct RunConfig {
   std::string OutputDir;
   unsigned TimeoutSec = 30;
   bool UseStdin = true;
+  std::string SymbolicRanges;
 };
 
 struct RunResult {
@@ -25,7 +26,9 @@ class SymCCRunner {
 public:
   explicit SymCCRunner(RunConfig Config);
 
-  RunResult run(const std::vector<uint8_t> &Input);
+  RunResult run(const std::vector<uint8_t> &Input,
+                const std::string &SymbolicRanges = "",
+                bool NoSymbolicInput = false);
 
   std::set<uint8_t> findValidExtensions(const std::vector<uint8_t> &Prefix,
                                          uint8_t Placeholder);

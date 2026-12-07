@@ -1,5 +1,4 @@
 add_rules("mode.debug", "mode.release")
-add_requires("z3")
 
 target("gen_input")
     set_kind("binary")
@@ -7,20 +6,13 @@ target("gen_input")
     add_files(
         "src/main.cpp",
         "src/SymCCRunner.cpp",
-        "src/ThreePhaseGenerator.cpp",
-        "src/PlaceholderEngine.cpp",
-        "src/ConstraintManager.cpp",
-        "src/SymCCIntegration.cpp",
         "src/BinaryFormat.cpp",
         "src/FormatAwareGenerator.cpp",
-        "src/InputPrefix.cpp",
         "src/DST1Mutator.cpp"
     )
     add_includedirs("include")
     add_includedirs("../runtime/include")
     add_cxxflags("-Wall", "-Wextra", "-Wpedantic", "-fPIC")
-    add_packages("z3")
-    add_links("z3")
     
     if is_mode("debug") then
         add_cxxflags("-g", "-O0")
@@ -35,18 +27,13 @@ target("gen_input_lib")
     set_kind("static")
     set_languages("c++17")
     set_basename("geninput")
-    add_files("src/InputPrefix.cpp")
-    add_files("src/ConstraintManager.cpp")
-    add_files("src/PlaceholderEngine.cpp")
-    add_files("src/ThreePhaseGenerator.cpp")
-    add_files("src/SymCCIntegration.cpp")
+    add_files("src/SymCCRunner.cpp")
     add_files("src/BinaryFormat.cpp")
     add_files("src/FormatAwareGenerator.cpp")
     add_files("src/DST1Mutator.cpp")
     add_includedirs("include")
     add_includedirs("../runtime/include")
     add_cxxflags("-Wall", "-Wextra", "-Wpedantic", "-fPIC")
-    add_packages("z3")
 
 target("afl_dst1_mutator")
     set_kind("shared")
