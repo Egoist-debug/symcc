@@ -581,6 +581,56 @@ afl_ld_library_path() {
 	)
 }
 
+symcc_ld_library_path() {
+	[ -d "${SYMCC_TREE:-}" ] || return 0
+	local dirs=()
+	mapfile -t dirs < <(find "$SYMCC_TREE" -type d -path '*/.libs' 2>/dev/null | sort)
+	[ "${#dirs[@]}" -gt 0 ] || return 0
+	if [ -n "${SYMCC_CC_BIN:-}" ]; then
+		local symcc_rt_dir
+		symcc_rt_dir="$(cd "$(dirname "$SYMCC_CC_BIN")" 2>/dev/null && pwd || dirname "$SYMCC_CC_BIN")"
+		if [ -d "$symcc_rt_dir" ]; then
+			dirs+=("$symcc_rt_dir")
+		fi
+	fi
+	(
+		IFS=:
+		printf '%s' "${dirs[*]}"
+	)
+}
+
+bind9_optional_configure_flags() {
+	local tree="$1"
+	local configure_script="$tree/configure"
+	[ -x "$configure_script" ] || return 0
+	local help_text
+	help_text="$("$configure_script" --help 2>/dev/null || true)"
+	[ -n "$help_text" ] || return 0
+
+	if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists libnghttp2 2>/dev/null; then
+		if grep -q -- '--disable-doh' <<<"$help_text"; then
+			printf '%s\n' '--disable-doh'
+		elif grep -q -- '--without-libnghttp2' <<<"$help_text"; then
+			printf '%s\n' '--without-libnghttp2'
+		fi
+	fi
+
+	if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists jemalloc 2>/dev/null; then
+		if grep -q -- '--without-jemalloc' <<<"$help_text"; then
+			printf '%s\n' '--without-jemalloc'
+		elif grep -q -- '--disable-jemalloc' <<<"$help_text"; then
+			printf '%s\n' '--disable-jemalloc'
+		fi
+	fi
+
+	if ! { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcap 2>/dev/null; } &&
+		[ ! -f /usr/include/sys/capability.h ]; then
+		if grep -q -- '--disable-linux-caps' <<<"$help_text"; then
+			printf '%s\n' '--disable-linux-caps'
+		fi
+	fi
+}
+
 ensure_tree_exists() {
 	local tree="$1"
 	ensure_src_tree_materialized
@@ -894,18 +944,21 @@ build_seed_parsers() {
 
 ensure_bind9_configure_ready() {
 	local tree="$1"
+	local force_autoreconf="${2:-0}"
 	local configure_path="$tree/configure"
 
 	[ -d "$tree" ] || die "缺少目录: $tree"
 
-	if [ -x "$configure_path" ]; then
-		return 0
-	fi
-
-	if [ -f "$configure_path" ]; then
-		chmod +x "$configure_path" 2>/dev/null || true
+	if [ "$force_autoreconf" != "1" ]; then
 		if [ -x "$configure_path" ]; then
 			return 0
+		fi
+
+		if [ -f "$configure_path" ]; then
+			chmod +x "$configure_path" 2>/dev/null || true
+			if [ -x "$configure_path" ]; then
+				return 0
+			fi
 		fi
 	fi
 
@@ -942,7 +995,7 @@ build_afl_named() {
 	sync_patch_tree "$AFL_TREE" "$PATCH_VARIANT"
 	if bind9_named_makefile_needs_autoreconf "$AFL_TREE"; then
 		log "检测到 named Makefile.in 未同步 patch，刷新 autotools 产物: $AFL_TREE"
-		ensure_bind9_configure_ready "$AFL_TREE"
+		ensure_bind9_configure_ready "$AFL_TREE" 1
 		reconfigure=1
 	elif [ ! -x "$AFL_TREE/configure" ]; then
 		ensure_bind9_configure_ready "$AFL_TREE"
@@ -964,6 +1017,8 @@ build_afl_named() {
 		log "配置 AFL named（开启持久模式）"
 		(
 			cd "$AFL_TREE"
+			optional_flags=()
+			mapfile -t optional_flags < <(bind9_optional_configure_flags "$AFL_TREE")
 			make distclean >/dev/null 2>&1 || true
 			CC="$AFL_CC_BIN" \
 			CPPFLAGS= \
@@ -972,7 +1027,8 @@ build_afl_named() {
 				--without-libxml2 \
 				--without-json-c \
 				--without-libidn2 \
-				--without-lmdb
+				--without-lmdb \
+				"${optional_flags[@]}"
 		)
 	fi
 
@@ -996,7 +1052,7 @@ build_symcc_named() {
 	sync_patch_tree "$SYMCC_TREE" "$PATCH_VARIANT"
 	if bind9_named_makefile_needs_autoreconf "$SYMCC_TREE"; then
 		log "检测到 named Makefile.in 未同步 patch，刷新 autotools 产物: $SYMCC_TREE"
-		ensure_bind9_configure_ready "$SYMCC_TREE"
+		ensure_bind9_configure_ready "$SYMCC_TREE" 1
 		reconfigure=1
 	elif [ ! -x "$SYMCC_TREE/configure" ]; then
 		ensure_bind9_configure_ready "$SYMCC_TREE"
@@ -1020,6 +1076,8 @@ build_symcc_named() {
 		log "配置 SymCC named"
 		(
 			cd "$SYMCC_TREE"
+			optional_flags=()
+			mapfile -t optional_flags < <(bind9_optional_configure_flags "$SYMCC_TREE")
 			make distclean >/dev/null 2>&1 || true
 			SYMCC_NO_SYMBOLIC_INPUT=1 \
 			SYMCC_OUTPUT_DIR="$SYMCC_OUTPUT_DIR/build" \
@@ -1030,7 +1088,8 @@ build_symcc_named() {
 				--without-libxml2 \
 				--without-json-c \
 				--without-libidn2 \
-				--without-lmdb
+				--without-lmdb \
+				"${optional_flags[@]}"
 		)
 	fi
 
@@ -1355,9 +1414,9 @@ stop_all() {
 	stop_pidfile "$HELPER_PID" "helper"
 	stop_pidfile "$SECONDARY_PID" "afl-secondary"
 	stop_pidfile "$MASTER_PID" "afl-master"
-	pkill -f "$AFL_TREE/bin/named/.libs/named -g -c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
+	pkill -f "$AFL_TREE/bin/named/.*-c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
 		2>/dev/null || true
-	pkill -f "$SYMCC_TREE/bin/named/named -g -c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
+	pkill -f "$SYMCC_TREE/bin/named/.*-c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
 		2>/dev/null || true
 }
 
@@ -1453,12 +1512,18 @@ start_all() {
 	initialize_execution_identity
 	write_execution_manifest "running" ""
 	ld_path="$(afl_ld_library_path)"
+	local symcc_ld_path
+	symcc_ld_path="$(symcc_ld_library_path)"
 	input_dir="$(active_input_corpus_dir)"
 	local -a named_cpu_args=()
 	if [ -n "${NAMED_CPU_COUNT:-}" ]; then
 		named_cpu_args=(-n "$NAMED_CPU_COUNT")
 	fi
-	helper_target_csv="${AFL_TREE}/bin/named/.libs/named,-g,-c,${NAMED_CONF},-A,resolver-afl-symcc:${MUTATOR_ADDR}"
+	helper_target_csv="${AFL_TREE}/bin/named/.libs/named"
+	if [ -n "${NAMED_CPU_COUNT:-}" ]; then
+		helper_target_csv="${helper_target_csv},-n,${NAMED_CPU_COUNT}"
+	fi
+	helper_target_csv="${helper_target_csv},-g,-c,${NAMED_CONF},-A,resolver-afl-symcc:${MUTATOR_ADDR}"
 	afl_env=(
 		LD_LIBRARY_PATH="$ld_path"
 		AFL_NO_AFFINITY=1
@@ -1494,6 +1559,9 @@ start_all() {
 		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS"
 		SYMCC_HIGH_VALUE_MANIFEST="$SYMCC_HIGH_VALUE_MANIFEST"
 	)
+	if [ -n "$symcc_ld_path" ]; then
+		helper_env+=(SYMCC_TARGET_LD_LIBRARY_PATH="$symcc_ld_path")
+	fi
 	# Z3 的 random_seed 是 unsigned int；保留 AFL 原值，显式记录 solver 的低 32 位。
 	local seed_dec="${PRODUCER_RANDOM_SEED#"${PRODUCER_RANDOM_SEED%%[!0]*}"}"
 	seed_dec="${seed_dec:-0}"
@@ -1533,12 +1601,13 @@ start_all() {
 		"$AFL_TREE/bin/named/.libs/named" "${named_cpu_args[@]}"
 		-g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
 	)
+	local -a symcc_cpu_args=(-n "${SYMCC_NAMED_CPU_COUNT:-${NAMED_CPU_COUNT:-1}}")
 	helper_cmd=(
 		env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE
 		"${helper_env[@]}" "$HELPER_BIN"
 		-o "$HELPER_RUN_ROOT" -n "$HELPER_RUN_NAME" -a master -v "${helper_extra[@]}"
 		-t "$helper_target_csv" -- "$SYMCC_TREE/bin/named/named"
-		-g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
+		"${symcc_cpu_args[@]}" -g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
 	)
 	if [ "$ENABLE_CACHE_DELTA" = "0" ] || [ "$ENABLE_TRIAGE" = "0" ]; then
 		warn "named producer 不执行 cache-delta/triage；这两个开关只影响下游分析，不是生成消融"

@@ -49,6 +49,7 @@ typedef struct named_resolver_afl_symcc_mutator_server {
 	const uint8_t *memory_responses[NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES];
 	size_t memory_response_lens[NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES];
 	size_t memory_response_count;
+	bool memory_response_override;
 } named_resolver_afl_symcc_mutator_server_t;
 
 static named_resolver_afl_symcc_mutator_server_t *g_server = NULL;
@@ -322,7 +323,10 @@ load_response_packet(named_resolver_afl_symcc_mutator_server_t *server,
 	size_t preserve = 0;
 	char path[PATH_MAX];
 
-	if (server != NULL && server->memory_response_count > 0) {
+	if (server != NULL && server->memory_response_override) {
+		if (server->memory_response_count == 0) {
+			return 0;
+		}
 		uint64_t wanted_index =
 			server->tail_pick_count % server->memory_response_count;
 		size_t resp_len = server->memory_response_lens[wanted_index];
@@ -613,6 +617,7 @@ named_resolver_afl_symcc_mutator_server_set_responses(
 	if (g_server == NULL) {
 		return;
 	}
+	g_server->memory_response_override = true;
 	if (responses == NULL || response_lens == NULL || response_count == 0) {
 		g_server->memory_response_count = 0;
 		return;
@@ -631,6 +636,7 @@ void
 named_resolver_afl_symcc_mutator_server_clear_responses(void) {
 	if (g_server != NULL) {
 		g_server->memory_response_count = 0;
+		g_server->memory_response_override = false;
 	}
 }
 

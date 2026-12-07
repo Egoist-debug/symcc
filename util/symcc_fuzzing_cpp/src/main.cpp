@@ -1073,7 +1073,9 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
                                            const AflConfig& afl,
                                            State& state,
                                            const Logger& log,
-                                           bool require_poison_eligible) {
+                                           bool require_poison_eligible,
+                                           bool& copied_to_afl) {
+  copied_to_afl = false;
   // log.debug("Processing test case " + testcase.string());
   if (require_poison_eligible) {
     const auto validation = validate_poison_eligible_file(testcase);
@@ -1096,21 +1098,33 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
   }
 
   if (r.kind == AflShowmapResult::Kind::Success && r.bitmap.has_value()) {
-    const bool interesting = state.current_bitmap.merge(*r.bitmap);
+    AflMap candidate_bitmap = state.current_bitmap;
+    const bool interesting = candidate_bitmap.merge(*r.bitmap);
     if (interesting) {
       // log.debug("Test case provides new coverage!");
       // 复制到 SymCC 队列
+      std::filesystem::path symcc_dst;
       try {
-        copy_testcase(testcase, state.queue, parent);
-      } catch (...) {}
-      
+        symcc_dst = copy_testcase(testcase, state.queue, parent);
+      } catch (const std::exception& e) {
+        log.warn("Failed to copy to SymCC queue: " + std::string(e.what()));
+        return TestcaseResult::Uninteresting;
+      }
+
       // 关键：复制到 AFL 队列让 AFL 继续 fuzz
       const auto src_id = extract_parent_id(parent);
-      try {
-        afl.copy_to_afl_queue(testcase, src_id);
-      } catch (const std::exception& e) {
-        log.warn("Failed to copy to AFL queue: " + std::string(e.what()));
+      std::string copy_err;
+      if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+        log.warn("Failed to copy to AFL queue: " + copy_err);
+        std::error_code remove_ec;
+        std::filesystem::remove(symcc_dst, remove_ec);
+        if (state.queue.next_id > 0) {
+          state.queue.next_id -= 1;
+        }
+        return TestcaseResult::Uninteresting;
       }
+      state.current_bitmap = std::move(candidate_bitmap);
+      copied_to_afl = true;
       return TestcaseResult::New;
     }
     return TestcaseResult::Uninteresting;
@@ -1124,11 +1138,15 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
   log.info("Test case " + testcase.string() + " crashes afl-showmap; archiving");
   try {
     copy_testcase(testcase, state.crashes, parent);
-    // 崩溃用例也放入 AFL 队列
-    const auto src_id = extract_parent_id(parent);
-    afl.copy_to_afl_queue(testcase, src_id);
   } catch (const std::exception& e) {
     log.warn("Failed to archive crash: " + std::string(e.what()));
+  }
+  const auto src_id = extract_parent_id(parent);
+  std::string copy_err;
+  if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+    log.warn("Failed to copy crash to AFL queue: " + copy_err);
+  } else {
+    copied_to_afl = true;
   }
   return TestcaseResult::Crash;
 }
@@ -1174,15 +1192,15 @@ static void test_input(const SymCCInput& input,
   sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log);
 
   for (const auto& new_test : res.test_cases) {
+    bool copied_to_afl = false;
     const auto tr = process_new_testcase(new_test, input.request_sample, tmp_dir,
                                          input.response_tail_sample, afl, state, log,
-                                         require_poison_eligible);
+                                         require_poison_eligible, copied_to_afl);
     num_total += 1;
     if (tr == TestcaseResult::New) {
       num_new_coverage += 1;
-      num_interesting += 1;
     }
-    if (tr == TestcaseResult::Crash) {
+    if (copied_to_afl) {
       num_interesting += 1;
     }
   }
@@ -1192,7 +1210,9 @@ static void test_input(const SymCCInput& input,
     log.info("The target process was killed (probably timeout/OOM); archiving to " + state.hangs.path.string());
     try {
       copy_testcase(input.request_sample, state.hangs, input.request_sample);
-    } catch (...) {}
+    } catch (const std::exception& e) {
+      log.warn("Failed to archive hang: " + std::string(e.what()));
+    }
   }
   record_processed_testcase(state, input.request_sample, consumed_semantic_tier,
                             consumed_retry_budget);

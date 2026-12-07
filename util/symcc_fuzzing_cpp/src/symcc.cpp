@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -111,6 +112,10 @@ SymCCResult SymCC::run(const SymCCInput& input,
   argv.insert(argv.end(), command.begin(), command.end());
 
   std::map<std::string, std::string> env;
+  if (const char* target_ld_path = std::getenv("SYMCC_TARGET_LD_LIBRARY_PATH");
+      target_ld_path != nullptr && *target_ld_path != '\0') {
+    env["LD_LIBRARY_PATH"] = target_ld_path;
+  }
   env["SYMCC_ENABLE_LINEARIZATION"] = "1";
   env["SYMCC_AFL_COVERAGE_MAP"] = bitmap_file.string();
   env["SYMCC_OUTPUT_DIR"] = output_dir.string();

@@ -18,9 +18,9 @@ struct TestcaseDir {
 };
 
 // Copy testcase into target_dir using name derived from parent.
-void copy_testcase(const std::filesystem::path& testcase,
-                   TestcaseDir& target_dir,
-                   const std::filesystem::path& parent);
+std::filesystem::path copy_testcase(const std::filesystem::path& testcase,
+                                    TestcaseDir& target_dir,
+                                    const std::filesystem::path& parent);
 
 // Score function: higher is better.
 struct TestcaseScore {

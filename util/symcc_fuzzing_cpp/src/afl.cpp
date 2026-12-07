@@ -332,23 +332,27 @@ AflShowmapResult AflConfig::run_showmap(
   throw std::runtime_error("Unexpected return code from afl-showmap: " + std::to_string(pr.exit_code));
 }
 
-void AflConfig::copy_to_afl_queue(const std::filesystem::path& testcase,
-                                  const std::string& src_id) const {
+bool AflConfig::copy_to_afl_queue(const std::filesystem::path& testcase,
+                                  const std::string& src_id,
+                                  std::string* error_out) const {
   // 生成唯一文件名，放入 AFL 队列
   // 格式: id:NNNNNN,src:XXXXXX,symcc
   static std::atomic<std::uint64_t> counter{0};
-  
+
   std::ostringstream name;
   name << "id:" << std::setw(6) << std::setfill('0') << counter.fetch_add(1);
   name << ",src:" << src_id << ",symcc";
-  
+
   auto dst = queue_dir / name.str();
   std::error_code ec;
   std::filesystem::copy_file(testcase, dst, std::filesystem::copy_options::overwrite_existing, ec);
   if (ec) {
-    // 非致命错误，只记录日志
-    // throw std::runtime_error("Failed to copy to AFL queue: " + ec.message());
+    if (error_out != nullptr) {
+      *error_out = dst.string() + ": " + ec.message();
+    }
+    return false;
   }
+  return true;
 }
 
 }  // namespace symcc_fuzzing

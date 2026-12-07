@@ -39,9 +39,9 @@ static std::string filename(const std::filesystem::path& p) {
   return p.filename().string();
 }
 
-void copy_testcase(const std::filesystem::path& testcase,
-                   TestcaseDir& target_dir,
-                   const std::filesystem::path& parent) {
+std::filesystem::path copy_testcase(const std::filesystem::path& testcase,
+                                    TestcaseDir& target_dir,
+                                    const std::filesystem::path& parent) {
   const auto orig_name = filename(parent);
   if (orig_name.rfind("id:", 0) != 0 || orig_name.size() < 9) {
     throw std::runtime_error("Parent testcase name does not start with id: " + orig_name);
@@ -60,6 +60,7 @@ void copy_testcase(const std::filesystem::path& testcase,
     throw std::runtime_error("Failed to copy testcase to " + dst.string() + ": " + ec.message());
   }
   target_dir.next_id += 1;
+  return dst;
 }
 
 TestcaseScore score_testcase(const std::filesystem::path& p, int semantic_tier) {

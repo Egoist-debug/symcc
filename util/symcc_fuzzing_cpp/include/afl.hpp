@@ -71,9 +71,10 @@ struct AflConfig {
                               const std::optional<std::filesystem::path>& response_tail_sample =
                                   std::nullopt) const;
   
-  // 将新测试用例复制到 AFL 队列中，让 AFL 也能使用
-  void copy_to_afl_queue(const std::filesystem::path& testcase, 
-                         const std::string& src_id) const;
+  // 将新测试用例复制到 AFL 队列中，让 AFL 也能使用；失败时返回 false 并填充 error_out
+  bool copy_to_afl_queue(const std::filesystem::path& testcase,
+                         const std::string& src_id,
+                         std::string* error_out = nullptr) const;
 };
 
 }  // namespace symcc_fuzzing

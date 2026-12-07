@@ -484,17 +484,6 @@ wait_until_named_running(void) {
 #endif /* ifdef ENABLE_AFL */
 }
 
-static void
-restore_env_var(const char *name, char *value) {
-	if (value != NULL) {
-		setenv(name, value, 1);
-		free(value);
-		return;
-	}
-
-	unsetenv(name);
-}
-
 static uint16_t
 read_u16le(const uint8_t *data) {
 	return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
@@ -594,115 +583,6 @@ parse_transcript_input(const uint8_t *input, size_t input_len,
 	}
 
 	return true;
-}
-
-static bool
-write_file_bytes(const char *path, const uint8_t *data, size_t data_len) {
-	int fd;
-	ssize_t written;
-
-	if (path == NULL || data == NULL || data_len == 0) {
-		return false;
-	}
-
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		return false;
-	}
-
-	written = write(fd, data, data_len);
-	close(fd);
-	return written == (ssize_t)data_len;
-}
-
-static bool
-materialize_transcript_responses(
-	const named_resolver_afl_symcc_transcript_t *transcript, char *dir_path,
-	size_t dir_path_size) {
-	const char *tmp_root = getenv("TMPDIR");
-	size_t index;
-	size_t created = 0;
-
-	if (transcript == NULL || dir_path == NULL || dir_path_size == 0) {
-		return false;
-	}
-
-	if (transcript->response_count == 0) {
-		dir_path[0] = '\0';
-		return true;
-	}
-
-	if (tmp_root == NULL || *tmp_root == '\0') {
-		tmp_root = "/tmp";
-	}
-
-	if (snprintf(dir_path, dir_path_size,
-		     "%s/named-resolver-afl-symcc-XXXXXX", tmp_root) >=
-	    (int)dir_path_size)
-	{
-		return false;
-	}
-
-	if (mkdtemp(dir_path) == NULL) {
-		return false;
-	}
-
-	for (index = 0; index < transcript->response_count; index++) {
-		char file_path[PATH_MAX];
-
-		if (snprintf(file_path, sizeof(file_path), "%s/resp-%04zu.bin",
-			     dir_path, index) >= (int)sizeof(file_path))
-		{
-			break;
-		}
-		if (!write_file_bytes(file_path, transcript->responses[index],
-				      transcript->response_lens[index]))
-		{
-			break;
-		}
-		created++;
-	}
-
-	if (created == transcript->response_count) {
-		return true;
-	}
-
-	while (created > 0) {
-		char file_path[PATH_MAX];
-
-		created--;
-		if (snprintf(file_path, sizeof(file_path), "%s/resp-%04zu.bin",
-			     dir_path, created) >= (int)sizeof(file_path))
-		{
-			continue;
-		}
-		(void)unlink(file_path);
-	}
-	(void)rmdir(dir_path);
-	dir_path[0] = '\0';
-	return false;
-}
-
-static void
-cleanup_transcript_responses(const char *dir_path, size_t response_count) {
-	size_t index;
-
-	if (dir_path == NULL || *dir_path == '\0') {
-		return;
-	}
-
-	for (index = 0; index < response_count; index++) {
-		char file_path[PATH_MAX];
-
-		if (snprintf(file_path, sizeof(file_path), "%s/resp-%04zu.bin",
-			     dir_path, index) >= (int)sizeof(file_path))
-		{
-			continue;
-		}
-		(void)unlink(file_path);
-	}
-
-	(void)rmdir(dir_path);
 }
 
 static void
@@ -1136,12 +1016,6 @@ execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
 	named_resolver_afl_symcc_mutator_counters_t counters_after_first;
 	named_resolver_afl_symcc_mutator_counters_t counters_after_second;
 	isc_result_t result = ISC_R_FAILURE;
-	char response_dir[PATH_MAX];
-	char *saved_tail = NULL;
-	char *saved_tail_dir = NULL;
-	const char *tail_env = getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL");
-	const char *tail_dir_env =
-		getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR");
 
 	if (!parse_transcript_input(input, input_len, &transcript)) {
 		orchestrator->transcript_parse_errors++;
@@ -1150,34 +1024,10 @@ execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
 	}
 
 	oracle.parse_ok = true;
-	response_dir[0] = '\0';
 
-	if (tail_env != NULL) {
-		saved_tail = strdup(tail_env);
-	}
-	if (tail_dir_env != NULL) {
-		saved_tail_dir = strdup(tail_dir_env);
-	}
-
-	if (!materialize_transcript_responses(&transcript, response_dir,
-					      sizeof(response_dir)))
-	{
-		orchestrator->send_failures++;
-		restore_env_var("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL",
-				saved_tail);
-		restore_env_var("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR",
-				saved_tail_dir);
-		return ISC_R_FAILURE;
-	}
-
-	unsetenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL");
-	if (transcript.response_count > 0) {
-		setenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR", response_dir,
-		       1);
-	} else {
-		unsetenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR");
-	}
-
+	named_resolver_afl_symcc_mutator_server_set_responses(
+		transcript.responses, transcript.response_lens,
+		transcript.response_count);
 	named_resolver_afl_symcc_mutator_server_reset_response_sequence();
 	named_resolver_afl_symcc_mutator_server_get_counters(&counters_before);
 
@@ -1225,11 +1075,8 @@ execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
 	}
 
 done:
+	named_resolver_afl_symcc_mutator_server_clear_responses();
 	update_transcript_oracle(orchestrator, &oracle);
-	restore_env_var("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL", saved_tail);
-	restore_env_var("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR",
-			saved_tail_dir);
-	cleanup_transcript_responses(response_dir, transcript.response_count);
 	return result;
 }
 
