@@ -61,6 +61,14 @@ environment variables.
   handler will be called instead of the default handler each time the backend
   generates a new input.
 
+  With selective symbolization on a stdin stream, solving and delivery wait
+  until EOF so files and callbacks receive complete inputs. Invalid DST1 input
+  discards pending branches and clears its symbolic shadow. At normal exit (or
+  the pre-_exit selective flush hook), remaining bytes in a closed stdin pipe
+  are collected without waiting for an open writer. A stream that never reaches
+  EOF does not publish partial candidates. Preloaded regular files and default
+  full-input symbolization retain immediate delivery.
+
 - SYMCC_INPUT_FILE (default empty): When empty, SymCC treats data read from
   standard input as symbolic; when set to a file name, any data read from that
   file is considered symbolic. Ignored if SYMCC_NO_SYMBOLIC_INPUT is set to 1.

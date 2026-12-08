@@ -22,6 +22,20 @@ CLOSURE_SOLVER_TIMEOUT_MS="${CLOSURE_SOLVER_TIMEOUT_MS:-500}"
 CLOSURE_STAGE6_MODE="${CLOSURE_STAGE6_MODE:-dst1_response_sections}"
 CLOSURE_STAGE6_WAIT_SEC="${CLOSURE_STAGE6_WAIT_SEC:-120}"
 CLOSURE_REPORT_OUT="${CLOSURE_REPORT_OUT:-}"
+ONLY_ORACLE_FAIL_CLOSED_TEST=0
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--test-oracle-fail-closed)
+			ONLY_ORACLE_FAIL_CLOSED_TEST=1
+			shift
+			;;
+		*)
+			printf 'ERROR: unknown argument: %s\n' "$1" >&2
+			exit 2
+			;;
+	esac
+done
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/symcc-bind9-closure.XXXXXX")"
 BG_PIDS=()
@@ -79,22 +93,69 @@ fi
 
 extract_oracle_json() {
 	local err_file="$1"
-	local parse_ok=0 fetch_started=0 resp_acc=0 second_hit=0 cache_created=0 timeouts=0 replied=0
-	parse_ok="$(grep -oE 'Oracle parse_ok: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	fetch_started="$(grep -oE 'Oracle resolver_fetch_started: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	resp_acc="$(grep -oE 'Oracle response_accepted: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	second_hit="$(grep -oE 'Oracle second_query_hit: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	cache_created="$(grep -oE 'Oracle cache_entry_created: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	timeouts="$(grep -oE 'Oracle timeout: [0-9]+' "$err_file" | awk '{print $3}' | tail -n 1 || true)"
-	replied="$(grep -oE 'Replied: [0-9]+' "$err_file" | awk '{print $2}' | tail -n 1 || true)"
+	if [ ! -f "$err_file" ]; then
+		printf 'ERROR: missing Oracle stderr log %s\n' "$err_file" >&2
+		return 1
+	fi
+	local stats_tsv
+	if ! stats_tsv="$(awk '
+		index($0, "[resolver-afl-symcc] Statistics:") > 0 {
+			in_block = 1
+			has_block = 1
+			for (k in vals) delete vals[k]
+			next
+		}
+		in_block {
+			line = $0
+			if (line ~ /^[[:space:]]+[A-Za-z0-9_ ]+:[[:space:]]+[0-9]+[[:space:]]*$/) {
+				sub(/^[[:space:]]+/, "", line)
+				sub(/[[:space:]]+$/, "", line)
+				sep = index(line, ":")
+				key = substr(line, 1, sep - 1)
+				val = substr(line, sep + 1)
+				sub(/^[[:space:]]+/, "", val)
+				vals[key] = val
+			} else if (line !~ /^[[:space:]]*$/) {
+				in_block = 0
+			}
+		}
+		END {
+			if (!has_block) {
+				exit 2
+			}
+			n = split("Requests sent|Replies received|Reply timeouts|Send failures|Transcript cases|Transcript parse errors|Oracle parse_ok|Oracle resolver_fetch_started|Oracle response_accepted|Oracle second_query_hit|Oracle cache_entry_created|Oracle timeout|Received|Replied|Parse errors", keys, "|")
+			for (i = 1; i <= n; i++) {
+				k = keys[i]
+				if (!(k in vals) || vals[k] !~ /^[0-9]+$/) {
+					exit 3
+				}
+			}
+			if ((vals["Requests sent"] + vals["Transcript cases"] + vals["Transcript parse errors"]) < 1) {
+				exit 4
+			}
+			printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				vals["Oracle parse_ok"],
+				vals["Oracle resolver_fetch_started"],
+				vals["Oracle response_accepted"],
+				vals["Oracle second_query_hit"],
+				vals["Oracle cache_entry_created"],
+				vals["Oracle timeout"],
+				vals["Replied"]
+		}
+	' "$err_file")"; then
+		printf 'ERROR: missing or incomplete [resolver-afl-symcc] Oracle statistics in %s\n' "$err_file" >&2
+		return 1
+	fi
+	local parse_ok fetch_started resp_acc second_hit cache_created timeouts replied
+	IFS=$'\t' read -r parse_ok fetch_started resp_acc second_hit cache_created timeouts replied <<<"$stats_tsv"
 	jq -cn \
-		--argjson parse_ok "${parse_ok:-0}" \
-		--argjson fetch_started "${fetch_started:-0}" \
-		--argjson response_accepted "${resp_acc:-0}" \
-		--argjson second_query_hit "${second_hit:-0}" \
-		--argjson cache_entry_created "${cache_created:-0}" \
-		--argjson timeout "${timeouts:-0}" \
-		--argjson replied "${replied:-0}" \
+		--argjson parse_ok "$parse_ok" \
+		--argjson fetch_started "$fetch_started" \
+		--argjson response_accepted "$resp_acc" \
+		--argjson second_query_hit "$second_hit" \
+		--argjson cache_entry_created "$cache_created" \
+		--argjson timeout "$timeouts" \
+		--argjson replied "$replied" \
 		'{
 			parse_ok: $parse_ok,
 			resolver_fetch_started: $fetch_started,
@@ -121,11 +182,15 @@ now_ms() {
 }
 
 PORT_CURSOR="$CLOSURE_PORT_BASE"
-next_port_pair() {
-	local pm="$PORT_CURSOR"
-	local pt=$((PORT_CURSOR + 1))
+alloc_port_pair() {
+	if [ "$PORT_CURSOR" -ge 65000 ]; then
+		PORT_CURSOR="$CLOSURE_PORT_BASE"
+	fi
+	local _alloc_pm="$PORT_CURSOR"
+	local _alloc_pt=$((PORT_CURSOR + 1))
 	PORT_CURSOR=$((PORT_CURSOR + 2))
-	printf '%s %s\n' "$pm" "$pt"
+	printf -v "$1" '%s' "$_alloc_pm"
+	printf -v "$2" '%s' "$_alloc_pt"
 }
 
 # Identical afl-showmap -e -C -q -i execution mode for baseline AND candidates.
@@ -135,20 +200,23 @@ run_showmap_corpus_once() {
 	local out_edges="$3"
 	mkdir -p "$work_dir"
 	local pm pt
-	read -r pm pt < <(next_port_pair)
+	alloc_port_pair pm pt
 	render_named_conf "$work_dir/run" "$pt" "$pm" "$work_dir/named.conf"
+	local rc=0
 	env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$AFL_LD" \
 		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$pt" \
 		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=2000 \
 		timeout -k 3 45 "$AFL_SHOWMAP_BIN" -e -C -q -m none -t 5000 \
 		-i "$corpus_dir" -o "$work_dir/showmap.txt" -- \
 		"$NAMED_AFL" -n 1 -g -c "$work_dir/named.conf" -A "resolver-afl-symcc:127.0.0.1:$pm" \
-		>"$work_dir/out" 2>"$work_dir/err" || true
-	if [ -f "$work_dir/showmap.txt" ]; then
-		cut -d: -f1 "$work_dir/showmap.txt" | sort -u >"$out_edges"
-	else
-		: >"$out_edges"
+		>"$work_dir/out" 2>"$work_dir/err" || rc=$?
+	if [ "$rc" -ne 0 ] || [ ! -s "$work_dir/showmap.txt" ]; then
+		printf 'ERROR: afl-showmap replay failed (rc=%d, corpus=%s, listen=127.0.0.1:%s, mutator=127.0.0.1:%s)\n' \
+			"$rc" "$corpus_dir" "$pt" "$pm" >&2
+		tail -n 20 "$work_dir/err" >&2 || true
+		return 1
 	fi
+	cut -d: -f1 "$work_dir/showmap.txt" | sort -u >"$out_edges"
 }
 
 # Baseline union across 5 repeated -e -C -i runs of 4x identical seed copies
@@ -191,19 +259,172 @@ measure_candidate_stable_edges() {
 run_single_oracle() {
 	local input_file="$1"
 	local work_dir="$2"
+	local pm="${3:-}"
+	local pt="${4:-}"
 	rm -rf "$work_dir"
 	mkdir -p "$work_dir"
-	local pm pt
-	read -r pm pt < <(next_port_pair)
+	if [ -z "$pm" ] || [ -z "$pt" ]; then
+		alloc_port_pair pm pt
+	fi
 	render_named_conf "$work_dir/run" "$pt" "$pm" "$work_dir/named.conf"
+	local rc=0
 	env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$AFL_LD" \
 		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$pt" \
 		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=1000 \
 		NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS=1 \
 		timeout -k 3 10 "$NAMED_AFL" -n 1 -g -c "$work_dir/named.conf" -A "resolver-afl-symcc:127.0.0.1:$pm" \
-		<"$input_file" >"$work_dir/out" 2>"$work_dir/err" || true
+		<"$input_file" >"$work_dir/out" 2>"$work_dir/err" || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		printf 'ERROR: Oracle replay failed (rc=%d, input=%s, listen=127.0.0.1:%s, mutator=127.0.0.1:%s)\n' \
+			"$rc" "$input_file" "$pt" "$pm" >&2
+		tail -n 20 "$work_dir/err" >&2 || true
+		return "$rc"
+	fi
 	extract_oracle_json "$work_dir/err"
 }
+
+verify_oracle_fail_closed() {
+	local sample_seed
+	sample_seed="$(awk -F'\t' 'NR==1{print $2}' "$SEED_LIST_TSV")"
+	local neg_dir="$WORKDIR/oracle_fail_closed_check"
+	mkdir -p "$neg_dir"
+
+	# 1. Missing/empty/incomplete/zero-case Oracle stderr must fail closed.
+	: >"$neg_dir/empty.err"
+	if out="$(extract_oracle_json "$neg_dir/empty.err" 2>/dev/null)" || [ -n "$out" ]; then
+		printf 'ASSERT FAIL: extract_oracle_json accepted empty stderr (out=%s)\n' "$out" >&2
+		return 1
+	fi
+
+	cat >"$neg_dir/incomplete.err" <<'EOF'
+[resolver-afl-symcc] Statistics:
+  Requests sent: 1
+  Oracle parse_ok: 1
+EOF
+	if out="$(extract_oracle_json "$neg_dir/incomplete.err" 2>/dev/null)" || [ -n "$out" ]; then
+		printf 'ASSERT FAIL: extract_oracle_json accepted incomplete stats (out=%s)\n' "$out" >&2
+		return 1
+	fi
+
+	cat >"$neg_dir/zero_cases.err" <<'EOF'
+[resolver-afl-symcc] Statistics:
+  Requests sent: 0
+  Replies received: 0
+  Reply timeouts: 0
+  Send failures: 0
+  Transcript cases: 0
+  Transcript parse errors: 0
+  Oracle parse_ok: 0
+  Oracle resolver_fetch_started: 0
+  Oracle response_accepted: 0
+  Oracle second_query_hit: 0
+  Oracle cache_entry_created: 0
+  Oracle timeout: 0
+  Received: 0
+  Replied: 0
+  Parse errors: 0
+EOF
+	if out="$(extract_oracle_json "$neg_dir/zero_cases.err" 2>/dev/null)" || [ -n "$out" ]; then
+		printf 'ASSERT FAIL: extract_oracle_json accepted zero-executed-case stats (out=%s)\n' "$out" >&2
+		return 1
+	fi
+
+	# 2. Occupying the listen port triggers BIND9 startup failure; run_single_oracle
+	# must exit non-zero with empty stdout instead of emitting all-zero JSON.
+	cat >"$neg_dir/port_holder.c" <<'EOF'
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop = 0;
+static void on_sig(int sig) { (void)sig; g_stop = 1; }
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	int port = atoi(argv[1]);
+	signal(SIGTERM, on_sig);
+	signal(SIGINT, on_sig);
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int su = socket(AF_INET, SOCK_DGRAM, 0);
+	int st = socket(AF_INET, SOCK_STREAM, 0);
+	if (su < 0 || st < 0) return 3;
+	if (bind(su, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 4;
+	if (bind(st, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 5;
+	if (listen(st, 1) != 0) return 6;
+	puts("BOUND");
+	fflush(stdout);
+	while (!g_stop) {
+		pause();
+	}
+	close(su);
+	close(st);
+	return 0;
+}
+EOF
+	"$CLANG_BIN" -O2 -Wall -Wextra "$neg_dir/port_holder.c" -o "$neg_dir/port_holder"
+
+	local busy_pm busy_pt
+	alloc_port_pair busy_pm busy_pt
+	"$neg_dir/port_holder" "$busy_pt" >"$neg_dir/holder.out" 2>"$neg_dir/holder.err" &
+	local holder_pid=$!
+	BG_PIDS+=("$holder_pid")
+
+	local bound_ok=0
+	for _ in $(seq 1 40); do
+		if grep -qx 'BOUND' "$neg_dir/holder.out" 2>/dev/null; then
+			bound_ok=1
+			break
+		fi
+		sleep 0.05
+	done
+	if [ "$bound_ok" -ne 1 ]; then
+		kill -TERM "$holder_pid" 2>/dev/null || true
+		wait "$holder_pid" 2>/dev/null || true
+		printf 'ERROR: port_holder failed to bind 127.0.0.1:%s\n' "$busy_pt" >&2
+		return 1
+	fi
+
+	local busy_out=""
+	local busy_rc=0
+	busy_out="$(run_single_oracle "$sample_seed" "$neg_dir/busy_run" "$busy_pm" "$busy_pt" 2>"$neg_dir/busy_run.log")" || busy_rc=$?
+	kill -TERM "$holder_pid" 2>/dev/null || true
+	wait "$holder_pid" 2>/dev/null || true
+
+	if [ "$busy_rc" -eq 0 ] || [ -n "$busy_out" ]; then
+		printf 'ASSERT FAIL: occupied listen port did not fail closed (rc=%d, out=%s)\n' "$busy_rc" "$busy_out" >&2
+		cat "$neg_dir/busy_run.log" >&2 || true
+		return 1
+	fi
+
+	# 3. Normal valid replay on free ports must succeed with non-empty JSON.
+	local ok_pm ok_pt ok_out=""
+	alloc_port_pair ok_pm ok_pt
+	if ! ok_out="$(run_single_oracle "$sample_seed" "$neg_dir/ok_run" "$ok_pm" "$ok_pt")" || [ -z "$ok_out" ]; then
+		printf 'ASSERT FAIL: valid Oracle replay failed during self-check\n' >&2
+		return 1
+	fi
+	jq -e '.parse_ok >= 1' <<<"$ok_out" >/dev/null || {
+		printf 'ASSERT FAIL: unexpected valid Oracle JSON: %s\n' "$ok_out" >&2
+		return 1
+	}
+	printf '[PASS] Oracle fail-closed guard verified (rejects startup failure & incomplete stats)\n'
+}
+
+verify_oracle_fail_closed
+if [ "$ONLY_ORACLE_FAIL_CLOSED_TEST" -eq 1 ]; then
+	exit 0
+fi
 
 RESULTS_JSON="$WORKDIR/closure_runs.json"
 printf '[]\n' >"$RESULTS_JSON"
@@ -240,7 +461,11 @@ while IFS=$'\t' read -r seed_class seed_path seed_bytes; do
 		exit 1
 	fi
 
-	base_oracle_json="$(run_single_oracle "$seed_path" "$base_dir/oracle")"
+	alloc_port_pair base_or_pm base_or_pt
+	if ! base_oracle_json="$(run_single_oracle "$seed_path" "$base_dir/oracle" "$base_or_pm" "$base_or_pt")"; then
+		printf 'ERROR: baseline Oracle replay failed for %s (%s)\n' "$seed_class" "$seed_path" >&2
+		exit 1
+	fi
 
 	CLASS_SEED_PATH["$seed_class"]="$seed_path"
 	CLASS_SEED_SHA["$seed_class"]="$seed_sha"
@@ -251,7 +476,7 @@ while IFS=$'\t' read -r seed_class seed_path seed_bytes; do
 	for sel_mode in dst1_response_rdata dst1_response_sections; do
 		run_dir="$WORKDIR/runs/${seed_base}_${sel_mode}"
 		mkdir -p "$run_dir/symout" "$run_dir/valid"
-		read -r sym_pm sym_pt < <(next_port_pair)
+		alloc_port_pair sym_pm sym_pt
 		render_named_conf "$run_dir/run" "$sym_pt" "$sym_pm" "$run_dir/named.conf"
 
 		t0_ms="$(now_ms)"
@@ -323,7 +548,11 @@ while IFS=$'\t' read -r seed_class seed_path seed_bytes; do
 				[ -f "$vc" ] || continue
 				check_idx=$((check_idx + 1))
 				[ "$check_idx" -le 3 ] || break
-				cand_oracle="$(run_single_oracle "$vc" "$run_dir/orun")"
+				alloc_port_pair cand_or_pm cand_or_pt
+				if ! cand_oracle="$(run_single_oracle "$vc" "$run_dir/orun" "$cand_or_pm" "$cand_or_pt")"; then
+					printf 'ERROR: candidate Oracle replay failed for %s (%s)\n' "$seed_class" "$vc" >&2
+					exit 1
+				fi
 				if [ "$cand_oracle" != "$base_oracle_json" ]; then
 					oracle_delta=1
 					sample_cand_sha="$(sha256sum "$vc" | awk '{print $1}')"
@@ -399,9 +628,9 @@ STAGE6_IN="$STAGE6_DIR/in"
 mkdir -p "$STAGE6_IN" "$STAGE6_AFL_OUT"
 cp "$SEEDS_DIR"/*.dst1 "$STAGE6_IN/"
 
-read -r s6_afl_pm s6_afl_pt < <(next_port_pair)
+alloc_port_pair s6_afl_pm s6_afl_pt
 render_named_conf "$STAGE6_DIR/afl_run" "$s6_afl_pt" "$s6_afl_pm" "$STAGE6_DIR/named_afl.conf"
-read -r s6_sym_pm s6_sym_pt < <(next_port_pair)
+alloc_port_pair s6_sym_pm s6_sym_pt
 render_named_conf "$STAGE6_DIR/sym_run" "$s6_sym_pt" "$s6_sym_pm" "$STAGE6_DIR/named_sym.conf"
 
 env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$AFL_LD" \
@@ -545,7 +774,7 @@ STAGE7_OUT="$STAGE7_DIR/afl_out"
 mkdir -p "$STAGE7_IN" "$STAGE7_OUT"
 cp "$SEEDS_DIR"/*.dst1 "$STAGE7_IN/"
 
-read -r s7_pm s7_pt < <(next_port_pair)
+alloc_port_pair s7_pm s7_pt
 render_named_conf "$STAGE7_DIR/run" "$s7_pt" "$s7_pm" "$STAGE7_DIR/named.conf"
 
 env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$AFL_LD" \
@@ -604,7 +833,11 @@ while IFS= read -r imp_file; do
 		cp "$imp_file" "$ceval_dir/corpus/copy_04.dst1"
 		measure_candidate_stable_edges "$ceval_dir/corpus" "$ceval_dir/showmap" "$ceval_dir/inter.sorted"
 		stable_new_edges="$(comm -13 "${CLASS_BASE_EDGES_FILE[$seed_class]}" "$ceval_dir/inter.sorted" | wc -l)"
-		cand_oracle="$(run_single_oracle "$imp_file" "$ceval_dir/oracle")"
+		alloc_port_pair s7_or_pm s7_or_pt
+		if ! cand_oracle="$(run_single_oracle "$imp_file" "$ceval_dir/oracle" "$s7_or_pm" "$s7_or_pt")"; then
+			printf 'ERROR: Stage 7 C3 candidate Oracle replay failed for %s (%s)\n' "$seed_class" "$imp_file" >&2
+			exit 1
+		fi
 		if [ "$cand_oracle" != "${CLASS_BASE_ORACLE_JSON[$seed_class]}" ]; then
 			oracle_changed=1
 		fi
