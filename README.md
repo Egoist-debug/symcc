@@ -1,312 +1,132 @@
-[![Compile and test SymCC](https://github.com/eurecom-s3/symcc/actions/workflows/run_tests.yml/badge.svg)](https://github.com/eurecom-s3/symcc/actions/workflows/run_tests.yml)
+# SymCC DNS Lab — 选择性混合符号执行与多解析器有状态差分测试平台
 
-Note: The SymCC project is currently understaffed and therefore maintained in a 
-best effort mode. In fact, we are hiring, in case you are interested to join 
-the [S3 group at Eurecom](https://www.s3.eurecom.fr/) to work on this (and other
-projects in the group) please [contact us](mailto:aurelien.francillon@eurecom.fr). 
-We nevertheless appreciate PRs and apologize in advance for the slow processing 
-of PRs, we will try to merge them when possible.
+本仓库基于上游 [SymCC](docs/upstream/SymCC-README.md)（编译器插桩式混合符号执行 + `runtime/` QSYM/Z3 运行时），构建了一套纯 C++17 的 **DNS 递归解析器有状态模糊测试与多解析器同步差分测试平台**：
 
-# SymCC: efficient compiler-based symbolic execution
+- **选择性符号执行（Selective Concolic Execution）**：在 `runtime/`（`symcc-rt` `dev` 分支）中实现多线程安全、精确 `mmap64` 偏移追踪、显式字节区间（`SYMCC_SYMBOLIC_RANGES`）与 DST1 响应结构感知自动选择性符号化（`SYMCC_SELECTIVE_MODE` = `dst1_response_rdata` / `dst1_response_sections` / `dst1_response_full`），并支持可配置求解器超时（`SYMCC_SOLVER_TIMEOUT_MS`）消除 DNS 名称哈希分支阻塞。
+- **BIND9 进程内有状态 Producer**：以锁定版本的 `BIND9 v9.20.22` 为单一变异源，通过 `DST1` transcript（`client_query` + `upstream_response_seq` + `post_check_query`）、无竞态内存响应注入（`memory_response_override` + `udpresphook`）、AFL++ 自定义变异器（`libafl_dst1_mutator.so`）与 C++ `symcc_fuzzing_helper` 协同探索状态空间。
+- **六解析器同步差分重放与论文就绪审计**：纯 C++17 `dnslab_core` / `dnslabctl` 统一驱动 `BIND9`、`Unbound`、`dnsmasq`、`SmartDNS`、`MaraDNS (Deadwood)` 与 `Knot Resolver` 的源码冻结、补丁隔离、同步重放、跨端共同缓存语义投影、故障归因、多轮统计置信区间计算与 `publication-audit`。
 
-SymCC is a compiler pass which embeds symbolic execution into the program
-during compilation, and an associated run-time support library. In essence, the
-compiler inserts code that computes symbolic expressions for each value in the
-program. The actual computation happens through calls to the support library at
-run time.
+> **当前研究进展**：OpenSpec 阶段 1（全面去 Python 化与 C++17 `dnslabctl` 迁移）、阶段 2.0（多线程安全与同步基线治理）及阶段 2（真选择性符号化与真实 BIND9 七阶段符号闭环）均已完成并归档；阶段 2 门禁裁决为 **`GO_PHASE3_DIRECTION_A`**（4/4 量化门槛通过），详见 [`docs/Phase2GoNoGoReport.md`](docs/Phase2GoNoGoReport.md) 与 [`openspec/ROADMAP.md`](openspec/ROADMAP.md)。
 
-To build the pass and the support library, install LLVM (any version between 8
-and 18) and Z3 (version 4.5 or later), as well as a C++ compiler with support
-for C++17. LLVM lit is only needed to run the tests; if it's not packaged with
-your LLVM, you can get it with `pip install lit`.
+---
 
-Under Ubuntu Groovy the following one-liner should install all required
-packages:
+## 仓库目录结构
 
-```
-sudo apt install -y git cargo clang-14 cmake g++ git libz3-dev llvm-14-dev llvm-14-tools ninja-build python3-pip zlib1g-dev && sudo pip3 install lit
-```
+| 路径 | 职责与定位 | 对应文档 |
+| --- | --- | --- |
+| `compiler/` | SymCC LLVM IR 符号化 Pass 与 `symcc` / `sym++` 包装脚本 | [`docs/upstream/SymCC-README.md`](docs/upstream/SymCC-README.md) |
+| `runtime/` | `symcc-rt` 子模块（多线程安全、选择性符号化、QSYM/Simple 后端） | [`docs/Configuration.txt`](docs/Configuration.txt) |
+| `dnslab_core/` | 纯 C++17 核心库与 `dnslabctl` CLI（42 个子命令、原生 replay、缓存分析、审计） | [`dnslab_core/README.md`](dnslab_core/README.md) |
+| `gen_input/` | `DST1` / DNS 语法感知语料生成器与 AFL++ 自定义变异器 `libafl_dst1_mutator.so` | [`gen_input/README_ZH.md`](gen_input/README_ZH.md) / [`gen_input/README.md`](gen_input/README.md) |
+| `util/symcc_fuzzing_cpp/` | C++ `symcc_fuzzing_helper`（库路径隔离、前沿队列调度、覆盖率合并） | [`util/symcc_fuzzing_cpp/README.md`](util/symcc_fuzzing_cpp/README.md) |
+| `patch/` | 按用途与解析器分层的受管补丁（`patch/fuzz/bind9`、`patch/cache/{bind9,unbound}`） | [`patch/PATCH_LAYOUT.md`](patch/PATCH_LAYOUT.md) |
+| `named_experiment/` | BIND9 producer 编排脚本（`run_named_afl_symcc.sh`）与 `poison-stateful` profile | [`named_experiment/StatefulDNSExperiment.md`](named_experiment/StatefulDNSExperiment.md) |
+| `unbound_experiment/` | `dnslabctl` 薄兼容转发外壳与 Unbound 模板 | [`unbound_experiment/README.md`](unbound_experiment/README.md) |
+| `experiments/` | 6 解析器版本锁定（`resolvers.lock.json`）、消融矩阵配置（`matrices/*.json`）与运行产物 | [`experiments/README.md`](experiments/README.md) |
+| `scripts/` | 批量多解析器 replay / 消融矩阵 / 长时实验套件驱动脚本 | [`experiments/README.md`](experiments/README.md) |
+| `test/` | Shell 回归套件、BIND9 七阶段符号闭环测试与缓存语义 fixture | [`docs/Testing.md`](docs/Testing.md) |
+| `docs/` | 仓库架构、证据契约、测试指南、阶段裁决报告、上游参考与历史归档 | [`docs/README.md`](docs/README.md) |
+| `openspec/` | OpenSpec 规范驱动项目管理（路线图、11 份活体规范、归档变更历史） | [`openspec/ROADMAP.md`](openspec/ROADMAP.md) |
 
-Alternatively, see below for using the provided Dockerfile, or the file
-`util/quicktest.sh` for exact steps to perform under Ubuntu (or use with the
-provided Vagrant file).
+---
 
-Make sure to pull the SymCC Runtime:
+## 快速开始
 
-```
-$ git submodule update --init --recursive
-```
+### 1. 环境依赖（Ubuntu 24.04+）
 
-Note that it is not necessary or recommended to build the QSYM submodule - our
-build system will automatically extract the right source files and include them
-in the build.
+- **核心 C++ / 差分工具链**：`xmake`、C++17 编译器（`clang`/`g++`）、`nlohmann-json3-dev`、`libssl-dev`、`libcli11-dev`、`uuid-dev`、`jq`
+- **SymCC 符号执行与 Fuzzing 依赖**：`llvm` / `clang` 开发包（如 LLVM 21）、`libz3-dev`、`afl++`（`afl-clang-fast`、`afl-fuzz`、`afl-showmap`）
+- **BIND9 源码构建依赖**（运行真实 producer/replay 时需要）：`libuv1-dev`、`liburcu-dev`、`libcap-dev`、`pkg-config`、`autoconf`、`automake`、`libtool`
 
-Create a build directory somewhere, and execute the following commands inside
-it:
+拉取子模块：
 
-```
-$ cmake -G Ninja -DSYMCC_RT_BACKEND=qsym /path/to/compiler/sources
-$ ninja check
+```bash
+git submodule update --init --recursive
 ```
 
-If LLVM is installed in a non-standard location, add the CMake parameter
-`-DLLVM_DIR=/path/to/llvm/cmake/module`. Similarly, you can point to a
-non-standard Z3 installation with `-DZ3_DIR=/path/to/z3/cmake/module` (which
-requires Z3 to be built with CMake).
+### 2. 使用 `xmake` 构建核心组件
 
-The main build artifact from the user's point of view is `symcc`, a wrapper
-script around clang that sets the right options to load our pass and link
-against the run-time library. (See below for additional C++ support.)
+```bash
+# 配置构建（自动探测系统 LLVM；可通过 --backend=qsym|simple 切换运行时后端）
+xmake f -c -m release --backend=qsym -y
 
-To try the compiler, take some simple C code like the following:
+# 构建 SymCC 编译器 Pass 与运行时
+xmake build SymCC SymCCRuntime_shared SymCCRuntime_static
 
-``` c
-#include <stdio.h>
-#include <stdint.h>
-#include <unistd.h>
-
-int foo(int a, int b) {
-    if (2 * a < b)
-        return a;
-    else if (a % b)
-        return b;
-    else
-        return a + b;
-}
-
-int main(int argc, char* argv[]) {
-    int x;
-    if (read(STDIN_FILENO, &x, sizeof(x)) != sizeof(x)) {
-        printf("Failed to read x\n");
-        return -1;
-    }
-    printf("%d\n", foo(x, 7));
-    return 0;
-}
+# 构建 DNS 差分工具链、生成器、AFL 变异器与 SymCC helper
+xmake build dnslabctl gen_input afl_dst1_mutator symcc_fuzzing_helper
 ```
 
-Save the code as `test.c`. To compile it with symbolic execution built in, we
-call symcc as we would normally call clang:
+产物位于 `build/linux/x86_64/release/`（包含 `symcc`、`sym++`、`libsymcc.so`、`libsymcc-rt.so`、`dnslabctl`、`gen_input`、`libafl_dst1_mutator.so`、`symcc_fuzzing_helper`）。
 
-```
-$ ./symcc test.c -o test
-```
+### 3. 运行核心回归验证
 
-Before starting the analysis, create a directory for the results and tell SymCC
-about it:
+```bash
+# 编译并运行全部 17 个 dnslab_core C++ 单元测试
+xmake build -g tests
+bash -c 'for t in $(xmake show -l targets | tr " " "\n" | grep -E "^(dnslab_core_.*_test|dnslabctl_batch_secondary_test)$"); do xmake run "$t"; done'
 
-```
-$ mkdir results
-$ export SYMCC_OUTPUT_DIR=`pwd`/results
-```
-
-Then run the program like any other binary, providing arbitrary input:
-
-```
-$ echo 'aaaa' | ./test
+# 运行关键架构、补丁布局与运行时选择性符号化回归
+bash test/test_resolver_cache_patch_layout.sh
+bash test/test_named_patch_split.sh
+bash test/test_runtime_thread_safety.sh
+bash test/test_runtime_selective_symbolization.sh
+bash test/test_publication_readiness_audit.sh
 ```
 
-The program will execute the same computations as an uninstrumented version
-would, but additionally the injected code will track computations symbolically
-and attempt to compute diverging inputs at each branch point. All data that the
-program reads from standard input is treated as symbolic; alternatively, you can
-set the environment variable SYMCC_INPUT_FILE to the name of a file whose
-contents will be treated as symbolic when read.
+完整测试清单（含 CI 回归链、真实 `BIND9` 七阶段符号闭环与上游 `lit` 检查）见 [`docs/Testing.md`](docs/Testing.md)。
 
-Note that due to how the QSYM backend is implemented, all input has to be available
-from the start. In particular, when providing symbolic data on standard input
-interactively, you need to terminate your input by pressing Ctrl+D before the
-program starts to execute.
+---
 
-When execution is finished, the result directory will contain the new test cases
-generated during program execution. Try running the program again on one of
-those (or use [util/pure_concolic_execution.sh](util/pure_concolic_execution.sh)
-to automate the process). For better results, combine SymCC with a fuzzer (see
-[docs/Fuzzing.txt](docs/Fuzzing.txt)).
+## 核心工作流一览
 
+### A. BIND9 选择性 SymCC + AFL++ Producer
 
-## Documentation
+```bash
+export FUZZ_PROFILE=poison-stateful
+. named_experiment/profiles/poison-stateful.env
 
-The directory [docs](docs) contains documentation on several internal aspects of
-SymCC, as well as [building C++ code](docs/C++.txt), [compiling 32-bit binaries
-on a 64-bit host](docs/32-bit.txt), and [running SymCC with a
-fuzzer](docs/Fuzzing.txt). There is also a [list of all configuration
-options](docs/Configuration.txt).
+# 构建同步 BIND9 (AFL + SymCC) 并准备稳定 DST1 种子
+named_experiment/run_named_afl_symcc.sh prepare
 
-If you're interested in the research paper that we wrote about SymCC, have a
-look at our group's
-[website](http://www.s3.eurecom.fr/tools/symbolic_execution/symcc.html). It also
-contains detailed instructions to replicate our experiments, as well as the raw
-results that we obtained.
-
-### Video demonstration
-On YouTube you can find [a practical introduction to
-SymCC](https://www.youtube.com/watch?v=htDrNBiL7Y8) as well as a video on [how
-to combine AFL and SymCC](https://www.youtube.com/watch?v=zmC-ptp3W3k)
-
-## Building a Docker image
-
-If you prefer a Docker container over building SymCC natively, just tell Docker
-to build the image after pulling the QSYM code as above. (Be warned though: the
-Docker image enables optional C++ support from source, so creating the image can
-take quite some time!)
-
-```
-$ docker build -t symcc .
-$ docker run -it --rm symcc
+# 启用 DST1 响应选择性符号化与 500ms 求解超时启动实验
+SYMCC_SELECTIVE_MODE=dst1_response_sections \
+SYMCC_SOLVER_TIMEOUT_MS=500 \
+named_experiment/run_named_afl_symcc.sh run 180
 ```
 
-Alternatively, you can pull an existing image (current master branch) from
-Docker Hub:
+详细操作与环境变量见 [`named_experiment/StatefulDNSExperiment.md`](named_experiment/StatefulDNSExperiment.md)。
 
-```
-$ docker pull eurecoms3/symcc
-$ docker run -it --rm symcc
-```
+### B. 多解析器同步差分、消融矩阵与论文就绪审计
 
-This will build a Docker image and run an ephemeral container to try out SymCC.
-Inside the container, `symcc` is available as a drop-in replacement for `clang`,
-using the QSYM backend; similarly, `sym++` can be used instead of `clang++`. Now
-try something like the following inside the container:
+```bash
+# 准备锁定版本源码并构建目标解析器
+./build/linux/x86_64/release/dnslabctl prepare-subjects
+./build/linux/x86_64/release/dnslabctl adapter-list
 
-```
-container$ cat sample.cpp
-(Note that "root" is the input we're looking for.)
-container$ sym++ -o sample sample.cpp
-container$ echo test | ./sample
-...
-container$ cat /tmp/output/000008-optimistic
-root
-```
+# 对单次 producer 运行执行正式闭环（follow-diff-window -> triage-report -> campaign-report）
+./build/linux/x86_64/release/dnslabctl campaign-close --budget-sec 3600
 
-The Docker image also has AFL and `symcc_fuzzing_helper` preinstalled, so you
-can use it to run SymCC with a fuzzer as described in [the
-docs](docs/Fuzzing.txt). (The AFL binaries are located in `/afl`.)
+# 执行消融矩阵并对矩阵产物执行论文就绪审计
+./build/linux/x86_64/release/dnslabctl campaign-matrix \
+  --matrix-file experiments/matrices/poison_stateful_longbudget_matrix.json \
+  --budget-sec 3600 --repeat 5 --work-root experiments/matrix_runs/unbound
 
-Right after building the Docker image, you can run quick smoke tests for both
-C++ and C examples:
-
-```
-$ ./test/test_sympp_root_in_docker.sh symcc
-$ ./test/test_readme_c_smoke.sh
+./build/linux/x86_64/release/dnslabctl publication-audit \
+  --matrix-root experiments/matrix_runs/unbound \
+  --minimum-runs 5 --minimum-case-studies 2
 ```
 
-While the Docker image is very convenient for _using_ SymCC, I recommend a local
-build outside Docker for _development_. Docker will rebuild most of the image on
-every change to SymCC (which is, in principle the right thing to do), whereas in
-many cases it is sufficient to let the build system figure out what to rebuild
-(and recompile, e.g., libc++ only when necessary).
+更多命令见 [`dnslab_core/README.md`](dnslab_core/README.md) 与 [`experiments/README.md`](experiments/README.md)。
 
-## FAQ / BUGS / TODOs
+---
 
-### Why is SymCC only exploring one path and not all paths?
+## 文档与项目管理导航
 
-SymCC is currently a concolic executor. As such, it follows the concrete
-path. In theory, it would be possible to make it a forking executor -
-see [issue #14](https://github.com/eurecom-s3/symcc/issues/14)
-
-### Why does SymCC not generate some test cases?
-
-There are multiple possible reasons:
-
-#### QSym backend performs pruning
-
-When built with the QSym backend exploration (e.g., loops) symcc is
-subject to path pruning, this is part of the optimizations that makes
-SymCC/QSym fast, it isn't sound. This is not a problem for using in
-hybrid fuzzing, but this may be a problem for other uses. See for
-example [issue #88](https://github.com/eurecom-s3/symcc/issues/88).
-
-When building with the simple backend the paths should be found. If
-the paths are not found with the simple backend this may be a bug (or
-possibly a limitation of the simple backend).
-
-#### Incomplete symbolic handing of functions, systems interactions.
-
-The current symbolic understanding of libc is incomplete. So when an
-unsupported libc function is called SymCC can't trace the computations
-that happen in the function.
-
-1. Adding the function to the [collection of wrapped libc
-   functions](https://github.com/eurecom-s3/symcc-rt/blob/main/src/LibcWrappers.cpp)
-   and [register the
-   wrapper](https://github.com/eurecom-s3/symcc/blob/b29dc4db2803830ebf50798e72b336473a567655/compiler/Runtime.cpp#L159)
-   in the compiler.
-2. Build a fully instrumented libc.
-3. Cherry-pick individual libc functions from a libc implementation (e.g., musl) 
-
-See [issue #23](https://github.com/eurecom-s3/symcc/issues/23) for more details.
-
-
-### Rust support ?
-
-This would be possible to support RUST, see [issue
-#1](https://github.com/eurecom-s3/symcc/issues/1) for tracking this.
-
-### Bug reporting
-
-We appreciate bugs with test cases and steps to reproduce, PR with
-corresponding test cases. SymCC is currently understaffed, we hope to
-catch up and get back to active development at some point.
-
-## Contact
-
-Feel free to use GitHub issues and pull requests for improvements, bug reports,
-etc. Alternatively, you can send an email to Sebastian Poeplau
-(sebastian.poeplau@eurecom.fr) and Aurélien Francillon
-(aurelien.francillon@eurecom.fr).
-
-
-## Reference
-
-To cite SymCC in scientific work, please use the following BibTeX:
-
-``` bibtex
-@inproceedings {poeplau2020symcc,
-  author =       {Sebastian Poeplau and Aurélien Francillon},
-  title =        {Symbolic execution with {SymCC}: Don't interpret, compile!},
-  booktitle =    {29th {USENIX} Security Symposium ({USENIX} Security 20)},
-  isbn =         {978-1-939133-17-5},
-  pages =        {181--198},
-  year =         2020,
-  url =          {https://www.usenix.org/conference/usenixsecurity20/presentation/poeplau},
-  publisher =    {{USENIX} Association},
-  month =        aug,
-}
-```
-
-More information on the paper is available
-[here](http://www.s3.eurecom.fr/tools/symbolic_execution/symcc.html).
-
-
-## Other projects using SymCC
-
-[SymQEMU](https://github.com/eurecom-s3/symqemu) relies on SymCC.
-
-LibAFL supports concolic execution with [SymCC](https://aflplus.plus/libafl-book/advanced_features/concolic/concolic.html), 
-requires external patches (for now).
-
-[AdaCore](https://www.adacore.com/) published [a paper describing](https://dl.acm.org/doi/10.1145/3631483.3631500) 
-SymCC integration in GNATfuzz for test case generation and [plans to release this
-as part of GNATfuzz beta release](https://docs.adacore.com/live/wave/roadmap/html/roadmap/roadmap_25_GNAT%20Pro.html#symbolic-execution-to-retrieve-input-values).
-
-## License
-
-SymCC is free software: you can redistribute it and/or modify it under the terms
-of the GNU General Public License as published by the Free Software Foundation,
-either version 3 of the License, or (at your option) any later version.
-
-SymCC is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-PARTICULAR PURPOSE. See the GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License and the GNU
-Lesser General Public License along with SymCC. If not, see
-<https://www.gnu.org/licenses/>.
-
-The following pieces of software have additional or alternate copyrights,
-licenses, and/or restrictions:
-
-| Program       | Directory                   |
-|---------------|-----------------------------|
-| SymCC Runtime | `runtime`                   |
+- **文档总索引**：[`docs/README.md`](docs/README.md)
+- **系统架构与数据流**：[`docs/Architecture.md`](docs/Architecture.md)
+- **证据语义与审计契约（单一权威）**：[`docs/DNSPoisonEvidenceContract.md`](docs/DNSPoisonEvidenceContract.md)
+- **构建、测试与 CI 指南**：[`docs/Testing.md`](docs/Testing.md)
+- **阶段 2 Go/No-Go 门禁报告**：[`docs/Phase2GoNoGoReport.md`](docs/Phase2GoNoGoReport.md)（机读数据：[`docs/phase2_go_no_go.json`](docs/phase2_go_no_go.json)）
+- **OpenSpec 项目路线图与规范**：[`openspec/ROADMAP.md`](openspec/ROADMAP.md)、[`openspec/specs/`](openspec/specs/)
+- **上游 SymCC 原版说明**：[`docs/upstream/SymCC-README.md`](docs/upstream/SymCC-README.md)（许可证见 [`LICENSE`](LICENSE)）

@@ -391,7 +391,11 @@ void testQueueDigestAndProducerManifestAndMatrix() {
 
   // 2. Paper status doc truth check (ported from test_track4_metrics_and_provenance.py)
   {
-    const fs::path Doc = "docs/DNSPoisonPaperMaterialStatus.md";
+    const fs::path ArchivedDoc =
+        "docs/archive/pre-cpp-migration/DNSPoisonPaperMaterialStatus.md";
+    const fs::path LegacyDoc = "docs/DNSPoisonPaperMaterialStatus.md";
+    const fs::path Doc =
+        fs::is_regular_file(ArchivedDoc) ? ArchivedDoc : LegacyDoc;
     if (fs::is_regular_file(Doc)) {
       const auto Content = readText(Doc);
       assert(Content.find("20/20 replay 成功") == std::string::npos);

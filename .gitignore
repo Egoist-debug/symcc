@@ -26,10 +26,10 @@ AGENTS.md
 .codex/
 .agents/
 
-# Local paper drafts (preserve tracked Trellis task checkpoint)
+# Local paper drafts (preserve tracked OpenSpec specs & changes)
 *paper*
-!docs/trellis/tasks/10-30-symcc-paper-completion/
-!docs/trellis/tasks/10-30-symcc-paper-completion/**
+!openspec/
+!openspec/**
 
 # Local experiment workdirs and fetched subject trees
 named_experiment/work*

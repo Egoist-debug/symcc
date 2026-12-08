@@ -1,0 +1,20 @@
+# Tasks
+
+## 1. SymCC Runtime Branch, Thread-Safety & `mmap64` Fix
+
+- [x] 1.1 Checkout/create a local `dev` branch from `b8a9939` in `/home/egoist/dev/symcc/runtime`, convert `g_return_value` and `g_function_arguments` in `runtime/src/RuntimeCommon.cpp` to `thread_local`, add atomic `g_has_symbolic_shadow` fast-path and `std::recursive_mutex` (`Shadow.h` / `Shadow.cpp`) guarding `g_shadow_pages`, `allocatedExpressions`, `expressionRegions`, `LibcWrappers.cpp` input tracking (`inputFileDescriptor` / `inputOffset`), and `qsym`/`simple` solver & `g_call_stack_manager` (keeping blocking OS `read`/`fread`/`open` syscalls outside the mutex), and fix `SYM(mmap64)` offset indexing (`off + i`), then verify both `--backend=qsym` and `--backend=simple` compile cleanly via `xmake`.
+- [x] 1.2 Build `SymCC`, `SymCCRuntime_shared`, `SymCCRuntime_static`, `gen_input`, `afl_dst1_mutator`, and `symcc_fuzzing_helper` via `xmake` (`backend=qsym`), create `/home/egoist/dev/symcc/test/test_runtime_thread_safety.sh` testing concurrent instrumented pthreads (shadow propagation + solving without races) and `mmap64` nonzero-offset candidate solving, and verify both `bash test/test_runtime_thread_safety.sh` and `B3_OUTPUT_ROOT=/tmp bash test/test_symcc_real_feedback.sh` pass cleanly.
+
+## 2. BIND9 Patch `setenv` Race Elimination
+
+- [x] 2.1 Add `memory_response_override` state to `named_resolver_afl_symcc_mutator_server.c` and remove per-testcase `materialize_transcript_responses` + `setenv`/`unsetenv` mutations from `execute_transcript_case` in `resolver_afl_symcc_orchestrator.c` across both `/home/egoist/dev/symcc/patch/fuzz/bind9/bin/named/` and `/home/egoist/dev/symcc/patch/cache/bind9/bin/named/` (preserving `NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL*` fallback when `memory_response_override` is false), and verify `bash test/test_named_patch_split.sh` passes cleanly.
+
+## 3. SymCC Helper Library Isolation, Queue Copy Integrity & Script Hardening
+
+- [x] 3.1 Implement optional `SYMCC_TARGET_LD_LIBRARY_PATH` handling for SymCC child processes in `/home/egoist/dev/symcc/util/symcc_fuzzing_cpp/src/symcc.cpp` (keeping caller `LD_LIBRARY_PATH` inheritance when unset) and update `include/afl.hpp`, `src/afl.cpp`, and `src/main.cpp` so queue copy failures are explicitly reported and never counted as `New` or `copied`, rebuild `symcc_fuzzing_helper`, extend `/home/egoist/dev/symcc/test/test_symcc_afl_coverage_baseline.sh` with `SYMCC_TARGET_LD_LIBRARY_PATH` isolation and unwritable AFL queue negative tests, and verify the full script passes.
+- [x] 3.2 Update `/home/egoist/dev/symcc/named_experiment/run_named_afl_symcc.sh` to add stub-safe `symcc_ld_library_path()`, export `SYMCC_TARGET_LD_LIBRARY_PATH` in `helper_env`, pass deterministic `-n "${SYMCC_NAMED_CPU_COUNT:-${NAMED_CPU_COUNT:-1}}"` to SymCC `named` (and `-n` in `helper_target_csv` when `NAMED_CPU_COUNT` is set), relax `stop_all()` `pkill -f` matching, and dynamically detect optional `doh`/`jemalloc` `./configure` flags, then verify `bash -n`, `bash test/test_named_bind9_git_bootstrap.sh`, `bash test/test_named_patch_split.sh`, and `bash test/test_named_producer_execution.sh` pass.
+
+## 4. Synchronized `BIND9 v9.20.22` Build, Linkage Audit & Concrete DST1 Smoke Verification
+
+- [x] 4.1 Fetch locked `bind9` `v9.20.22` (`e6099075cd523b9715839000a28d32dae6640956`) into `/home/egoist/dev/symcc/experiments/subjects/bind9/v9.20.22`, sync `patch/fuzz/bind9`, build clean `v9.20.22-afl` and `v9.20.22-symcc` `named` binaries, and verify 10-file patch parity plus `ldd` / `readelf -d` confirming `v9.20.22-symcc/bin/named/.libs/named` links `libsymcc-rt.so` and SymCC-built `libdns`/`libisc` alongside recorded source and ELF SHA-256 digests.
+- [x] 4.2 Execute a concrete `DST1` smoke test on both `v9.20.22-afl` and `v9.20.22-symcc` (using `-n 1`, isolated `LD_LIBRARY_PATH`, and `SYMCC_NO_SYMBOLIC_INPUT=1` or dummy `SYMCC_OUTPUT_DIR`) verifying clean exits, valid `ORACLE_SUMMARY`, zero thread-race crashes, and `xmake build dnslabctl` + all `dnslab_core` C++ unit tests pass.

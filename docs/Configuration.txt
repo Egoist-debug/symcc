@@ -97,6 +97,41 @@ environment variables.
   follows (classic) AFL, the variable isn't meant to point at a map file that
   AFL uses too!
 
+- SYMCC_GC_THRESHOLD (default unset): Optional expression garbage-collection
+  threshold (unsigned integer).
+
+- SYMCC_RANDOM_SEED (default unset): Optional integer seed for solver / runtime
+  randomization.
+
+- SYMCC_SOLVER_TIMEOUT_MS (default unset, preserving upstream QSYM 10000 ms):
+  Fail-closed per-query Z3 solver timeout in milliseconds, valid range
+  1..600000 (QSYM backend). Setting e.g. 500 prevents unsolvable cryptographic
+  hash branches (such as BIND9 isc_halfsiphash24 / isc_siphash24) from stalling
+  selective DNS runs.
+
+- SYMCC_SYMBOLIC_RANGES (default empty): Comma-separated byte offsets or
+  intervals to symbolize while keeping all other concrete input bytes intact
+  for valid testcase output. Supported token forms: half-open "start:end"
+  (require start < end), inclusive "start-end" (require start <= end), or a
+  single offset "N". Invalid syntax fails closed at startup.
+
+- SYMCC_SELECTIVE_MODE (default "all"): Structure-aware selective symbolization
+  mode for DST1 DNS transcripts. Valid values: "all", "dst1_response_rdata",
+  "dst1_response_sections", "dst1_response_full". Unknown values fail closed.
+  Works with both QSYM and simple backends across read/fread/fgets/getc/fgetc/
+  mmap64 while preserving concrete framing bytes.
+
+- SYMCC_SELECTIVE_RESPONSE_INDEX (default empty = all responses): Comma-
+  separated 0-based upstream response indices (each < 16) restricting which
+  DST1 upstream responses are symbolized under SYMCC_SELECTIVE_MODE.
+
+- SYMCC_SELECTIVE_STATS_FILE (default empty): Opt-in path for writing selective
+  symbolization telemetry (atomically updated and flushed safely before
+  _exit(0) via the weak _sym_flush_selective_stats() hook).
+
+- SYMCC_SELECTIVE_DEBUG (default 0): When enabled (1/on/yes/true), emits
+  opt-in selective symbolization diagnostics to stderr.
+
 (Most people should stop reading here.)
 
 
