@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "description": "Locked third-party fuzzing & DSE baselines for RQ2/RQ3 controlled comparison (fail-closed when host lacks required container or LLVM toolchain prerequisites).",
+  "baselines": {
+    "resolverfuzz": {
+      "display_name": "ResolverFuzz",
+      "venue": "USENIX Security 2024",
+      "rq_group": "rq2",
+      "repo_url": "https://github.com/ResolverFuzz/ResolverFuzz.git",
+      "commit_sha": "cd10c2bdb308d89d72bb7081d3acc10e84c04da2",
+      "source_relpath": "experiments/subjects/baselines/resolverfuzz",
+      "applicable_targets": ["bind9", "unbound"],
+      "upstream_pinned_resolvers": {
+        "bind9": "9.18.0",
+        "unbound": "1.16.0"
+      },
+      "requirements": {
+        "container_runtime": ["docker"],
+        "python_modules": ["dns", "dnslib", "docker"]
+      },
+      "notes": "Upstream build.sh requires Docker Engine and builds fixed Docker images (BIND 9.18.0, Unbound 1.16.0) with Conda Python 3.8 dependencies."
+    },
+    "resolfuzz": {
+      "display_name": "ResolFuzz",
+      "venue": "ESORICS 2023",
+      "rq_group": "rq2",
+      "repo_url": "https://github.com/dns-differential-fuzzing/dns-differential-fuzzing.git",
+      "commit_sha": "fec59569fd937523cce6a93c3a3f113a44173ec8",
+      "source_relpath": "experiments/subjects/baselines/resolfuzz",
+      "applicable_targets": ["bind9", "unbound", "dnsmasq"],
+      "requirements": {
+        "container_runtime": ["docker", "podman"],
+        "toolchain": ["cargo", "rustc"]
+      },
+      "notes": "Upstream coordinator (Rust) requires Docker or Podman containers built via examples/build_fuzzing_container.sh with fuzzer-protocol TCP remote-control fuzzee shims."
+    },
+    "symqemu": {
+      "display_name": "SymQEMU",
+      "venue": "NDSS 2021",
+      "rq_group": "rq3_optional",
+      "repo_url": "https://github.com/eurecom-s3/symqemu.git",
+      "commit_sha": "6e37dd2c3bace02997f358a7fb5d2b23bf4a5b59",
+      "source_relpath": "experiments/subjects/baselines/symqemu",
+      "applicable_targets": ["c-ares", "libpcap", "libpng", "zlib"],
+      "requirements": {
+        "llvm_max_major": 17,
+        "llvm_min_major": 12,
+        "tools": ["meson", "ninja"]
+      },
+      "notes": "Optional binary-level concolic baseline. Upstream Dockerfile explicitly rejects LLVM >= 18 ('LLVM >= 18 currently not supported')."
+    }
+  }
+}

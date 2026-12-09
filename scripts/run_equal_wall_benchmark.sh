@@ -1,0 +1,491 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
+RELEASE_DIR="$ROOT_DIR/build/linux/x86_64/release"
+HELPER_BIN="$RELEASE_DIR/symcc_fuzzing_helper"
+MUTATOR_LIB="$RELEASE_DIR/libafl_dst1_mutator.so"
+AFL_FUZZ_BIN="${AFL_FUZZ_BIN:-$(command -v afl-fuzz || echo /usr/local/bin/afl-fuzz)}"
+AFL_SHOWMAP_BIN="${AFL_SHOWMAP_BIN:-$(command -v afl-showmap || echo /usr/local/bin/afl-showmap)}"
+TIME_BIN="${TIME_BIN:-/usr/bin/time}"
+
+TARGET=""
+ARM=""
+WALL_SEC=60
+OUTPUT_DIR=""
+REPEAT_INDEX=1
+SAMPLE_INTERVAL_SEC=0
+PORT_BASE=55600
+RANDOM_SEED=1337
+AFL_TIMEOUT_MS=2000
+SOLVER_TIMEOUT_MS=500
+
+usage() {
+	cat <<'EOF'
+Usage: scripts/run_equal_wall_benchmark.sh --target <name> --arm <arm> --wall-sec <sec> --output-dir <dir> [options]
+  --target <name>           bind9 | unbound | dnsmasq | c-ares | libpcap | libpng | zlib
+  --arm <arm>               afl_pp | afl_cmplog | afl_dst1_mutator | full_symcc_afl | selective_symcc_afl
+  --wall-sec <sec>          Equal wall-clock budget in seconds (e.g. 60, 180, 86400)
+  --output-dir <dir>        Output directory for this run
+  --repeat-index <N>        Repeat index (default: 1)
+  --sample-interval-sec <S> Periodic timeseries sampling interval in sec (0 = final point only)
+  --port-base <P>           Base UDP port for BIND9 worker isolation (default: 55600)
+  --seed <S>                AFL++ deterministic random seed (default: 1337)
+  --solver-timeout-ms <MS>  SymCC per-query solver timeout ms (default: 500)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--target) TARGET="$2"; shift 2 ;;
+		--arm) ARM="$2"; shift 2 ;;
+		--wall-sec) WALL_SEC="$2"; shift 2 ;;
+		--output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+		--repeat-index) REPEAT_INDEX="$2"; shift 2 ;;
+		--sample-interval-sec) SAMPLE_INTERVAL_SEC="$2"; shift 2 ;;
+		--port-base) PORT_BASE="$2"; shift 2 ;;
+		--seed) RANDOM_SEED="$2"; shift 2 ;;
+		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
+		-h|--help) usage; exit 0 ;;
+		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+[ -n "$TARGET" ] || { printf 'ERROR: --target required\n' >&2; exit 2; }
+[ -n "$ARM" ] || { printf 'ERROR: --arm required\n' >&2; exit 2; }
+[ -n "$OUTPUT_DIR" ] || { printf 'ERROR: --output-dir required\n' >&2; exit 2; }
+
+log() { printf '[eq-bench][%s][%s][r%s] %s\n' "$TARGET" "$ARM" "$REPEAT_INDEX" "$*"; }
+die() { printf '[eq-bench][ERROR] %s\n' "$*" >&2; exit 1; }
+
+lock_get() {
+	jq -er --arg t "$TARGET" ".targets[\$t] | $1" "$LOCK_FILE"
+}
+
+lock_ld_paths() {
+	local mode="$1"
+	local out="" relp
+	while IFS= read -r relp; do
+		[ -n "$relp" ] || continue
+		out="${out:+$out:}$ROOT_DIR/$relp"
+	done < <(jq -r --arg t "$TARGET" --arg m "$mode" '.targets[$t].build_recipes[$m].ld_library_paths_rel[]' "$LOCK_FILE")
+	printf '%s' "$out"
+}
+
+AFL_BIN="$ROOT_DIR/$(lock_get '.build_recipes.afl.binary_relpath')"
+CMPLOG_BIN="$ROOT_DIR/$(lock_get '.build_recipes.cmplog.binary_relpath')"
+SYMCC_BIN="$ROOT_DIR/$(lock_get '.build_recipes.symcc.binary_relpath')"
+SEED_DIR="$ROOT_DIR/$(lock_get '.seed_dir')"
+AFL_LD="$(lock_ld_paths afl)"
+CMPLOG_LD="$(lock_ld_paths cmplog)"
+SYMCC_LD="$(lock_ld_paths symcc)"
+SEL_MODE="$(jq -r --arg t "$TARGET" '.targets[$t].selective_config.symcc_selective_mode // ""' "$LOCK_FILE")"
+SEL_RANGES="$(jq -r --arg t "$TARGET" '.targets[$t].selective_config.symcc_symbolic_ranges // ""' "$LOCK_FILE")"
+
+[ -x "$AFL_BIN" ] || die "missing AFL binary: $AFL_BIN"
+[ -x "$CMPLOG_BIN" ] || die "missing CmpLog binary: $CMPLOG_BIN"
+[ -x "$SYMCC_BIN" ] || die "missing SymCC binary: $SYMCC_BIN"
+[ -d "$SEED_DIR" ] || die "missing seed dir: $SEED_DIR"
+
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+render_bind9_conf() {
+	local listen_port="$1"
+	local forward_port="$2"
+	local out_conf="$3"
+	local state_dir="${out_conf%.conf}_state"
+	mkdir -p "$state_dir"
+	sed -e "s|__RUNTIME_STATE_DIR__|$state_dir|g" \
+		-e "s/__LISTEN_PORT__/$listen_port/g" \
+		-e "s/__FORWARD_PORT__/$forward_port/g" \
+		"$ROOT_DIR/named_experiment/runtime/named.conf" >"$out_conf"
+}
+
+score_corpus_3run_denoised() {
+	local corpus_dir="$1"
+	local out_edges_file="$2"
+	local score_port_base="$3"
+	local tmpd
+	tmpd="$(mktemp -d)"
+	local nfiles
+	nfiles="$(find "$corpus_dir" -maxdepth 1 -type f ! -name 'README.txt' | wc -l)"
+	if [ "$nfiles" -eq 0 ]; then
+		: >"$out_edges_file"
+		rm -rf "$tmpd"
+		printf '0\n'
+		return 0
+	fi
+
+	local r
+	for r in 1 2 3; do
+		local raw_map="$tmpd/r${r}.map"
+		if [ "$TARGET" = "bind9" ]; then
+			local lport=$((score_port_base + 1))
+			local fport=$((score_port_base))
+			render_bind9_conf "$lport" "$fport" "$tmpd/named.conf"
+			env ${AFL_LD:+LD_LIBRARY_PATH="$AFL_LD"} \
+				NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$lport" \
+				NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80 \
+				"$AFL_SHOWMAP_BIN" -q -e -C -m none -t "$AFL_TIMEOUT_MS" \
+				-i "$corpus_dir" -o "$raw_map" -- \
+				"$AFL_BIN" -n 1 -g -c "$tmpd/named.conf" -A "resolver-afl-symcc:127.0.0.1:$fport" >/dev/null 2>&1 || true
+		else
+			env ${AFL_LD:+LD_LIBRARY_PATH="$AFL_LD"} \
+				"$AFL_SHOWMAP_BIN" -q -e -C -m none -t "$AFL_TIMEOUT_MS" \
+				-i "$corpus_dir" -o "$raw_map" -- \
+				"$AFL_BIN" >/dev/null 2>&1 || true
+		fi
+		if [ -f "$raw_map" ]; then
+			cut -d: -f1 "$raw_map" | sort -u >"$tmpd/r${r}.edges"
+		else
+			: >"$tmpd/r${r}.edges"
+		fi
+	done
+	comm -12 "$tmpd/r1.edges" "$tmpd/r2.edges" | comm -12 - "$tmpd/r3.edges" >"$out_edges_file"
+	local cnt
+	cnt="$(wc -l <"$out_edges_file")"
+	rm -rf "$tmpd"
+	printf '%s\n' "$cnt"
+}
+
+parse_fuzzer_stat() {
+	local stats_file="$1"
+	local key="$2"
+	if [ ! -f "$stats_file" ]; then
+		printf '0\n'
+		return 0
+	fi
+	awk -F':' -v k="$key" '$1 ~ ("^" k "[[:space:]]*$") { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; found=1; exit } END { if (!found) print 0 }' "$stats_file"
+}
+
+parse_time_cpu() {
+	local tf="$1"
+	if [ ! -f "$tf" ]; then
+		printf '0\n'
+		return 0
+	fi
+	awk 'NF==3 && $1 ~ /^[0-9.]+$/ && $2 ~ /^[0-9.]+$/ { u=$1; s=$2; ok=1 } END { if (ok) printf "%.3f\n", u+s; else print "0" }' "$tf"
+}
+
+snapshot_queues() {
+	local afl_out="$1"
+	local snap_dir="$2"
+	rm -rf "$snap_dir"
+	mkdir -p "$snap_dir"
+	local idx=0 f qd
+	for qd in "$afl_out/master/queue" "$afl_out/secondary/queue"; do
+		[ -d "$qd" ] || continue
+		for f in "$qd"/*; do
+			[ -f "$f" ] || continue
+			[ "$(basename "$f")" = "README.txt" ] && continue
+			idx=$((idx + 1))
+			cp -f "$f" "$snap_dir/$(printf '%06d' "$idx")_$(basename "$f")" 2>/dev/null || true
+		done
+	done
+	printf '%s\n' "$idx"
+}
+
+stop_time_wrapped_pid() {
+	local wrapper_pid="$1"
+	[ -n "$wrapper_pid" ] || return 0
+	kill -0 "$wrapper_pid" 2>/dev/null || return 0
+	local child_pids
+	child_pids="$(pgrep -P "$wrapper_pid" 2>/dev/null || true)"
+	if [ -n "$child_pids" ]; then
+		kill -TERM $child_pids 2>/dev/null || true
+	else
+		kill -TERM "$wrapper_pid" 2>/dev/null || true
+	fi
+	local i=0
+	while kill -0 "$wrapper_pid" 2>/dev/null && [ "$i" -lt 48 ]; do
+		sleep 0.25
+		i=$((i + 1))
+	done
+	if kill -0 "$wrapper_pid" 2>/dev/null; then
+		child_pids="$(pgrep -P "$wrapper_pid" 2>/dev/null || true)"
+		[ -n "$child_pids" ] && kill -KILL $child_pids 2>/dev/null || true
+		kill -KILL "$wrapper_pid" 2>/dev/null || true
+	fi
+	wait "$wrapper_pid" 2>/dev/null || true
+}
+
+TS_FILE="$OUTPUT_DIR/timeseries.tsv"
+printf 'elapsed_sec\tstable_unique_edges\tcorpus_imported\tvalid_corpus_size\n' >"$TS_FILE"
+
+AFL_OUT_DIR="$OUTPUT_DIR/afl_out"
+SYMCC_SYNC_DIR="$OUTPUT_DIR/symcc_sync"
+SYMCC_SYNC_QUEUE="$SYMCC_SYNC_DIR/queue"
+RUNTIME_DIR="$OUTPUT_DIR/runtime"
+mkdir -p "$AFL_OUT_DIR" "$RUNTIME_DIR"
+
+IS_HYBRID=0
+MUT_ENV=()
+CMPLOG_ARGS=()
+FOREIGN_ARGS=()
+SYNC_ENV=()
+HELPER_SEL_ENV=(SYMCC_SOLVER_TIMEOUT_MS="$SOLVER_TIMEOUT_MS")
+RUN_AFL_BIN="$AFL_BIN"
+RUN_AFL_LD="$AFL_LD"
+
+case "$ARM" in
+	afl_pp) ;;
+	afl_cmplog)
+		if [ "$TARGET" = "bind9" ]; then
+			# BIND9 uses shared libs in build tree: -c 0 keeps CmpLog libdns.so consistent.
+			RUN_AFL_BIN="$CMPLOG_BIN"
+			RUN_AFL_LD="$CMPLOG_LD"
+			CMPLOG_ARGS=(-c 0)
+		else
+			CMPLOG_ARGS=(-c "$CMPLOG_BIN")
+		fi
+		;;
+	afl_dst1_mutator)
+		[ -f "$MUTATOR_LIB" ] || die "missing $MUTATOR_LIB"
+		MUT_ENV=(AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_LIB")
+		;;
+	full_symcc_afl)
+		IS_HYBRID=1
+		mkdir -p "$SYMCC_SYNC_QUEUE"
+		FOREIGN_ARGS=(-F "$SYMCC_SYNC_QUEUE")
+		SYNC_ENV=(AFL_SYNC_TIME=1 AFL_FINAL_SYNC=1)
+		HELPER_SEL_ENV+=(SYMCC_SELECTIVE_MODE=all)
+		;;
+	selective_symcc_afl)
+		IS_HYBRID=1
+		mkdir -p "$SYMCC_SYNC_QUEUE"
+		FOREIGN_ARGS=(-F "$SYMCC_SYNC_QUEUE")
+		SYNC_ENV=(AFL_SYNC_TIME=1 AFL_FINAL_SYNC=1)
+		[ -n "$SEL_MODE" ] && HELPER_SEL_ENV+=(SYMCC_SELECTIVE_MODE="$SEL_MODE")
+		[ -n "$SEL_RANGES" ] && HELPER_SEL_ENV+=(SYMCC_SYMBOLIC_RANGES="$SEL_RANGES")
+		;;
+	*) die "unsupported arm: $ARM" ;;
+esac
+
+MASTER_TARGET_CMD=()
+SECONDARY_TARGET_CMD=()
+SYMCC_TARGET_CMD=()
+HELPER_SHOWMAP_TARGET_CSV=""
+MASTER_EXTRA_ENV=()
+SECONDARY_EXTRA_ENV=()
+HELPER_EXTRA_ENV=()
+
+if [ "$TARGET" = "bind9" ]; then
+	M_FWD=$((PORT_BASE))
+	M_LST=$((PORT_BASE + 1))
+	S_FWD=$((PORT_BASE + 2))
+	S_LST=$((PORT_BASE + 3))
+	H_FWD=$((PORT_BASE + 4))
+	H_LST=$((PORT_BASE + 5))
+
+	M_CONF="$RUNTIME_DIR/named_master.conf"
+	S_CONF="$RUNTIME_DIR/named_secondary.conf"
+	H_CONF="$RUNTIME_DIR/named_symcc.conf"
+	render_bind9_conf "$M_LST" "$M_FWD" "$M_CONF"
+	render_bind9_conf "$S_LST" "$S_FWD" "$S_CONF"
+	render_bind9_conf "$H_LST" "$H_FWD" "$H_CONF"
+
+	MASTER_EXTRA_ENV=(
+		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$M_LST"
+		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80
+	)
+	SECONDARY_EXTRA_ENV=(
+		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$S_LST"
+		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80
+	)
+	HELPER_EXTRA_ENV=(
+		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$H_LST"
+		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80
+		SYMCC_TARGET_REPLY_TIMEOUT_MS=5000
+		SYMCC_RANDOM_SEED="$RANDOM_SEED"
+	)
+	MASTER_TARGET_CMD=("$RUN_AFL_BIN" -n 1 -g -c "$M_CONF" -A "resolver-afl-symcc:127.0.0.1:$M_FWD")
+	SECONDARY_TARGET_CMD=("$RUN_AFL_BIN" -n 1 -g -c "$S_CONF" -A "resolver-afl-symcc:127.0.0.1:$S_FWD")
+	SYMCC_TARGET_CMD=("$SYMCC_BIN" -n 1 -g -c "$H_CONF" -A "resolver-afl-symcc:127.0.0.1:$H_FWD")
+	HELPER_SHOWMAP_TARGET_CSV="${RUN_AFL_BIN},-n,1,-g,-c,${H_CONF},-A,resolver-afl-symcc:127.0.0.1:${H_FWD}"
+else
+	MASTER_TARGET_CMD=("$RUN_AFL_BIN")
+	SECONDARY_TARGET_CMD=("$RUN_AFL_BIN")
+	SYMCC_TARGET_CMD=("$SYMCC_BIN")
+	HELPER_EXTRA_ENV=(SYMCC_RANDOM_SEED="$RANDOM_SEED")
+fi
+
+MASTER_TIME="$OUTPUT_DIR/master.time"
+WORKER2_TIME="$OUTPUT_DIR/worker2.time"
+MASTER_PID=""
+WORKER2_PID=""
+
+cleanup_workers() {
+	stop_time_wrapped_pid "$MASTER_PID"
+	stop_time_wrapped_pid "$WORKER2_PID"
+}
+trap cleanup_workers EXIT
+
+WALL_START_S="$(date +%s)"
+log "starting $TARGET ($ARM) for ${WALL_SEC}s (2-core equal-wall)"
+
+	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
+		AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+		"${MASTER_EXTRA_ENV[@]}" "${MUT_ENV[@]}" "${SYNC_ENV[@]}" \
+		"$TIME_BIN" -f '%U %S %e' -o "$MASTER_TIME" \
+		"$AFL_FUZZ_BIN" -M master "${CMPLOG_ARGS[@]}" "${FOREIGN_ARGS[@]}" \
+		-V "$WALL_SEC" -s "$RANDOM_SEED" -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
+		"${MASTER_TARGET_CMD[@]}" >"$OUTPUT_DIR/master.log" 2>&1 &
+	MASTER_PID=$!
+
+wait_s=0
+while [ ! -f "$AFL_OUT_DIR/master/fuzzer_stats" ] && [ "$wait_s" -lt 60 ]; do
+	kill -0 "$MASTER_PID" 2>/dev/null || die "AFL master exited prematurely; see $OUTPUT_DIR/master.log"
+	sleep 0.5
+	wait_s=$((wait_s + 1))
+done
+[ -f "$AFL_OUT_DIR/master/fuzzer_stats" ] || die "AFL master did not create fuzzer_stats; see $OUTPUT_DIR/master.log"
+
+if [ "$IS_HYBRID" -eq 1 ]; then
+	helper_t_args=()
+	if [ -n "$HELPER_SHOWMAP_TARGET_CSV" ]; then
+		helper_t_args=(-t "$HELPER_SHOWMAP_TARGET_CSV")
+	fi
+	if [ "$TARGET" = "bind9" ] || [ "$TARGET" = "unbound" ]; then
+		helper_t_args+=(--require-poison-eligible)
+	fi
+	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+		-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_SELECTIVE_RESPONSE_INDEX \
+		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
+		${SYMCC_LD:+SYMCC_TARGET_LD_LIBRARY_PATH="$SYMCC_LD"} \
+		"${HELPER_EXTRA_ENV[@]}" "${HELPER_SEL_ENV[@]}" \
+		"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
+		"$HELPER_BIN" -o "$OUTPUT_DIR" -n "$(basename "$AFL_OUT_DIR")" -a master -v \
+		--foreign-sync-only --symcc-dir "$SYMCC_SYNC_DIR" "${helper_t_args[@]}" -- \
+		"${SYMCC_TARGET_CMD[@]}" >"$OUTPUT_DIR/helper.log" 2>&1 &
+	WORKER2_PID=$!
+else
+	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
+		AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+		"${SECONDARY_EXTRA_ENV[@]}" "${MUT_ENV[@]}" \
+		"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
+		"$AFL_FUZZ_BIN" -S secondary \
+		-V "$WALL_SEC" -s $((RANDOM_SEED + 1)) -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
+		"${SECONDARY_TARGET_CMD[@]}" >"$OUTPUT_DIR/secondary.log" 2>&1 &
+	WORKER2_PID=$!
+fi
+
+elapsed=0
+next_sample="$SAMPLE_INTERVAL_SEC"
+hard_limit=$((WALL_SEC + 90))
+while kill -0 "$MASTER_PID" 2>/dev/null; do
+	sleep 2
+	elapsed=$(( $(date +%s) - WALL_START_S ))
+	if [ "$elapsed" -ge "$hard_limit" ]; then
+		break
+	fi
+	if [ "$SAMPLE_INTERVAL_SEC" -gt 0 ] && [ "$elapsed" -ge "$next_sample" ] && [ "$elapsed" -lt "$WALL_SEC" ]; then
+		snap_dir="$OUTPUT_DIR/snap_tmp"
+		snap_cnt="$(snapshot_queues "$AFL_OUT_DIR" "$snap_dir")"
+		snap_edges="$(score_corpus_3run_denoised "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp" $((PORT_BASE + 80)))"
+		snap_imp="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "corpus_imported")"
+		printf '%s\t%s\t%s\t%s\n' "$elapsed" "$snap_edges" "$snap_imp" "$snap_cnt" >>"$TS_FILE"
+		rm -rf "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp"
+		next_sample=$((next_sample + SAMPLE_INTERVAL_SEC))
+	fi
+done
+
+# Wait for AFL master (-V) to complete its clean AFL_FINAL_SYNC=1 exit, then stop worker 2.
+if kill -0 "$MASTER_PID" 2>/dev/null; then
+	stop_time_wrapped_pid "$MASTER_PID"
+else
+	wait "$MASTER_PID" 2>/dev/null || true
+fi
+MASTER_PID=""
+stop_time_wrapped_pid "$WORKER2_PID"
+WORKER2_PID=""
+trap - EXIT
+
+WALL_ACTUAL_S=$(( $(date +%s) - WALL_START_S ))
+M_CPU="$(parse_time_cpu "$MASTER_TIME")"
+W2_CPU="$(parse_time_cpu "$WORKER2_TIME")"
+TOTAL_CPU_SEC="$(awk -v a="$M_CPU" -v b="$W2_CPU" 'BEGIN { printf "%.3f", a+b }')"
+
+FINAL_CORPUS="$OUTPUT_DIR/final_corpus"
+VALID_CORPUS_SIZE="$(snapshot_queues "$AFL_OUT_DIR" "$FINAL_CORPUS")"
+DENOISED_EDGES_FILE="$OUTPUT_DIR/denoised_edges.txt"
+STABLE_UNIQUE_EDGES="$(score_corpus_3run_denoised "$FINAL_CORPUS" "$DENOISED_EDGES_FILE" $((PORT_BASE + 90)))"
+
+m_execs="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "execs_done")"
+s_execs="$(parse_fuzzer_stat "$AFL_OUT_DIR/secondary/fuzzer_stats" "execs_done")"
+EXECS_DONE=$((m_execs + s_execs))
+CORPUS_IMPORTED="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "corpus_imported")"
+FOREIGN_SYNC_FILES=0
+HELPER_QUEUE_FILES=0
+if [ -d "$AFL_OUT_DIR/master/queue" ]; then
+	FOREIGN_SYNC_FILES="$(find "$AFL_OUT_DIR/master/queue" -maxdepth 1 -type f -name '*sync:foreign_0*' | wc -l)"
+fi
+if [ -d "$SYMCC_SYNC_DIR/queue" ]; then
+	HELPER_QUEUE_FILES="$(find "$SYMCC_SYNC_DIR/queue" -maxdepth 1 -type f ! -name '.tmp_*' | wc -l)"
+fi
+
+SOLVER_TIME_SEC="0"
+if [ -f "$OUTPUT_DIR/helper.log" ]; then
+	SOLVER_TIME_SEC="$(awk '
+		/solving_time/ {
+			for (i=1; i<=NF; i++) {
+				if ($i ~ /"solving_time":/) {
+					gsub(/[^0-9]/, "", $(i+1));
+					if ($(i+1) != "") last = $(i+1) + 0;
+				}
+			}
+		}
+		/New testcase/ { }
+		END { printf "%.3f", last / 1000000.0 }
+	' "$OUTPUT_DIR/helper.log")"
+fi
+
+printf '%s\t%s\t%s\t%s\n' "$WALL_ACTUAL_S" "$STABLE_UNIQUE_EDGES" "$CORPUS_IMPORTED" "$VALID_CORPUS_SIZE" >>"$TS_FILE"
+
+jq -n \
+	--arg target "$TARGET" \
+	--arg arm "$ARM" \
+	--argjson repeat_index "$REPEAT_INDEX" \
+	--arg status "ok" \
+	--argjson stable_unique_edges "$STABLE_UNIQUE_EDGES" \
+	--argjson valid_corpus_size "$VALID_CORPUS_SIZE" \
+	--argjson corpus_imported "$CORPUS_IMPORTED" \
+	--argjson foreign_sync_files "$FOREIGN_SYNC_FILES" \
+	--argjson helper_queue_files "$HELPER_QUEUE_FILES" \
+	--argjson execs_done "$EXECS_DONE" \
+	--argjson wall_sec "$WALL_ACTUAL_S" \
+	--argjson total_cpu_sec "$TOTAL_CPU_SEC" \
+	--argjson worker1_cpu_sec "$M_CPU" \
+	--argjson worker2_cpu_sec "$W2_CPU" \
+	--argjson solver_time_sec "$SOLVER_TIME_SEC" \
+	--arg denoised_edges_file "$DENOISED_EDGES_FILE" \
+	--arg timeseries_file "$TS_FILE" \
+	'{
+		target: $target,
+		arm: $arm,
+		repeat_index: $repeat_index,
+		status: $status,
+		metrics: {
+			stable_unique_edges: $stable_unique_edges,
+			exclusive_edges: 0,
+			valid_corpus_size: $valid_corpus_size,
+			corpus_imported: $corpus_imported,
+			execs_done: $execs_done,
+			wall_sec: $wall_sec,
+			total_cpu_sec: $total_cpu_sec,
+			solver_time_sec: $solver_time_sec
+		},
+		cpu_breakdown: {
+			worker1_cpu_sec: $worker1_cpu_sec,
+			worker2_cpu_sec: $worker2_cpu_sec
+		},
+		foreign_sync_files: $foreign_sync_files,
+		helper_queue_files: $helper_queue_files,
+		denoised_edges_file: $denoised_edges_file,
+		timeseries_file: $timeseries_file
+	}' >"$OUTPUT_DIR/run_result.json"
+
+log "done: stable_edges=$STABLE_UNIQUE_EDGES corpus=$VALID_CORPUS_SIZE imported=$CORPUS_IMPORTED foreign_files=$FOREIGN_SYNC_FILES helper_q=$HELPER_QUEUE_FILES execs=$EXECS_DONE wall=${WALL_ACTUAL_S}s cpu=${TOTAL_CPU_SEC}s"

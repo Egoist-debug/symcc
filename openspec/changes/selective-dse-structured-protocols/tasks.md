@@ -2,27 +2,27 @@
 
 ## 1. 前置门禁 A：混合/选择性符号执行文献补读（论文 §2，Table 1）
 
-- [ ] 1.1 系统整理 6 篇混合/选择性动态符号执行核心代表作（`SymCC` [USENIX Sec'20]、`QSYM` [USENIX Sec'18]、`SymQEMU` [NDSS'21]、`Fuzzolic` [ISSTA'21]、`Driller` [NDSS'16]、`Pangolin` [IEEE S&P'20]）以及 DNS 领域基线（`ResolverFuzz` [USENIX Sec'24]、`ResolFuzz` [ESORICS'23]、`BGF-DR` [*C&S*'26]）的技术假设与局限，沉淀为 `docs/SelectiveDSELiteratureNotes.md` 并冻结论文 Table 1 四维特性对比表（`源码覆盖反馈`、`路径约束求解`、`结构保真选择性符号化`、`进程内无 socket 注入`）；验证所有条目均含可核验发表出处与机制对照依据。
+- [x] 1.1 系统整理 6 篇混合/选择性动态符号执行核心代表作（`SymCC` [USENIX Sec'20]、`QSYM` [USENIX Sec'18]、`SymQEMU` [NDSS'21]、`Fuzzolic` [ISSTA'21]、`Driller` [NDSS'16]、`Pangolin` [IEEE S&P'20]）以及 DNS 领域基线（`ResolverFuzz` [USENIX Sec'24]、`ResolFuzz` [ESORICS'23]、`BGF-DR` [*C&S*'26]）的技术假设与局限，沉淀为 `docs/SelectiveDSELiteratureNotes.md` 并冻结论文 Table 1 四维特性对比表（`源码覆盖反馈`、`路径约束求解`、`结构保真选择性符号化`、`进程内无 socket 注入`）；验证所有条目均含可核验发表出处与机制对照依据。
 
 ## 2. 运行时开放尾区间 `start:` 与 Producer 隔离 / `-F` 同步加固
 
-- [ ] 2.1 在 `runtime/src/Config.cpp` 与 `runtime/src/SelectiveInput.cpp` 中扩展 `SYMCC_SYMBOLIC_RANGES` 支持开放尾区间 `start:`（`[start, EOF)`，按实际已读字节长度安全截断且无整数溢出），对空左端（如 `:12`、`:`）与非法语法维持 fail-closed 报错；补充正向与负向回归用例至 `test/test_runtime_selective_symbolization.sh`，验证重新编译 `libsymcc-rt.so` 后 `bash test/test_runtime_selective_symbolization.sh` 与 `bash test/test_runtime_thread_safety.sh` 全部通过。
-- [ ] 2.2 参数化 `named_experiment/runtime/named.conf`（`__LISTEN_PORT__`/`__FORWARD_PORT__`），在 `named_experiment/run_named_afl_symcc.sh` 中为 AFL master、AFL secondary 与 SymCC helper 渲染独立端口配置；解耦 `SYMCC_REPLY_TIMEOUT_MS`（默认 `5000`）与 `REPLY_TIMEOUT_MS`（`80`），在 `named_experiment/profiles/poison-stateful.env` 默认配置 `SYMCC_SELECTIVE_MODE=dst1_response_sections` 与 `SYMCC_SOLVER_TIMEOUT_MS=500`，并支持 `SYMCC_SELECTIVE_MODE=full` 显式对照开关；新增 `test/test_named_worker_port_isolation.sh` 并验证其与 `bash test/test_named_producer_execution.sh` 通过。
-- [ ] 2.3 在 `util/symcc_fuzzing_cpp` 新增 `--foreign-sync-only`（仅写 `<helper_run_root>/<helper_run_name>/queue`，未传参保持向后兼容），在 `run_named_afl_symcc.sh` 中启用 `afl-fuzz -M master -F <helper_symcc_queue>`、`AFL_SYNC_TIME=1`、`AFL_FINAL_SYNC=1` 以及 2 核同墙钟子进程树 CPU 计量（写入 `producer_execution_manifest.json`）；验证 `xmake b symcc_fuzzing_helper`、新增 `test/test_symcc_foreign_sync_only.sh` 及既有 `test/test_symcc_real_feedback.sh`、`test/test_symcc_afl_coverage_baseline.sh` 全绿。
+- [x] 2.1 在 `runtime/src/Config.cpp` 与 `runtime/src/SelectiveInput.cpp` 中扩展 `SYMCC_SYMBOLIC_RANGES` 支持开放尾区间 `start:`（`[start, EOF)`，按实际已读字节长度安全截断且无整数溢出），对空左端（如 `:12`、`:`）与非法语法维持 fail-closed 报错；补充正向与负向回归用例至 `test/test_runtime_selective_symbolization.sh`，验证重新编译 `libsymcc-rt.so` 后 `bash test/test_runtime_selective_symbolization.sh` 与 `bash test/test_runtime_thread_safety.sh` 全部通过。
+- [x] 2.2 参数化 `named_experiment/runtime/named.conf`（`__LISTEN_PORT__`/`__FORWARD_PORT__`），在 `named_experiment/run_named_afl_symcc.sh` 中为 AFL master、AFL secondary 与 SymCC helper 渲染独立端口配置；解耦 `SYMCC_REPLY_TIMEOUT_MS`（默认 `5000`）与 `REPLY_TIMEOUT_MS`（`80`），在 `named_experiment/profiles/poison-stateful.env` 默认配置 `SYMCC_SELECTIVE_MODE=dst1_response_sections` 与 `SYMCC_SOLVER_TIMEOUT_MS=500`，并支持 `SYMCC_SELECTIVE_MODE=full` 显式对照开关；新增 `test/test_named_worker_port_isolation.sh` 并验证其与 `bash test/test_named_producer_execution.sh` 通过。
+- [x] 2.3 在 `util/symcc_fuzzing_cpp` 新增 `--foreign-sync-only`（仅写 `<helper_run_root>/<helper_run_name>/queue`，未传参保持向后兼容），在 `run_named_afl_symcc.sh` 中启用 `afl-fuzz -M master -F <helper_symcc_queue>`、`AFL_SYNC_TIME=1`、`AFL_FINAL_SYNC=1` 以及 2 核同墙钟子进程树 CPU 计量（写入 `producer_execution_manifest.json`）；验证 `xmake b symcc_fuzzing_helper`、新增 `test/test_symcc_foreign_sync_only.sh` 及既有 `test/test_symcc_real_feedback.sh`、`test/test_symcc_afl_coverage_baseline.sh` 全绿。
 
 ## 3. `dnslab_core` 非参数统计与时间序列导出
 
-- [ ] 3.1 在 `dnslab_core/src/statistics.cpp` 实现两样本双侧 Mann-Whitney U *p*-value（小样本无并列精确 DP + 并列/大样本连续性校正正态近似）与 Vargha-Delaney $\hat{A}_{12}$ 效应量（`n < 3` 或缺失值严格输出 `null`/`NA`），输出至 `statistical_tests.json` 与 `delta_vs_baseline.tsv`，并在 `dnslab_core/test/` 增加对标黄金统计向量的 C++ 单元测试；运行 `xmake b dnslabctl` 与 `xmake test` 验证全部 C++ 单测通过。
-- [ ] 3.2 在 `dnslab_core` 汇总管线中新增周期去噪覆盖采样导出 `timeseries.tsv` 及 2 核同墙钟多目标汇总表（保持既有 3 变体与 `publication-audit` 向后兼容）；验证 `dnslab_core_input_model_and_matrix_test` 与 `bash test/test_publication_readiness_audit.sh` 通过，且模拟多轮数据生成的 `timeseries.tsv` 时间戳单调递增、统计字段合法。
+- [x] 3.1 在 `dnslab_core/src/statistics.cpp` 实现两样本双侧 Mann-Whitney U *p*-value（小样本无并列精确 DP + 并列/大样本连续性校正正态近似）与 Vargha-Delaney $\hat{A}_{12}$ 效应量（`n < 3` 或缺失值严格输出 `null`/`NA`），输出至 `statistical_tests.json` 与 `delta_vs_baseline.tsv`，并在 `dnslab_core/test/` 增加对标黄金统计向量的 C++ 单元测试；运行 `xmake b dnslabctl` 与 `xmake test` 验证全部 C++ 单测通过。
+- [x] 3.2 在 `dnslab_core` 汇总管线中新增周期去噪覆盖采样导出 `timeseries.tsv` 及 2 核同墙钟多目标汇总表（保持既有 3 变体与 `publication-audit` 向后兼容）；验证 `dnslab_core_input_model_and_matrix_test` 与 `bash test/test_publication_readiness_audit.sh` 通过，且模拟多轮数据生成的 `timeseries.tsv` 时间戳单调递增、统计字段合法。
 
 ## 4. 前置门禁 B：多目标构建与本地 4 核 5 分钟冒烟验证
 
-- [ ] 4.1 创建 `experiments/benchmarks/benchmarks.lock.json` 与一键构建/预检脚本 `scripts/build_structured_benchmarks.sh`，锁定并分别构建 `AFL++`、`AFL++ CmpLog`、`SymCC` 三套二进制：覆盖 `BIND9 v9.20.22`、第二款真实 DNS 解析器（优先 `Unbound release-1.24.2`，并备选验证 `dnsmasq v2.92`）、3 个 FuzzBench/OSS-Fuzz 结构化目标（`c-ares` `12:`、`libpcap` `40:`、`libpng` `33:`）以及高吞吐反例目标（`zlib` `2:`）；验证全部源码 commit SHA 与初始种子 SHA-256 锁定一致且二进制链接无误。
-- [ ] 4.2 准备第三方基线（`ResolverFuzz` [USENIX Sec'24]、`ResolFuzz` [ESORICS'23]，及可选 `SymQEMU`）锁定配置与受控本地运行适配器（不可兼容者按 fail-closed 记录诊断日志），并在本地 4 核上对所有目标与可运行基线执行 **5 分钟选择性污点与覆盖冒烟**；验证产出 `smoke_pregate_report.json` 证实每个目标在配置 `start:` / `dst1_*` 区间内产生非零符号字节、未选前导头字节 100% 保持原样且 AFL `-F` 正常导入 `sync:foreign_0`。
+- [x] 4.1 创建 `experiments/benchmarks/benchmarks.lock.json` 与一键构建/预检脚本 `scripts/build_structured_benchmarks.sh`，锁定并分别构建 `AFL++`、`AFL++ CmpLog`、`SymCC` 三套二进制：覆盖 `BIND9 v9.20.22`、第二款真实 DNS 解析器（优先 `Unbound release-1.24.2`，并备选验证 `dnsmasq v2.92`）、3 个 FuzzBench/OSS-Fuzz 结构化目标（`c-ares` `12:`、`libpcap` `40:`、`libpng` `33:`）以及高吞吐反例目标（`zlib` `2:`）；验证全部源码 commit SHA 与初始种子 SHA-256 锁定一致且二进制链接无误。
+- [x] 4.2 准备第三方基线（`ResolverFuzz` [USENIX Sec'24]、`ResolFuzz` [ESORICS'23]，及可选 `SymQEMU`）锁定配置与受控本地运行适配器（不可兼容者按 fail-closed 记录诊断日志），并在本地 4 核上对所有目标与可运行基线执行 **5 分钟选择性污点与覆盖冒烟**；验证产出 `smoke_pregate_report.json` 证实每个目标在配置 `start:` / `dst1_*` 区间内产生非零符号字节、未选前导头字节 100% 保持原样且 AFL `-F` 正常导入 `sync:foreign_0`。
 
 ## 5. 论文 RQ1 敏感性扫描与 RQ2 双真实 DNS 解析器 24h 长跑（Tables 2–3, Figs. 2–3）
 
-- [ ] 5.1 在 `BIND9 v9.20.22` 上执行 RQ1 求解器超时敏感性扫描（`SYMCC_SOLVER_TIMEOUT_MS` ∈ `{100, 250, 500, 1000, 10000}` ms，覆盖 5 类精选 `DST1` 种子与同模式去噪 $C_3 \setminus B_5$ 协议），联合阶段 2 冻结报告 `docs/phase2_go_no_go.json` 产出 `rq1/rq1_solver_timeout_sensitivity.{json,tsv}` 与多粒度对照表；验证未变更种子阴性对照噪声严格为 `0`。
+- [x] 5.1 在 `BIND9 v9.20.22` 上执行 RQ1 求解器超时敏感性扫描（`SYMCC_SOLVER_TIMEOUT_MS` ∈ `{100, 250, 500, 1000, 10000}` ms，覆盖 5 类精选 `DST1` 种子与同模式去噪 $C_3 \setminus B_5$ 协议），联合阶段 2 冻结报告 `docs/phase2_go_no_go.json` 产出 `rq1/rq1_solver_timeout_sensitivity.{json,tsv}` 与多粒度对照表；验证未变更种子阴性对照噪声严格为 `0`。
 - [ ] 5.2 在多核服务器上执行 RQ2 双真实 DNS 解析器（`BIND9 v9.20.22` + 已通过冒烟的第二款解析器 `Unbound`/`dnsmasq`）的 **2 核同墙钟 × 24h × `repeat=3`**（核数充足时可配 `repeat=5`）等算力长跑矩阵，对照 `AFL++`、`AFL++ CmpLog`、`AFL++ + DST1 Mutator`、`Full SymCC + AFL++`、`Selective SymCC + AFL++` 及可运行的 `ResolverFuzz`/`ResolFuzz`；验证 `rq2/summary.{json,tsv}`、`rq2/statistical_tests.json` 与 `rq2/timeseries.tsv` 包含去噪唯一边、独占边、有效种子数、执行时间、95% CI 与 Mann-Whitney U / $\hat{A}_{12}$。
 
 ## 6. 论文 RQ3 FuzzBench / OSS-Fuzz 泛化与反例边界 24h 长跑（Table 4, Fig. 4）
