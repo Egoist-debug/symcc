@@ -173,7 +173,7 @@ render_named_conf() {
 	local forward_port="$3"
 	local dest="$4"
 	mkdir -p "$state_dir"
-	sed "s|__RUNTIME_STATE_DIR__|$state_dir|g; s|55301|$listen_port|g; s|55300|$forward_port|g" \
+	sed "s|__RUNTIME_STATE_DIR__|$state_dir|g; s|__LISTEN_PORT__|$listen_port|g; s|__FORWARD_PORT__|$forward_port|g; s|55301|$listen_port|g; s|55300|$forward_port|g" \
 		"$ROOT_DIR/named_experiment/runtime/named.conf" >"$dest"
 }
 

@@ -1,5 +1,6 @@
 #include "dnslab_core/matrix_runner.hpp"
 
+#include "dnslab_core/aggregation.hpp"
 #include "dnslab_core/evidence_contract.hpp"
 #include "dnslab_core/follow_diff.hpp"
 #include "dnslab_core/json_parser.hpp"
@@ -12,6 +13,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -790,6 +792,7 @@ struct VariantAggregate {
   std::optional<json::Value::Object> BaselineCompareKey;
   std::string BaselineCompareKeyStatus;
   std::map<std::string, MetricStatistics> Aggregates;
+  std::map<std::string, std::vector<std::optional<double>>> MetricSamples;
 };
 
 bool isCompleteContractKey(const json::Value::Object *Payload,
@@ -840,7 +843,9 @@ VariantAggregate aggregateMatrixVariant(
 
     auto Metrics = extractCampaignMetrics(Record.Summary);
     for (const char *Name : kMetricNames) {
-      if (!Metrics.at(Name).has_value()) {
+      const auto &Val = Metrics.at(Name);
+      Output.MetricSamples[Name].push_back(Val);
+      if (!Val.has_value()) {
         MissingAnyMetrics = true;
       }
     }
@@ -1254,6 +1259,10 @@ int runCampaignMatrix(const std::filesystem::path &MatrixFile, double BudgetSec,
         (SummaryOutputDir / "variant_summary.tsv").string();
     SummaryOutputs["delta_vs_baseline_tsv"] =
         (SummaryOutputDir / "delta_vs_baseline.tsv").string();
+    SummaryOutputs["statistical_tests_json"] =
+        (SummaryOutputDir / "statistical_tests.json").string();
+    SummaryOutputs["timeseries_tsv"] =
+        (SummaryOutputDir / "timeseries.tsv").string();
     SummaryOutputs["comparability_tsv"] =
         (SummaryOutputDir / "comparability.tsv").string();
 
@@ -1383,13 +1392,16 @@ int runCampaignMatrix(const std::filesystem::path &MatrixFile, double BudgetSec,
     writeTsvLines(SummaryOutputDir / "variant_summary.tsv", Lines);
   }
 
-  // 3. delta_vs_baseline.tsv
+  // 3. delta_vs_baseline.tsv & statistical_tests.json
   {
     std::vector<std::vector<std::string>> Lines = {
         {"baseline_variant", "variant_name", "metric", "status", "reason",
          "toggle_diff_field", "baseline_mean", "variant_mean", "delta",
-         "baseline_variant_scope"},
+         "baseline_variant_scope", "stat_test_status", "stat_test_method",
+         "mann_whitney_u", "mann_whitney_p_two_sided", "vargha_delaney_a12",
+         "a12_magnitude"},
     };
+    json::Value::Array StatComparisons;
     for (const auto &VariantName : kCanonicalVariants) {
       if (VariantName == kBaselineVariantName) {
         continue;
@@ -1402,6 +1414,24 @@ int runCampaignMatrix(const std::filesystem::path &MatrixFile, double BudgetSec,
         std::string BaseMeanStr = "NA";
         std::string CandMeanStr = "NA";
         std::string DeltaStr = "NA";
+        TwoSampleTestResult StatRes;
+        StatRes.Status =
+            (Delta.Status == "ok") ? "insufficient_runs" : Delta.Status;
+        StatRes.Method = "none";
+        StatRes.A12Magnitude = "NA";
+
+        const auto BaseSampleIt = Baseline.MetricSamples.find(NamePtr);
+        const auto CandSampleIt = Agg.MetricSamples.find(NamePtr);
+        const std::vector<std::optional<double>> EmptySamples;
+        const auto &BaseSamples = (BaseSampleIt != Baseline.MetricSamples.end())
+                                      ? BaseSampleIt->second
+                                      : EmptySamples;
+        const auto &CandSamples = (CandSampleIt != Agg.MetricSamples.end())
+                                      ? CandSampleIt->second
+                                      : EmptySamples;
+        StatRes.N1 = CandSamples.size();
+        StatRes.N2 = BaseSamples.size();
+
         if (Delta.Status == "ok") {
           const auto BIt = Baseline.Aggregates.find(NamePtr);
           const auto CIt = Agg.Aggregates.find(NamePtr);
@@ -1410,13 +1440,53 @@ int runCampaignMatrix(const std::filesystem::path &MatrixFile, double BudgetSec,
             CandMeanStr = formatFloat6(CIt->second.Mean);
             DeltaStr = formatFloat6(CIt->second.Mean - BIt->second.Mean);
           }
+          StatRes = computeMannWhitneyUAndA12Optional(CandSamples, BaseSamples);
         }
+
         Lines.push_back({kBaselineVariantName, VariantName, NamePtr,
                          Delta.Status, Delta.Reason, DiffField, BaseMeanStr,
-                         CandMeanStr, DeltaStr, "matrix_internal"});
+                         CandMeanStr, DeltaStr, "matrix_internal",
+                         StatRes.Status, StatRes.Method,
+                         formatStatOrNa(StatRes.U1),
+                         formatStatOrNa(StatRes.PValueTwoSided),
+                         formatStatOrNa(StatRes.VarghaDelaneyA12),
+                         StatRes.VarghaDelaneyA12.has_value()
+                             ? StatRes.A12Magnitude
+                             : "NA"});
+
+        json::Value::Object CompEntry;
+        CompEntry["baseline_variant"] = kBaselineVariantName;
+        CompEntry["variant_name"] = VariantName;
+        CompEntry["metric"] = std::string(NamePtr);
+        CompEntry["comparability_status"] = Delta.Status;
+        CompEntry["comparability_reason"] = Delta.Reason;
+        const auto BIt = Baseline.Aggregates.find(NamePtr);
+        const auto CIt = Agg.Aggregates.find(NamePtr);
+        CompEntry["baseline_stats"] = (Delta.Status == "ok" &&
+                                       BIt != Baseline.Aggregates.end())
+                                          ? toJson(BIt->second)
+                                          : json::Value(nullptr);
+        CompEntry["variant_stats"] = (Delta.Status == "ok" &&
+                                      CIt != Agg.Aggregates.end())
+                                         ? toJson(CIt->second)
+                                         : json::Value(nullptr);
+        CompEntry["test"] = toJson(StatRes);
+        StatComparisons.emplace_back(std::move(CompEntry));
       }
     }
     writeTsvLines(SummaryOutputDir / "delta_vs_baseline.tsv", Lines);
+
+    json::Value::Object StatPayload;
+    StatPayload["contract_name"] = "nonparametric_statistical_tests";
+    StatPayload["contract_version"] = static_cast<std::int64_t>(1);
+    StatPayload["generated_at"] = utcTimestampNow();
+    StatPayload["matrix_name"] = Config.MatrixName;
+    StatPayload["baseline_variant"] = kBaselineVariantName;
+    StatPayload["statistics_contract"] =
+        json::Value(nonParametricStatisticsContract());
+    StatPayload["comparisons"] = std::move(StatComparisons);
+    json::atomicWriteJson(SummaryOutputDir / "statistical_tests.json",
+                          json::Value(StatPayload), 2);
   }
 
   // 4. comparability.tsv
@@ -1461,6 +1531,57 @@ int runCampaignMatrix(const std::filesystem::path &MatrixFile, double BudgetSec,
       });
     }
     writeTsvLines(SummaryOutputDir / "comparability.tsv", Lines);
+  }
+
+  // 5. timeseries.tsv (periodic coverage snapshots if provided, else run-end snapshot)
+  {
+    std::vector<TimeseriesPoint> Points;
+    for (const auto &VariantName : kCanonicalVariants) {
+      const auto &Recs = RunRecordsByVariant.at(VariantName);
+      for (const auto &Rec : Recs) {
+        const auto SampleFile = Rec.RunDir / "timeseries_samples.tsv";
+        bool LoadedPeriodic = false;
+        if (std::filesystem::is_regular_file(SampleFile)) {
+          const auto Table = parseTsvFile(SampleFile);
+          for (const auto &Row : Table.Rows) {
+            const auto ElIt = Row.find("elapsed_sec");
+            if (ElIt == Row.end()) continue;
+            char *EndPtr = nullptr;
+            const double El = std::strtod(ElIt->second.c_str(), &EndPtr);
+            if (EndPtr == ElIt->second.c_str() || !std::isfinite(El) ||
+                El < 0.0) {
+              continue;
+            }
+            const auto optCol = [&](const std::string &Col) -> std::optional<double> {
+              const auto It = Row.find(Col);
+              if (It == Row.end() || It->second.empty() || It->second == "NA") {
+                return std::nullopt;
+              }
+              char *Ep = nullptr;
+              const double V = std::strtod(It->second.c_str(), &Ep);
+              if (Ep == It->second.c_str() || !std::isfinite(V)) {
+                return std::nullopt;
+              }
+              return V;
+            };
+            Points.push_back({Config.ResolverPair, VariantName, Rec.RepeatIndex,
+                              El, optCol("stable_unique_edges"),
+                              optCol("corpus_imported"),
+                              optCol("valid_corpus_size")});
+            LoadedPeriodic = true;
+          }
+        }
+        if (!LoadedPeriodic) {
+          const auto Metrics = extractCampaignMetrics(Rec.Summary);
+          const auto TotalIt = Metrics.find("total_samples");
+          Points.push_back({Config.ResolverPair, VariantName, Rec.RepeatIndex,
+                            BudgetSec, std::nullopt, std::nullopt,
+                            TotalIt != Metrics.end() ? TotalIt->second
+                                                     : std::nullopt});
+        }
+      }
+    }
+    writeTimeseriesTsv(SummaryOutputDir / "timeseries.tsv", Points);
   }
 
   return 0;
@@ -1725,6 +1846,90 @@ int runProducerManifestInitIdentity(const std::string &Seed) {
   return 0;
 }
 
+struct WorkerTimeSample {
+  bool Measured = false;
+  double UserSec = 0.0;
+  double SysSec = 0.0;
+  double WallSec = 0.0;
+};
+
+WorkerTimeSample parseGnuTimeFile(const std::filesystem::path &TimeFile) {
+  WorkerTimeSample Sample;
+  if (TimeFile.empty() || !std::filesystem::is_regular_file(TimeFile)) {
+    return Sample;
+  }
+  std::ifstream In(TimeFile);
+  if (!In) {
+    return Sample;
+  }
+  std::string Line;
+  while (std::getline(In, Line)) {
+    const std::string Trimmed = trimCopy(Line);
+    if (Trimmed.empty()) {
+      continue;
+    }
+    std::istringstream Iss(Trimmed);
+    double U = 0.0;
+    double S = 0.0;
+    double E = 0.0;
+    std::string Extra;
+    if ((Iss >> U >> S >> E) && !(Iss >> Extra) &&
+        std::isfinite(U) && std::isfinite(S) && std::isfinite(E) &&
+        U >= 0.0 && S >= 0.0 && E >= 0.0) {
+      Sample.Measured = true;
+      Sample.UserSec = U;
+      Sample.SysSec = S;
+      Sample.WallSec = E;
+    }
+  }
+  return Sample;
+}
+
+json::Value::Object workerTimeToJson(const WorkerTimeSample &Sample) {
+  json::Value::Object Obj;
+  Obj["measured"] = Sample.Measured;
+  if (Sample.Measured) {
+    Obj["user_sec"] = Sample.UserSec;
+    Obj["sys_sec"] = Sample.SysSec;
+    Obj["cpu_sec"] = Sample.UserSec + Sample.SysSec;
+    Obj["wall_sec"] = Sample.WallSec;
+  } else {
+    Obj["user_sec"] = json::Value(nullptr);
+    Obj["sys_sec"] = json::Value(nullptr);
+    Obj["cpu_sec"] = json::Value(nullptr);
+    Obj["wall_sec"] = json::Value(nullptr);
+  }
+  return Obj;
+}
+
+std::optional<double> computeWallSecFromStartFile(
+    const std::filesystem::path &StartNsFile) {
+  if (StartNsFile.empty() || !std::filesystem::is_regular_file(StartNsFile)) {
+    return std::nullopt;
+  }
+  std::ifstream In(StartNsFile);
+  std::string Raw;
+  if (!In || !(In >> Raw)) {
+    return std::nullopt;
+  }
+  try {
+    size_t Pos = 0;
+    const long long StartNs = std::stoll(Raw, &Pos, 10);
+    if (Pos != Raw.size() || StartNs <= 0) {
+      return std::nullopt;
+    }
+    const auto NowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    if (NowNs < StartNs) {
+      return 0.0;
+    }
+    return static_cast<double>(NowNs - StartNs) / 1e9;
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
 int runProducerManifestWriteFromEnv() {
   const std::string OutRaw = getEnvString("EXECUTION_MANIFEST_OUT");
   const std::string WorkDirRaw = getEnvString("EXECUTION_MANIFEST_WORK_DIR");
@@ -1934,6 +2139,84 @@ int runProducerManifestWriteFromEnv() {
       "EXECUTION_MANIFEST_SYMCC_STARTED", "EXECUTION_MANIFEST_SYMCC_PID",
       "EXECUTION_MANIFEST_SYMCC_COMMAND");
 
+  json::Value::Object NewVariantSwitches;
+  NewVariantSwitches["ENABLE_DST1_MUTATOR"] =
+      getEnvString("EXECUTION_MANIFEST_ENABLE_DST1_MUTATOR");
+  NewVariantSwitches["ENABLE_SECONDARY"] =
+      getEnvString("EXECUTION_MANIFEST_ENABLE_SECONDARY");
+  NewVariantSwitches["ENABLE_SYMCC"] =
+      getEnvString("EXECUTION_MANIFEST_ENABLE_SYMCC");
+  NewVariantSwitches["SYMCC_SELECTIVE_MODE"] =
+      getEnvString("EXECUTION_MANIFEST_SYMCC_SELECTIVE_MODE");
+  NewVariantSwitches["SYMCC_SOLVER_TIMEOUT_MS"] =
+      getEnvString("EXECUTION_MANIFEST_SYMCC_SOLVER_TIMEOUT_MS");
+  NewVariantSwitches["SYMCC_SYMBOLIC_RANGES"] =
+      getEnvString("EXECUTION_MANIFEST_SYMCC_SYMBOLIC_RANGES");
+  NewVariantSwitches["REPLY_TIMEOUT_MS"] =
+      getEnvString("EXECUTION_MANIFEST_REPLY_TIMEOUT_MS");
+  NewVariantSwitches["SYMCC_REPLY_TIMEOUT_MS"] =
+      getEnvString("EXECUTION_MANIFEST_SYMCC_REPLY_TIMEOUT_MS");
+  NewVariantSwitches["HELPER_FOREIGN_SYNC_ONLY"] =
+      getEnvString("EXECUTION_MANIFEST_FOREIGN_SYNC_ONLY");
+
+  json::Value::Object VariantSwitches = NewVariantSwitches;
+  if (Status != "running") {
+    if (const auto *OldSwitches =
+            extractObjectField(Existing, "variant_switches")) {
+      VariantSwitches = *OldSwitches;
+    }
+  }
+
+  const auto resolveTimePath = [&](const char *EnvName,
+                                   const char *DefaultFileName) {
+    const std::string Raw = trimCopy(getEnvString(EnvName));
+    if (!Raw.empty()) {
+      return std::filesystem::path(Raw);
+    }
+    return WorkDir / "pids" / DefaultFileName;
+  };
+  const WorkerTimeSample MasterTime = parseGnuTimeFile(
+      resolveTimePath("EXECUTION_MANIFEST_MASTER_TIME_FILE", "afl_master.time"));
+  const WorkerTimeSample SecondaryTime = parseGnuTimeFile(resolveTimePath(
+      "EXECUTION_MANIFEST_SECONDARY_TIME_FILE", "afl_secondary.time"));
+  const WorkerTimeSample HelperTime = parseGnuTimeFile(
+      resolveTimePath("EXECUTION_MANIFEST_SYMCC_TIME_FILE", "helper.time"));
+
+  const bool AnyCpuMeasured =
+      MasterTime.Measured || SecondaryTime.Measured || HelperTime.Measured;
+  double TotalCpuSec = 0.0;
+  double MaxWorkerWallSec = 0.0;
+  for (const auto *Sample : {&MasterTime, &SecondaryTime, &HelperTime}) {
+    if (Sample->Measured) {
+      TotalCpuSec += (Sample->UserSec + Sample->SysSec);
+      MaxWorkerWallSec = std::max(MaxWorkerWallSec, Sample->WallSec);
+    }
+  }
+  const auto WallFromStart = computeWallSecFromStartFile(resolveTimePath(
+      "EXECUTION_MANIFEST_WALL_START_NS_FILE", "run_wall_start_ns"));
+
+  json::Value::Object CpuComponentsJson;
+  CpuComponentsJson["afl_master"] = workerTimeToJson(MasterTime);
+  CpuComponentsJson["afl_secondary"] = workerTimeToJson(SecondaryTime);
+  CpuComponentsJson["symcc_helper"] = workerTimeToJson(HelperTime);
+
+  json::Value::Object CpuAccountingJson;
+  if (Status == "running") {
+    CpuAccountingJson["wall_sec"] = json::Value(nullptr);
+    CpuAccountingJson["total_measured_cpu_sec"] = json::Value(nullptr);
+  } else {
+    if (WallFromStart.has_value()) {
+      CpuAccountingJson["wall_sec"] = *WallFromStart;
+    } else if (AnyCpuMeasured) {
+      CpuAccountingJson["wall_sec"] = MaxWorkerWallSec;
+    } else {
+      CpuAccountingJson["wall_sec"] = json::Value(nullptr);
+    }
+    CpuAccountingJson["total_measured_cpu_sec"] =
+        AnyCpuMeasured ? json::Value(TotalCpuSec) : json::Value(nullptr);
+  }
+  CpuAccountingJson["components"] = std::move(CpuComponentsJson);
+
   json::Value::Object Payload;
   Payload["contract_name"] = kProducerExecContractName;
   Payload["contract_version"] = static_cast<std::int64_t>(kContractVersion);
@@ -1951,6 +2234,8 @@ int runProducerManifestWriteFromEnv() {
   Payload["finished_at"] =
       Status == "running" ? json::Value(nullptr) : json::Value(utcTimestampNow());
   Payload["toggles"] = std::move(Toggles);
+  Payload["variant_switches"] = std::move(VariantSwitches);
+  Payload["cpu_accounting"] = std::move(CpuAccountingJson);
   Payload["queue_snapshot"] = std::move(SnapshotJson);
   Payload["components"] = std::move(ComponentsJson);
 

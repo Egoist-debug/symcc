@@ -59,6 +59,7 @@ local function configure_test_target(name, source_file, deps, include_dirs)
         add_cxxflags("-Wall", "-Wextra", "-Wpedantic")
         add_undefines("NDEBUG")
         set_rundir("$(projectdir)")
+        add_tests("default")
 end
 
 configure_test_target(

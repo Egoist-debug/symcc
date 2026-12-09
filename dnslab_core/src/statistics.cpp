@@ -38,6 +38,17 @@ json::Value::Object statisticsContract() {
   return Obj;
 }
 
+json::Value::Object nonParametricStatisticsContract() {
+  json::Value::Object Obj;
+  Obj["significance_test"] = "mann_whitney_u_two_sided";
+  Obj["small_sample_no_ties_method"] = "exact_dp_n_le_20";
+  Obj["asymptotic_method"] = "normal_approx_tie_continuity_corrected";
+  Obj["effect_size"] = "vargha_delaney_a12";
+  Obj["minimum_runs_per_group"] = static_cast<std::int64_t>(3);
+  Obj["a12_thresholds"] = "negligible<0.06,small<0.14,medium<0.21,large>=0.21";
+  return Obj;
+}
+
 double tCritical95(size_t DegreesOfFreedom) {
   if (DegreesOfFreedom < 1U) {
     throw StatisticsError("Student-t 自由度必须大于等于 1");
@@ -108,6 +119,223 @@ json::Value toJson(const MetricStatistics &Input) {
   Obj["standard_error"] = optionalDoubleJson(Input.StandardError);
   Obj["ci95_lower"] = optionalDoubleJson(Input.Ci95Lower);
   Obj["ci95_upper"] = optionalDoubleJson(Input.Ci95Upper);
+  return json::Value(Obj);
+}
+
+std::string classifyA12Magnitude(double A12) {
+  if (!std::isfinite(A12)) {
+    return "NA";
+  }
+  const double Dist = std::fabs(A12 - 0.5);
+  if (Dist < 0.06) {
+    return "negligible";
+  }
+  if (Dist < 0.14) {
+    return "small";
+  }
+  if (Dist < 0.21) {
+    return "medium";
+  }
+  return "large";
+}
+
+TwoSampleTestResult
+computeMannWhitneyUAndA12(const std::vector<double> &Sample1,
+                          const std::vector<double> &Sample2) {
+  for (const double V : Sample1) {
+    if (!std::isfinite(V)) {
+      throw StatisticsError("Sample1 包含非有限数值");
+    }
+  }
+  for (const double V : Sample2) {
+    if (!std::isfinite(V)) {
+      throw StatisticsError("Sample2 包含非有限数值");
+    }
+  }
+
+  TwoSampleTestResult Res;
+  Res.N1 = Sample1.size();
+  Res.N2 = Sample2.size();
+  if (Res.N1 < 3U || Res.N2 < 3U) {
+    Res.Status = "insufficient_runs";
+    Res.Method = "none";
+    Res.A12Magnitude = "NA";
+    return Res;
+  }
+
+  struct PooledObs {
+    double Value = 0.0;
+    int Group = 0;
+  };
+  std::vector<PooledObs> Pooled;
+  Pooled.reserve(Res.N1 + Res.N2);
+  for (const double V : Sample1) {
+    Pooled.push_back({V, 1});
+  }
+  for (const double V : Sample2) {
+    Pooled.push_back({V, 2});
+  }
+  std::sort(Pooled.begin(), Pooled.end(),
+            [](const PooledObs &A, const PooledObs &B) {
+              if (A.Value != B.Value) {
+                return A.Value < B.Value;
+              }
+              return A.Group < B.Group;
+            });
+
+  double RankSum1 = 0.0;
+  bool HasTies = false;
+  double TieSum = 0.0;
+  const size_t TotalN = Pooled.size();
+  size_t Idx = 0U;
+  while (Idx < TotalN) {
+    size_t Next = Idx + 1U;
+    while (Next < TotalN && Pooled[Next].Value == Pooled[Idx].Value) {
+      ++Next;
+    }
+    const size_t TieLen = Next - Idx;
+    if (TieLen > 1U) {
+      HasTies = true;
+      const double Td = static_cast<double>(TieLen);
+      TieSum += (Td * Td * Td - Td);
+    }
+    const double AvgRank =
+        0.5 * static_cast<double>((Idx + 1U) + Next);
+    for (size_t K = Idx; K < Next; ++K) {
+      if (Pooled[K].Group == 1) {
+        RankSum1 += AvgRank;
+      }
+    }
+    Idx = Next;
+  }
+
+  const double N1d = static_cast<double>(Res.N1);
+  const double N2d = static_cast<double>(Res.N2);
+  const double MaxU = N1d * N2d;
+  double U1 = RankSum1 - 0.5 * N1d * (N1d + 1.0);
+  U1 = std::clamp(U1, 0.0, MaxU);
+  double U2 = std::clamp(MaxU - U1, 0.0, MaxU);
+  const double UMin = std::min(U1, U2);
+  const double A12 = std::clamp(U1 / MaxU, 0.0, 1.0);
+
+  double PValue = 1.0;
+  std::string Method;
+  constexpr size_t kExactMaxN = 20U;
+  if (!HasTies && Res.N1 <= kExactMaxN && Res.N2 <= kExactMaxN) {
+    Method = "exact_dp";
+    const size_t MaxUInt = Res.N1 * Res.N2;
+    const size_t TargetU =
+        std::min(MaxUInt, static_cast<size_t>(std::llround(UMin)));
+    // Exact DP: dp[j][u] = number of binary strings of i ones and j zeros with u inversions
+    std::vector<std::vector<double>> Prev(
+        Res.N2 + 1U, std::vector<double>(MaxUInt + 1U, 0.0));
+    for (size_t J = 0U; J <= Res.N2; ++J) {
+      Prev[J][0U] = 1.0;
+    }
+    for (size_t I = 1U; I <= Res.N1; ++I) {
+      std::vector<std::vector<double>> Curr(
+          Res.N2 + 1U, std::vector<double>(MaxUInt + 1U, 0.0));
+      Curr[0U][0U] = 1.0;
+      for (size_t J = 1U; J <= Res.N2; ++J) {
+        const size_t MaxInv = I * J;
+        for (size_t U = 0U; U <= MaxInv; ++U) {
+          double Ways = Curr[J - 1U][U];
+          if (U >= J) {
+            Ways += Prev[J][U - J];
+          }
+          Curr[J][U] = Ways;
+        }
+      }
+      Prev.swap(Curr);
+    }
+
+    double TotalWays = 0.0;
+    double TailWays = 0.0;
+    for (size_t U = 0U; U <= MaxUInt; ++U) {
+      TotalWays += Prev[Res.N2][U];
+      if (U <= TargetU) {
+        TailWays += Prev[Res.N2][U];
+      }
+    }
+    PValue = (TotalWays > 0.0) ? std::min(1.0, 2.0 * (TailWays / TotalWays))
+                               : 1.0;
+  } else {
+    Method = "asymptotic_tie_continuity_corrected";
+    const double Nd = static_cast<double>(TotalN);
+    const double MeanU = 0.5 * MaxU;
+    const double VarU =
+        (MaxU / 12.0) *
+        ((Nd + 1.0) - TieSum / (Nd * (Nd - 1.0)));
+    if (VarU <= 1e-15) {
+      PValue = 1.0;
+    } else {
+      const double SigmaU = std::sqrt(VarU);
+      const double Diff = std::fabs(U1 - MeanU);
+      const double Z = std::max(0.0, Diff - 0.5) / SigmaU;
+      constexpr double kSqrt2 = 1.41421356237309504880;
+      PValue = std::clamp(std::erfc(Z / kSqrt2), 0.0, 1.0);
+    }
+  }
+
+  Res.Status = "ok";
+  Res.Method = std::move(Method);
+  Res.U1 = U1;
+  Res.U2 = U2;
+  Res.UMin = UMin;
+  Res.PValueTwoSided = PValue;
+  Res.VarghaDelaneyA12 = A12;
+  Res.A12Magnitude = classifyA12Magnitude(A12);
+  return Res;
+}
+
+TwoSampleTestResult computeMannWhitneyUAndA12Optional(
+    const std::vector<std::optional<double>> &Sample1,
+    const std::vector<std::optional<double>> &Sample2) {
+  std::vector<double> Clean1;
+  std::vector<double> Clean2;
+  Clean1.reserve(Sample1.size());
+  Clean2.reserve(Sample2.size());
+  bool Missing = false;
+  for (const auto &Item : Sample1) {
+    if (!Item.has_value() || !std::isfinite(*Item)) {
+      Missing = true;
+    } else {
+      Clean1.push_back(*Item);
+    }
+  }
+  for (const auto &Item : Sample2) {
+    if (!Item.has_value() || !std::isfinite(*Item)) {
+      Missing = true;
+    } else {
+      Clean2.push_back(*Item);
+    }
+  }
+  if (Missing) {
+    TwoSampleTestResult Res;
+    Res.Status = "missing_values";
+    Res.Method = "none";
+    Res.N1 = Clean1.size();
+    Res.N2 = Clean2.size();
+    Res.A12Magnitude = "NA";
+    return Res;
+  }
+  return computeMannWhitneyUAndA12(Clean1, Clean2);
+}
+
+json::Value toJson(const TwoSampleTestResult &Input) {
+  json::Value::Object Obj;
+  Obj["status"] = Input.Status;
+  Obj["method"] = Input.Method;
+  Obj["n1"] = static_cast<std::int64_t>(Input.N1);
+  Obj["n2"] = static_cast<std::int64_t>(Input.N2);
+  Obj["u1"] = optionalDoubleJson(Input.U1);
+  Obj["u2"] = optionalDoubleJson(Input.U2);
+  Obj["u_min"] = optionalDoubleJson(Input.UMin);
+  Obj["p_value_two_sided"] = optionalDoubleJson(Input.PValueTwoSided);
+  Obj["vargha_delaney_a12"] = optionalDoubleJson(Input.VarghaDelaneyA12);
+  Obj["a12_magnitude"] =
+      Input.VarghaDelaneyA12.has_value() ? json::Value(Input.A12Magnitude)
+                                         : json::Value(nullptr);
   return json::Value(Obj);
 }
 

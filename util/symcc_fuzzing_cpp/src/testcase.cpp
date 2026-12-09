@@ -54,10 +54,17 @@ std::filesystem::path copy_testcase(const std::filesystem::path& testcase,
   new_name << ",src:" << orig_id;
 
   auto dst = target_dir.path / new_name.str();
+  auto tmp_dst = target_dir.path / (".tmp_" + new_name.str());
   std::error_code ec;
-  std::filesystem::copy_file(testcase, dst, std::filesystem::copy_options::overwrite_existing, ec);
+  std::filesystem::copy_file(testcase, tmp_dst, std::filesystem::copy_options::overwrite_existing, ec);
   if (ec) {
-    throw std::runtime_error("Failed to copy testcase to " + dst.string() + ": " + ec.message());
+    throw std::runtime_error("Failed to copy testcase to " + tmp_dst.string() + ": " + ec.message());
+  }
+  std::filesystem::rename(tmp_dst, dst, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_dst, rm_ec);
+    throw std::runtime_error("Failed to publish testcase to " + dst.string() + ": " + ec.message());
   }
   target_dir.next_id += 1;
   return dst;

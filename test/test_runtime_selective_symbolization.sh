@@ -519,7 +519,7 @@ printf '[PASS] 3. SYMCC_SELECTIVE_RESPONSE_INDEX=1\n'
 
 # 4. Fail-closed validation (bad config & non-DST1 / truncated DST1)
 mkdir -p "$WORKDIR/out_bad"
-for bad_range in "5:2" "-1:4" "abc" "1:2," "3:3" ""; do
+for bad_range in "5:2" "-1:4" "abc" "1:2," "3:3" "" ":12" ":" "12::" "-1:" "12-" "12:abc" "18446744073709551615:"; do
 	if SYMCC_OUTPUT_DIR="$WORKDIR/out_bad" SYMCC_SYMBOLIC_RANGES="$bad_range" \
 		"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" >"$WORKDIR/bad_out" 2>"$WORKDIR/bad_err"
 	then
@@ -1433,5 +1433,134 @@ for bad_seed in truncated late_invalid; do
 	done
 done
 printf '[PASS] 10. Closed-pipe early exits, complete callbacks, and invalid-stream shadow/candidate rejection\n'
+
+# 11. Open-ended tail intervals `start:` (stdin, pipe, FileInput, variable-length EOF, mmap64, DST1 intersection)
+dd if="$WORKDIR/raw32.bin" of="$WORKDIR/raw16.bin" bs=16 count=1 status=none
+cat "$WORKDIR/raw32.bin" "$WORKDIR/raw16.bin" >"$WORKDIR/raw48.bin"
+
+mkdir -p "$WORKDIR/out_open_stdin" "$WORKDIR/out_open_pipe" "$WORKDIR/out_open_file" \
+	"$WORKDIR/out_open_var16" "$WORKDIR/out_open_var48" "$WORKDIR/out_open_zero" \
+	"$WORKDIR/out_open_mix" "$WORKDIR/out_open_overlap" "$WORKDIR/out_open_past_eof" \
+	"$WORKDIR/out_open_mmap" "$WORKDIR/out_open_dst1"
+
+MASK_OPEN_32="$(make_expected_mask 32 12:32)"
+ACT_OPEN_STDIN="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_stdin" \
+	SYMCC_SYMBOLIC_RANGES="12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_stdin.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_STDIN" = "$MASK_OPEN_32" ] || {
+	printf 'ASSERT FAIL: open-ended 12: stdin mask mismatch\nexp: %s\nact: %s\n' "$MASK_OPEN_32" "$ACT_OPEN_STDIN" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/raw32.bin" "$WORKDIR/out_open_stdin" "$MASK_OPEN_32"
+jq -e '.parse_ok == true and .total_bytes == 32 and .symbolic_bytes == 20 and .resolved_intervals == [[12, 32]]' \
+	"$WORKDIR/stats_open_stdin.json" >/dev/null || {
+	printf 'ASSERT FAIL: stats_open_stdin.json mismatch:\n' >&2
+	cat "$WORKDIR/stats_open_stdin.json" >&2
+	exit 1
+}
+
+ACT_OPEN_PIPE="$(cat "$WORKDIR/raw32.bin" | SYMCC_OUTPUT_DIR="$WORKDIR/out_open_pipe" \
+	SYMCC_SYMBOLIC_RANGES="12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_pipe.json" \
+	"$WORKDIR/selective_target" stdin 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_PIPE" = "$MASK_OPEN_32" ] || {
+	printf 'ASSERT FAIL: open-ended 12: pipe mask mismatch\nexp: %s\nact: %s\n' "$MASK_OPEN_32" "$ACT_OPEN_PIPE" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/raw32.bin" "$WORKDIR/out_open_pipe" "$MASK_OPEN_32"
+jq -e '.parse_ok == true and .total_bytes == 32 and .symbolic_bytes == 20 and .resolved_intervals == [[12, 32]]' \
+	"$WORKDIR/stats_open_pipe.json" >/dev/null || {
+	printf 'ASSERT FAIL: stats_open_pipe.json mismatch:\n' >&2
+	cat "$WORKDIR/stats_open_pipe.json" >&2
+	exit 1
+}
+
+ACT_OPEN_FILE="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_file" \
+	SYMCC_INPUT_FILE="$WORKDIR/raw32.bin" \
+	SYMCC_SYMBOLIC_RANGES="12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_file.json" \
+	"$WORKDIR/selective_target" file "$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_FILE" = "$MASK_OPEN_32" ] || {
+	printf 'ASSERT FAIL: open-ended 12: FileInput mask mismatch\nexp: %s\nact: %s\n' "$MASK_OPEN_32" "$ACT_OPEN_FILE" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/raw32.bin" "$WORKDIR/out_open_file" "$MASK_OPEN_32"
+jq -e '.parse_ok == true and .total_bytes == 32 and .symbolic_bytes == 20 and .resolved_intervals == [[12, 32]]' \
+	"$WORKDIR/stats_open_file.json" >/dev/null
+
+MASK_OPEN_16="$(make_expected_mask 16 12:16)"
+ACT_OPEN_16="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_var16" SYMCC_SYMBOLIC_RANGES="12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_16.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw16.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_16" = "$MASK_OPEN_16" ] || {
+	printf 'ASSERT FAIL: open-ended 12: on 16B input mismatch\nexp: %s\nact: %s\n' "$MASK_OPEN_16" "$ACT_OPEN_16" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/raw16.bin" "$WORKDIR/out_open_var16" "$MASK_OPEN_16"
+jq -e '.total_bytes == 16 and .symbolic_bytes == 4 and .resolved_intervals == [[12, 16]]' "$WORKDIR/stats_open_16.json" >/dev/null
+
+MASK_OPEN_48="$(make_expected_mask 48 12:48)"
+ACT_OPEN_48="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_var48" SYMCC_SYMBOLIC_RANGES="12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_48.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw48.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_48" = "$MASK_OPEN_48" ] || {
+	printf 'ASSERT FAIL: open-ended 12: on 48B input mismatch\nexp: %s\nact: %s\n' "$MASK_OPEN_48" "$ACT_OPEN_48" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/raw48.bin" "$WORKDIR/out_open_var48" "$MASK_OPEN_48"
+jq -e '.total_bytes == 48 and .symbolic_bytes == 36 and .resolved_intervals == [[12, 48]]' "$WORKDIR/stats_open_48.json" >/dev/null
+
+MASK_OPEN_ZERO="$(make_expected_mask 32 0:32)"
+ACT_OPEN_ZERO="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_zero" SYMCC_SYMBOLIC_RANGES="0:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_zero.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_ZERO" = "$MASK_OPEN_ZERO" ]
+jq -e '.total_bytes == 32 and .symbolic_bytes == 32 and .resolved_intervals == [[0, 32]]' "$WORKDIR/stats_open_zero.json" >/dev/null
+
+MASK_OPEN_MIX="$(make_expected_mask 32 2:5 20:32)"
+ACT_OPEN_MIX="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_mix" SYMCC_SYMBOLIC_RANGES="2:5,20:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_mix.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_MIX" = "$MASK_OPEN_MIX" ]
+assert_emitted_unchanged_outside "$WORKDIR/raw32.bin" "$WORKDIR/out_open_mix" "$MASK_OPEN_MIX"
+jq -e '.symbolic_bytes == 15 and .resolved_intervals == [[2, 5], [20, 32]]' "$WORKDIR/stats_open_mix.json" >/dev/null
+
+MASK_OPEN_OVERLAP="$(make_expected_mask 32 2:32)"
+ACT_OPEN_OVERLAP="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_overlap" SYMCC_SYMBOLIC_RANGES="2:15,12:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_overlap.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_OVERLAP" = "$MASK_OPEN_OVERLAP" ]
+assert_emitted_unchanged_outside "$WORKDIR/raw32.bin" "$WORKDIR/out_open_overlap" "$MASK_OPEN_OVERLAP"
+jq -e '.symbolic_bytes == 30 and .resolved_intervals == [[2, 32]]' "$WORKDIR/stats_open_overlap.json" >/dev/null
+
+MASK_OPEN_PAST="$(make_expected_mask 32)"
+ACT_OPEN_PAST="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_past_eof" SYMCC_SYMBOLIC_RANGES="100:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_past.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/raw32.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_PAST" = "$MASK_OPEN_PAST" ]
+[ -z "$(find "$WORKDIR/out_open_past_eof" -maxdepth 1 -type f)" ]
+jq -e '.parse_ok == true and .total_bytes == 32 and .symbolic_bytes == 0 and .resolved_intervals == []' \
+	"$WORKDIR/stats_open_past.json" >/dev/null
+
+MASK_OPEN_MMAP="$(make_expected_mask 16 4:16)"
+ACT_OPEN_MMAP="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_mmap" \
+	SYMCC_INPUT_FILE="$WORKDIR/mmap4112.bin" \
+	SYMCC_SYMBOLIC_RANGES="4100:" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_open_mmap.json" \
+	"$WORKDIR/selective_target" mmap "$WORKDIR/mmap4112.bin" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_MMAP" = "$MASK_OPEN_MMAP" ]
+jq -e '.symbolic_bytes == 12 and .resolved_intervals == [[4100, 4112]]' "$WORKDIR/stats_open_mmap.json" >/dev/null
+
+ACT_OPEN_DST1="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_dst1" \
+	SYMCC_SELECTIVE_MODE="dst1_response_rdata" \
+	SYMCC_SYMBOLIC_RANGES="${R1_START}:" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/multi.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_OPEN_DST1" = "$MASK_IDX1" ] || {
+	printf 'ASSERT FAIL: open-ended DST1 intersection mismatch\nexp: %s\nact: %s\n' "$MASK_IDX1" "$ACT_OPEN_DST1" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/multi.dst1" "$WORKDIR/out_open_dst1" "$MASK_IDX1"
+printf '[PASS] 11. Open-ended tail intervals start: (stdin, pipe, FileInput, variable EOF, mmap64, DST1 intersection)\n'
 
 printf 'PASS: runtime selective symbolization suite passed\n'

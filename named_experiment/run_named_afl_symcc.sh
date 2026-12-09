@@ -62,10 +62,34 @@ HELPER_LOG="$LOG_DIR/helper_persistent.log"
 MASTER_PID="$PID_DIR/afl_master.pid"
 SECONDARY_PID="$PID_DIR/afl_secondary.pid"
 HELPER_PID="$PID_DIR/helper.pid"
+MASTER_TIME_FILE="$PID_DIR/afl_master.time"
+SECONDARY_TIME_FILE="$PID_DIR/afl_secondary.time"
+HELPER_TIME_FILE="$PID_DIR/helper.time"
+RUN_WALL_START_NS_FILE="$PID_DIR/run_wall_start_ns"
 
-MUTATOR_ADDR="${MUTATOR_ADDR:-127.0.0.1:55300}"
-TARGET_ADDR="${TARGET_ADDR:-127.0.0.1:55301}"
+WORKER_PORT_BASE="${WORKER_PORT_BASE:-55300}"
+MUTATOR_ADDR="${MUTATOR_ADDR:-127.0.0.1:${WORKER_PORT_BASE}}"
+TARGET_ADDR="${TARGET_ADDR:-127.0.0.1:$((WORKER_PORT_BASE + 1))}"
+MASTER_FORWARD_PORT="${MASTER_FORWARD_PORT:-}"
+MASTER_LISTEN_PORT="${MASTER_LISTEN_PORT:-}"
+SECONDARY_FORWARD_PORT="${SECONDARY_FORWARD_PORT:-}"
+SECONDARY_LISTEN_PORT="${SECONDARY_LISTEN_PORT:-}"
+SYMCC_FORWARD_PORT="${SYMCC_FORWARD_PORT:-}"
+SYMCC_LISTEN_PORT="${SYMCC_LISTEN_PORT:-}"
+MASTER_RUNTIME_STATE_DIR=""
+MASTER_NAMED_CONF=""
+SECONDARY_RUNTIME_STATE_DIR=""
+SECONDARY_NAMED_CONF=""
+SYMCC_RUNTIME_STATE_DIR=""
+SYMCC_NAMED_CONF=""
+MASTER_MUTATOR_ADDR=""
+MASTER_TARGET_ADDR=""
+SECONDARY_MUTATOR_ADDR=""
+SECONDARY_TARGET_ADDR=""
+SYMCC_MUTATOR_ADDR=""
+SYMCC_TARGET_ADDR=""
 REPLY_TIMEOUT_MS="${REPLY_TIMEOUT_MS:-}"
+SYMCC_REPLY_TIMEOUT_MS="${SYMCC_REPLY_TIMEOUT_MS:-}"
 JOBS="${JOBS:-2}"
 AFL_TIMEOUT_MS="${AFL_TIMEOUT_MS:-}"
 SEED_TIMEOUT_SEC="${SEED_TIMEOUT_SEC:-15}"
@@ -100,6 +124,9 @@ TRANSCRIPT_GEN_TARGET="${TRANSCRIPT_GEN_TARGET:-}"
 HELPER_NAME="${HELPER_NAME:-symcc}"
 HELPER_RUN_ROOT="${HELPER_RUN_ROOT:-$WORK_DIR}"
 HELPER_RUN_NAME="${HELPER_RUN_NAME:-$(basename "$AFL_OUT_DIR")}"
+HELPER_FOREIGN_SYNC_ONLY="${HELPER_FOREIGN_SYNC_ONLY:-1}"
+HELPER_SYMCC_DIR="${HELPER_SYMCC_DIR:-$WORK_DIR/symcc_sync}"
+HELPER_SYMCC_QUEUE="$HELPER_SYMCC_DIR/queue"
 USE_TMUX="${USE_TMUX:-1}"
 SHOW_AFL_UI="${SHOW_AFL_UI:-1}"
 MASTER_SESSION="${MASTER_SESSION:-named_afl_master}"
@@ -293,16 +320,38 @@ apply_profile_semantic_defaults() {
 	NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS="${NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS:-100000}"
 }
 
+validate_selective_mode() {
+	case "${SYMCC_SELECTIVE_MODE:-}" in
+	""|full|all|dst1_response_rdata|dst1_response_sections|dst1_response_full)
+		;;
+	*)
+		die "未知 SYMCC_SELECTIVE_MODE: ${SYMCC_SELECTIVE_MODE}（仅支持 full|all|dst1_response_rdata|dst1_response_sections|dst1_response_full）"
+		;;
+	esac
+}
+
+resolve_effective_symcc_selective_mode() {
+	case "${SYMCC_SELECTIVE_MODE:-}" in
+	full)
+		printf '%s' "all"
+		;;
+	*)
+		printf '%s' "${SYMCC_SELECTIVE_MODE:-}"
+		;;
+	esac
+}
+
 validate_component_switches() {
 	local name=""
 	local value=""
-	for name in ENABLE_SECONDARY ENABLE_DST1_MUTATOR DST1_MUTATOR_ONLY ENABLE_SYMCC ENABLE_CACHE_DELTA ENABLE_TRIAGE; do
+	for name in ENABLE_SECONDARY ENABLE_DST1_MUTATOR DST1_MUTATOR_ONLY ENABLE_SYMCC ENABLE_CACHE_DELTA ENABLE_TRIAGE HELPER_FOREIGN_SYNC_ONLY; do
 		value="${!name}"
 		case "$value" in
 		0|1) ;;
 		*) die "$name 仅允许 0 或 1（当前: ${value:-<空>}）" ;;
 		esac
 	done
+	validate_selective_mode
 }
 
 show_semantic_config_summary() {
@@ -316,6 +365,10 @@ show_semantic_config_summary() {
 	printf '  %-14s %s\n' "dst1_mutator" "$ENABLE_DST1_MUTATOR"
 	printf '  %-14s %s\n' "symcc" "$ENABLE_SYMCC"
 	printf '  %-14s %s\n' "mutator_only" "$DST1_MUTATOR_ONLY"
+	printf '  %-14s %s\n' "selective" "${SYMCC_SELECTIVE_MODE:-<unset>}"
+	printf '  %-14s %s\n' "solver_ms" "${SYMCC_SOLVER_TIMEOUT_MS:-<unset>}"
+	printf '  %-14s %s\n' "reply_ms" "${REPLY_TIMEOUT_MS:-<unset>}"
+	printf '  %-14s %s\n' "sym_reply_ms" "${SYMCC_REPLY_TIMEOUT_MS:-<unset>}"
 	printf '  %-14s %s\n' "reload_sec" "$frontier_reload_sec"
 	printf '  %-14s %s\n' "retry_limit" "$frontier_retry_limit"
 	printf '  %-28s %s\n' "transcript_format_version" "$TRANSCRIPT_FORMAT_VERSION"
@@ -400,11 +453,42 @@ initialize_execution_identity() {
 component_pid() {
 	local pidfile="$1"
 	local session="$2"
+	local pane_pid="" child_pid="" comm=""
 	if tmux_session_alive "$session"; then
-		tmux list-panes -t "$session" -F '#{pane_pid}' 2>/dev/null | head -n 1
+		pane_pid="$(tmux list-panes -t "$session" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
+		if [ -n "$pane_pid" ]; then
+			comm="$(ps -p "$pane_pid" -o comm= 2>/dev/null | tr -d '[:space:]' || true)"
+			if [ "$comm" = "time" ]; then
+				for _ in $(seq 1 50); do
+					child_pid="$(pgrep -P "$pane_pid" 2>/dev/null | head -n 1 || true)"
+					[ -n "$child_pid" ] && break
+					sleep 0.01
+				done
+				if [ -n "$child_pid" ]; then
+					printf '%s\n' "$child_pid"
+					return 0
+				fi
+			fi
+			printf '%s\n' "$pane_pid"
+		fi
 	elif pid_is_alive "$pidfile"; then
 		cat "$pidfile"
 	fi
+}
+
+wait_for_time_wrappers() {
+	local tf="" tpid=""
+	for tf in "${MASTER_PID}.timepid" "${SECONDARY_PID}.timepid" "${HELPER_PID}.timepid"; do
+		[ -f "$tf" ] || continue
+		tpid="$(cat "$tf" 2>/dev/null || true)"
+		if [ -n "$tpid" ]; then
+			for _ in $(seq 1 50); do
+				kill -0 "$tpid" 2>/dev/null || break
+				sleep 0.01
+			done
+		fi
+		rm -f "$tf"
+	done
 }
 
 write_execution_manifest() {
@@ -416,6 +500,9 @@ write_execution_manifest() {
 	local symcc_pid=""
 
 	mkdir -p "$(dirname "$EXECUTION_MANIFEST_FILE")"
+	if [ "$status" != "running" ]; then
+		wait_for_time_wrappers
+	fi
 	master_pid="$(component_pid "$MASTER_PID" "$MASTER_SESSION" || true)"
 	secondary_pid="$(component_pid "$SECONDARY_PID" "$SECONDARY_SESSION" || true)"
 	symcc_pid="$(component_pid "$HELPER_PID" "$HELPER_SESSION" || true)"
@@ -437,6 +524,16 @@ write_execution_manifest() {
 		EXECUTION_MANIFEST_ENABLE_CACHE_DELTA="$ENABLE_CACHE_DELTA" \
 		EXECUTION_MANIFEST_ENABLE_TRIAGE="$ENABLE_TRIAGE" \
 		EXECUTION_MANIFEST_ENABLE_SYMCC="$ENABLE_SYMCC" \
+		EXECUTION_MANIFEST_SYMCC_SELECTIVE_MODE="$SYMCC_SELECTIVE_MODE" \
+		EXECUTION_MANIFEST_SYMCC_SOLVER_TIMEOUT_MS="$SYMCC_SOLVER_TIMEOUT_MS" \
+		EXECUTION_MANIFEST_SYMCC_SYMBOLIC_RANGES="$SYMCC_SYMBOLIC_RANGES" \
+		EXECUTION_MANIFEST_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS" \
+		EXECUTION_MANIFEST_SYMCC_REPLY_TIMEOUT_MS="$SYMCC_REPLY_TIMEOUT_MS" \
+		EXECUTION_MANIFEST_FOREIGN_SYNC_ONLY="$HELPER_FOREIGN_SYNC_ONLY" \
+		EXECUTION_MANIFEST_MASTER_TIME_FILE="$MASTER_TIME_FILE" \
+		EXECUTION_MANIFEST_SECONDARY_TIME_FILE="$SECONDARY_TIME_FILE" \
+		EXECUTION_MANIFEST_SYMCC_TIME_FILE="$HELPER_TIME_FILE" \
+		EXECUTION_MANIFEST_WALL_START_NS_FILE="$RUN_WALL_START_NS_FILE" \
 		EXECUTION_MANIFEST_MASTER_STARTED="$AFL_MASTER_STARTED" \
 		EXECUTION_MANIFEST_SECONDARY_STARTED="$AFL_SECONDARY_STARTED" \
 		EXECUTION_MANIFEST_SYMCC_STARTED="$SYMCC_HELPER_STARTED" \
@@ -534,6 +631,7 @@ load_profile() {
 		;;
 	esac
 	: "${REPLY_TIMEOUT_MS:=50}"
+	: "${SYMCC_REPLY_TIMEOUT_MS:=5000}"
 	: "${AFL_TIMEOUT_MS:=3000+}"
 	: "${ENABLE_SECONDARY:=1}"
 	: "${ENABLE_SYMCC:=1}"
@@ -567,13 +665,112 @@ sample_source_dir() {
 	fi
 }
 
-prepare_named_conf() {
+extract_port_or_default() {
+	local addr="$1"
+	local fallback="$2"
+	local candidate="${addr##*:}"
+	case "$candidate" in
+	""|*[!0-9]*)
+		printf '%s' "$fallback"
+		;;
+	*)
+		printf '%s' "$candidate"
+		;;
+	esac
+}
+
+validate_port_number() {
+	local label="$1"
+	local value="$2"
+	case "$value" in
+	""|*[!0-9]*)
+		die "非法端口号 $label=$value"
+		;;
+	esac
+	if [ "$value" -lt 1024 ] || [ "$value" -gt 65535 ]; then
+		die "端口号越界 $label=$value（要求 1024..65535）"
+	fi
+}
+
+resolve_worker_ports() {
+	case "$WORKER_PORT_BASE" in
+	""|*[!0-9]*)
+		die "非法 WORKER_PORT_BASE=$WORKER_PORT_BASE"
+		;;
+	esac
+	if [ "$WORKER_PORT_BASE" -lt 1024 ] || [ "$WORKER_PORT_BASE" -gt 65520 ]; then
+		die "WORKER_PORT_BASE 越界: $WORKER_PORT_BASE（要求 1024..65520）"
+	fi
+
+	MASTER_FORWARD_PORT="${MASTER_FORWARD_PORT:-$WORKER_PORT_BASE}"
+	MASTER_LISTEN_PORT="${MASTER_LISTEN_PORT:-$((WORKER_PORT_BASE + 1))}"
+	SECONDARY_FORWARD_PORT="${SECONDARY_FORWARD_PORT:-$((WORKER_PORT_BASE + 2))}"
+	SECONDARY_LISTEN_PORT="${SECONDARY_LISTEN_PORT:-$((WORKER_PORT_BASE + 3))}"
+	SYMCC_FORWARD_PORT="${SYMCC_FORWARD_PORT:-$((WORKER_PORT_BASE + 4))}"
+	SYMCC_LISTEN_PORT="${SYMCC_LISTEN_PORT:-$((WORKER_PORT_BASE + 5))}"
+
+	validate_port_number "MASTER_FORWARD_PORT" "$MASTER_FORWARD_PORT"
+	validate_port_number "MASTER_LISTEN_PORT" "$MASTER_LISTEN_PORT"
+	validate_port_number "SECONDARY_FORWARD_PORT" "$SECONDARY_FORWARD_PORT"
+	validate_port_number "SECONDARY_LISTEN_PORT" "$SECONDARY_LISTEN_PORT"
+	validate_port_number "SYMCC_FORWARD_PORT" "$SYMCC_FORWARD_PORT"
+	validate_port_number "SYMCC_LISTEN_PORT" "$SYMCC_LISTEN_PORT"
+
+	local unique_ports
+	unique_ports="$(printf '%s\n' \
+		"$MASTER_FORWARD_PORT" "$MASTER_LISTEN_PORT" \
+		"$SECONDARY_FORWARD_PORT" "$SECONDARY_LISTEN_PORT" \
+		"$SYMCC_FORWARD_PORT" "$SYMCC_LISTEN_PORT" | sort -u | wc -l)"
+	if [ "$unique_ports" -ne 6 ]; then
+		die "worker 端口分配存在冲突: master=${MASTER_FORWARD_PORT}/${MASTER_LISTEN_PORT}, secondary=${SECONDARY_FORWARD_PORT}/${SECONDARY_LISTEN_PORT}, symcc=${SYMCC_FORWARD_PORT}/${SYMCC_LISTEN_PORT}"
+	fi
+
+	MASTER_MUTATOR_ADDR="127.0.0.1:${MASTER_FORWARD_PORT}"
+	MASTER_TARGET_ADDR="127.0.0.1:${MASTER_LISTEN_PORT}"
+	SECONDARY_MUTATOR_ADDR="127.0.0.1:${SECONDARY_FORWARD_PORT}"
+	SECONDARY_TARGET_ADDR="127.0.0.1:${SECONDARY_LISTEN_PORT}"
+	SYMCC_MUTATOR_ADDR="127.0.0.1:${SYMCC_FORWARD_PORT}"
+	SYMCC_TARGET_ADDR="127.0.0.1:${SYMCC_LISTEN_PORT}"
+
+	MASTER_RUNTIME_STATE_DIR="$RUNTIME_STATE_DIR/master"
+	MASTER_NAMED_CONF="$MASTER_RUNTIME_STATE_DIR/named.conf"
+	SECONDARY_RUNTIME_STATE_DIR="$RUNTIME_STATE_DIR/secondary"
+	SECONDARY_NAMED_CONF="$SECONDARY_RUNTIME_STATE_DIR/named.conf"
+	SYMCC_RUNTIME_STATE_DIR="$RUNTIME_STATE_DIR/symcc"
+	SYMCC_NAMED_CONF="$SYMCC_RUNTIME_STATE_DIR/named.conf"
+}
+
+render_named_conf_file() {
+	local state_dir="$1"
+	local listen_port="$2"
+	local forward_port="$3"
+	local dest_conf="$4"
 	local runtime_dir_escaped
 
 	require_file "$NAMED_CONF_TEMPLATE"
-	runtime_dir_escaped="$(printf '%s' "$RUNTIME_STATE_DIR" | sed 's/[&|]/\\&/g')"
-	sed "s|__RUNTIME_STATE_DIR__|$runtime_dir_escaped|g" \
-		"$NAMED_CONF_TEMPLATE" >"$NAMED_CONF"
+	mkdir -p "$state_dir" "$(dirname "$dest_conf")"
+	runtime_dir_escaped="$(printf '%s' "$state_dir" | sed 's/[&|]/\\&/g')"
+	sed \
+		-e "s|__RUNTIME_STATE_DIR__|$runtime_dir_escaped|g" \
+		-e "s|__LISTEN_PORT__|$listen_port|g" \
+		-e "s|__FORWARD_PORT__|$forward_port|g" \
+		"$NAMED_CONF_TEMPLATE" >"$dest_conf"
+}
+
+prepare_worker_named_confs() {
+	resolve_worker_ports
+	render_named_conf_file "$MASTER_RUNTIME_STATE_DIR" "$MASTER_LISTEN_PORT" "$MASTER_FORWARD_PORT" "$MASTER_NAMED_CONF"
+	render_named_conf_file "$SECONDARY_RUNTIME_STATE_DIR" "$SECONDARY_LISTEN_PORT" "$SECONDARY_FORWARD_PORT" "$SECONDARY_NAMED_CONF"
+	render_named_conf_file "$SYMCC_RUNTIME_STATE_DIR" "$SYMCC_LISTEN_PORT" "$SYMCC_FORWARD_PORT" "$SYMCC_NAMED_CONF"
+}
+
+prepare_named_conf() {
+	resolve_worker_ports
+	local default_listen_port default_forward_port
+	default_listen_port="$(extract_port_or_default "$TARGET_ADDR" "$MASTER_LISTEN_PORT")"
+	default_forward_port="$(extract_port_or_default "$MUTATOR_ADDR" "$MASTER_FORWARD_PORT")"
+	render_named_conf_file "$RUNTIME_STATE_DIR" "$default_listen_port" "$default_forward_port" "$NAMED_CONF"
+	prepare_worker_named_confs
 }
 
 afl_ld_library_path() {
@@ -1389,48 +1586,78 @@ quote_cmd() {
 stop_pidfile() {
 	local pidfile="$1"
 	local name="$2"
+	local timepidfile="${pidfile}.timepid"
+	local tpid=""
 
 	if ! pid_is_alive "$pidfile"; then
 		rm -f "$pidfile"
-		return 0
+	else
+		local pid
+		pid="$(cat "$pidfile")"
+		log "停止 $name (pid=$pid)"
+		kill "$pid" 2>/dev/null || true
+		for _ in $(seq 1 10); do
+			if ! kill -0 "$pid" 2>/dev/null; then
+				break
+			fi
+			sleep 1
+		done
+		if kill -0 "$pid" 2>/dev/null; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
+		rm -f "$pidfile"
 	fi
 
-	local pid
-	pid="$(cat "$pidfile")"
-	log "停止 $name (pid=$pid)"
-	kill "$pid" 2>/dev/null || true
-	for _ in $(seq 1 10); do
-		if ! kill -0 "$pid" 2>/dev/null; then
-			break
+	if [ -f "$timepidfile" ]; then
+		tpid="$(cat "$timepidfile" 2>/dev/null || true)"
+		if [ -n "$tpid" ]; then
+			for _ in $(seq 1 50); do
+				kill -0 "$tpid" 2>/dev/null || break
+				sleep 0.02
+			done
 		fi
-		sleep 1
-	done
-	if kill -0 "$pid" 2>/dev/null; then
-		kill -9 "$pid" 2>/dev/null || true
+		rm -f "$timepidfile"
 	fi
-	rm -f "$pidfile"
+}
+
+stop_tmux_session() {
+	local session="$1"
+	tmux_session_alive "$session" || return 0
+	local child_pid=""
+	child_pid="$(component_pid "" "$session" || true)"
+	if [ -n "$child_pid" ]; then
+		kill "$child_pid" 2>/dev/null || true
+		for _ in $(seq 1 50); do
+			tmux_session_alive "$session" || return 0
+			sleep 0.1
+		done
+	fi
+	tmux kill-session -t "$session" 2>/dev/null || true
 }
 
 stop_all() {
 	if tmux_enabled; then
-		tmux kill-session -t "$HELPER_SESSION" 2>/dev/null || true
-		tmux kill-session -t "$SECONDARY_SESSION" 2>/dev/null || true
-		tmux kill-session -t "$MASTER_SESSION" 2>/dev/null || true
+		stop_tmux_session "$HELPER_SESSION"
+		stop_tmux_session "$SECONDARY_SESSION"
+		stop_tmux_session "$MASTER_SESSION"
 	fi
 	stop_pidfile "$HELPER_PID" "helper"
 	stop_pidfile "$SECONDARY_PID" "afl-secondary"
 	stop_pidfile "$MASTER_PID" "afl-master"
-	pkill -f "$AFL_TREE/bin/named/.*-c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
+	pkill -f "$AFL_TREE/bin/named/.*-c $RUNTIME_STATE_DIR/.*named\.conf" \
 		2>/dev/null || true
-	pkill -f "$SYMCC_TREE/bin/named/.*-c $NAMED_CONF -A resolver-afl-symcc:${MUTATOR_ADDR}" \
+	pkill -f "$SYMCC_TREE/bin/named/.*-c $RUNTIME_STATE_DIR/.*named\.conf" \
 		2>/dev/null || true
 }
 
 cleanup_output() {
 	if [ "$RESET_OUTPUT" -eq 1 ]; then
-		rm -rf "$AFL_OUT_DIR"
+		rm -rf "$AFL_OUT_DIR" "$HELPER_SYMCC_DIR"
 		rm -f "$MASTER_LOG" "$SECONDARY_LOG" "$HELPER_LOG"
 	fi
+	rm -f "$MASTER_TIME_FILE" "$SECONDARY_TIME_FILE" "$HELPER_TIME_FILE" \
+		"${MASTER_PID}.timepid" "${SECONDARY_PID}.timepid" "${HELPER_PID}.timepid" \
+		"$RUN_WALL_START_NS_FILE"
 	mkdir -p "$AFL_OUT_DIR" "$LOG_DIR" "$PID_DIR"
 }
 
@@ -1449,28 +1676,67 @@ wait_for_master_queue() {
 launch_in_background() {
 	local logfile="$1"
 	local pidfile="$2"
-	local pid
+	local timefile="${pidfile%.pid}.time"
+	local timepidfile="${pidfile}.timepid"
+	local pid=""
+	local child_pid=""
 	shift 2
 
-	nohup "$@" >>"$logfile" 2>&1 </dev/null &
-	pid="$!"
-	disown "$pid" 2>/dev/null || true
-	echo "$pid" >"$pidfile"
+	rm -f "$timefile" "$timepidfile"
+	if [ -x /usr/bin/time ]; then
+		nohup /usr/bin/time -f '%U %S %e' -o "$timefile" -- "$@" >>"$logfile" 2>&1 </dev/null &
+		pid="$!"
+		disown "$pid" 2>/dev/null || true
+		echo "$pid" >"$timepidfile"
+		for _ in $(seq 1 100); do
+			child_pid="$(pgrep -P "$pid" 2>/dev/null | head -n 1 || true)"
+			if [ -n "$child_pid" ]; then
+				break
+			fi
+			if ! kill -0 "$pid" 2>/dev/null; then
+				break
+			fi
+			sleep 0.01
+		done
+		if [ -n "$child_pid" ]; then
+			echo "$child_pid" >"$pidfile"
+		else
+			echo "$pid" >"$pidfile"
+		fi
+	else
+		nohup "$@" >>"$logfile" 2>&1 </dev/null &
+		pid="$!"
+		disown "$pid" 2>/dev/null || true
+		echo "$pid" >"$pidfile"
+	fi
 }
 
 launch_in_tmux() {
 	local session="$1"
 	local logfile="$2"
 	shift 2
+	local timefile=""
+	case "$session" in
+	"$MASTER_SESSION") timefile="$MASTER_TIME_FILE" ;;
+	"$SECONDARY_SESSION") timefile="$SECONDARY_TIME_FILE" ;;
+	"$HELPER_SESSION") timefile="$HELPER_TIME_FILE" ;;
+	esac
 
-	local root_quoted logfile_quoted cmd_quoted
+	local root_quoted logfile_quoted cmd_quoted timefile_quoted
 	root_quoted="$(printf '%q' "$ROOT_DIR")"
 	logfile_quoted="$(printf '%q' "$logfile")"
 	cmd_quoted="$(quote_cmd "$@")"
 
 	tmux kill-session -t "$session" 2>/dev/null || true
-	tmux new-session -d -s "$session" \
-		"cd ${root_quoted} && exec ${cmd_quoted}"
+	if [ -n "$timefile" ] && [ -x /usr/bin/time ]; then
+		rm -f "$timefile"
+		timefile_quoted="$(printf '%q' "$timefile")"
+		tmux new-session -d -s "$session" \
+			"cd ${root_quoted} && exec /usr/bin/time -f '%U %S %e' -o ${timefile_quoted} -- ${cmd_quoted}"
+	else
+		tmux new-session -d -s "$session" \
+			"cd ${root_quoted} && exec ${cmd_quoted}"
+	fi
 	tmux pipe-pane -o -t "${session}:0.0" "cat >>${logfile_quoted}"
 }
 
@@ -1512,7 +1778,9 @@ start_all() {
 	local input_dir
 
 	validate_producer_random_seed || die "非法 PRODUCER_RANDOM_SEED，未启动 producer"
+	validate_selective_mode
 	prepare_all
+	prepare_worker_named_confs
 	stop_all
 	cleanup_output
 	initialize_execution_identity
@@ -1529,14 +1797,13 @@ start_all() {
 	if [ -n "${NAMED_CPU_COUNT:-}" ]; then
 		helper_target_csv="${helper_target_csv},-n,${NAMED_CPU_COUNT}"
 	fi
-	helper_target_csv="${helper_target_csv},-g,-c,${NAMED_CONF},-A,resolver-afl-symcc:${MUTATOR_ADDR}"
+	helper_target_csv="${helper_target_csv},-g,-c,${SYMCC_NAMED_CONF},-A,resolver-afl-symcc:${SYMCC_MUTATOR_ADDR}"
 	afl_env=(
 		LD_LIBRARY_PATH="$ld_path"
 		AFL_NO_AFFINITY=1
 		AFL_SKIP_CPUFREQ=1
 		AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
 		AFL_OLD_CHILD_SYNC=1
-		NAMED_RESOLVER_AFL_SYMCC_TARGET="$TARGET_ADDR"
 		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS"
 		NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS="$NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS"
 	)
@@ -1561,8 +1828,8 @@ start_all() {
 	fi
 	helper_env=(
 		LD_LIBRARY_PATH="$ld_path"
-		NAMED_RESOLVER_AFL_SYMCC_TARGET="$TARGET_ADDR"
-		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS"
+		NAMED_RESOLVER_AFL_SYMCC_TARGET="$SYMCC_TARGET_ADDR"
+		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$SYMCC_REPLY_TIMEOUT_MS"
 		SYMCC_HIGH_VALUE_MANIFEST="$SYMCC_HIGH_VALUE_MANIFEST"
 	)
 	if [ -n "$symcc_ld_path" ]; then
@@ -1585,14 +1852,18 @@ start_all() {
 	if [ -n "$SYMCC_SEMANTIC_FRONTIER_MANIFEST" ]; then
 		helper_env+=(SYMCC_SEMANTIC_FRONTIER_MANIFEST="$SYMCC_SEMANTIC_FRONTIER_MANIFEST")
 	fi
-	if [ -n "$SYMCC_SELECTIVE_MODE" ]; then
-		helper_env+=(SYMCC_SELECTIVE_MODE="$SYMCC_SELECTIVE_MODE")
+	local effective_selective_mode=""
+	effective_selective_mode="$(resolve_effective_symcc_selective_mode)"
+	if [ -n "$effective_selective_mode" ]; then
+		helper_env+=(SYMCC_SELECTIVE_MODE="$effective_selective_mode")
 	fi
-	if [ -n "$SYMCC_SELECTIVE_RESPONSE_INDEX" ]; then
-		helper_env+=(SYMCC_SELECTIVE_RESPONSE_INDEX="$SYMCC_SELECTIVE_RESPONSE_INDEX")
-	fi
-	if [ -n "$SYMCC_SYMBOLIC_RANGES" ]; then
-		helper_env+=(SYMCC_SYMBOLIC_RANGES="$SYMCC_SYMBOLIC_RANGES")
+	if [ "$SYMCC_SELECTIVE_MODE" != "full" ]; then
+		if [ -n "$SYMCC_SELECTIVE_RESPONSE_INDEX" ]; then
+			helper_env+=(SYMCC_SELECTIVE_RESPONSE_INDEX="$SYMCC_SELECTIVE_RESPONSE_INDEX")
+		fi
+		if [ -n "$SYMCC_SYMBOLIC_RANGES" ]; then
+			helper_env+=(SYMCC_SYMBOLIC_RANGES="$SYMCC_SYMBOLIC_RANGES")
+		fi
 	fi
 	if [ -n "$SYMCC_SELECTIVE_STATS_FILE" ]; then
 		helper_env+=(SYMCC_SELECTIVE_STATS_FILE="$SYMCC_SELECTIVE_STATS_FILE")
@@ -1605,35 +1876,52 @@ start_all() {
 		master_no_ui=(AFL_NO_UI=1)
 	fi
 
+	local -a master_sync_env=()
+	local -a master_foreign_args=()
+	local -a master_cmplog_args=()
+	if [ -n "${AFL_CMPLOG_TARGET:-}" ]; then
+		master_cmplog_args=(-c "$AFL_CMPLOG_TARGET")
+	fi
+	if [ "$ENABLE_SYMCC" = "1" ] && [ "$HELPER_FOREIGN_SYNC_ONLY" = "1" ]; then
+		rm -rf "$HELPER_SYMCC_DIR"
+		mkdir -p "$HELPER_SYMCC_QUEUE"
+		master_sync_env=(AFL_SYNC_TIME=1 AFL_FINAL_SYNC=1)
+		master_foreign_args=(-F "$HELPER_SYMCC_QUEUE")
+		helper_extra+=(--foreign-sync-only --symcc-dir "$HELPER_SYMCC_DIR")
+	fi
+
 	# 清除继承值，确保关闭 mutator 或 mutator-only 时确实改变子进程环境。
 	master_cmd=(
 		env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE
-		"${afl_env[@]}" "${master_no_ui[@]}"
-		"$AFL_FUZZ_BIN" -M master -s "$PRODUCER_RANDOM_SEED"
+		"${afl_env[@]}" "${master_sync_env[@]}" NAMED_RESOLVER_AFL_SYMCC_TARGET="$MASTER_TARGET_ADDR" "${master_no_ui[@]}"
+		"$AFL_FUZZ_BIN" -M master "${master_cmplog_args[@]}" "${master_foreign_args[@]}" -s "$PRODUCER_RANDOM_SEED"
 		-i "$input_dir" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" --
 		"$AFL_TREE/bin/named/.libs/named" "${named_cpu_args[@]}"
-		-g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
+		-g -c "$MASTER_NAMED_CONF" -A "resolver-afl-symcc:${MASTER_MUTATOR_ADDR}"
 	)
 	secondary_cmd=(
 		env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE
-		"${afl_env[@]}" AFL_NO_UI=1
+		"${afl_env[@]}" NAMED_RESOLVER_AFL_SYMCC_TARGET="$SECONDARY_TARGET_ADDR" AFL_NO_UI=1
 		"$AFL_FUZZ_BIN" -S secondary -s "$PRODUCER_RANDOM_SEED"
 		-i "$input_dir" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" --
 		"$AFL_TREE/bin/named/.libs/named" "${named_cpu_args[@]}"
-		-g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
+		-g -c "$SECONDARY_NAMED_CONF" -A "resolver-afl-symcc:${SECONDARY_MUTATOR_ADDR}"
 	)
 	local -a symcc_cpu_args=(-n "${SYMCC_NAMED_CPU_COUNT:-${NAMED_CPU_COUNT:-1}}")
 	helper_cmd=(
 		env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE
+		-u SYMCC_SELECTIVE_MODE -u SYMCC_SELECTIVE_RESPONSE_INDEX -u SYMCC_SYMBOLIC_RANGES
+		-u SYMCC_SOLVER_TIMEOUT_MS
 		"${helper_env[@]}" "$HELPER_BIN"
 		-o "$HELPER_RUN_ROOT" -n "$HELPER_RUN_NAME" -a master -v "${helper_extra[@]}"
 		-t "$helper_target_csv" -- "$SYMCC_TREE/bin/named/named"
-		"${symcc_cpu_args[@]}" -g -c "$NAMED_CONF" -A "resolver-afl-symcc:${MUTATOR_ADDR}"
+		"${symcc_cpu_args[@]}" -g -c "$SYMCC_NAMED_CONF" -A "resolver-afl-symcc:${SYMCC_MUTATOR_ADDR}"
 	)
 	if [ "$ENABLE_CACHE_DELTA" = "0" ] || [ "$ENABLE_TRIAGE" = "0" ]; then
 		warn "named producer 不执行 cache-delta/triage；这两个开关只影响下游分析，不是生成消融"
 	fi
 
+	date +%s%N >"$RUN_WALL_START_NS_FILE"
 	log "启动 AFL master（持久模式）"
 	AFL_MASTER_COMMAND="$(quote_cmd "${master_cmd[@]}")"
 	if tmux_enabled; then

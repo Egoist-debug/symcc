@@ -19,7 +19,7 @@ assert_file_exists() {
 assert_file_exists "$SAMPLE"
 assert_file_exists "$AFL_TREE/bin/named/.libs/named"
 
-sed "s|__RUNTIME_STATE_DIR__|$WORKDIR|" \
+sed "s|__RUNTIME_STATE_DIR__|$WORKDIR|g; s|__LISTEN_PORT__|55301|g; s|__FORWARD_PORT__|55300|g" \
 	"$ROOT_DIR/named_experiment/runtime/named.conf" > "$WORKDIR/named.conf"
 
 LD_PATH="$(find "$AFL_TREE" -name .libs -type d | tr '\n' ':')"

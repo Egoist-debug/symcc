@@ -453,6 +453,8 @@ struct CLI {
   std::string response_tail_placeholder = "@@RESP_TAIL@@";
   std::optional<std::string> response_tail_env;
   bool require_poison_eligible = false;
+  bool foreign_sync_only = false;
+  std::optional<std::filesystem::path> symcc_dir_override;
 };
 
 static void usage() {
@@ -470,6 +472,10 @@ static void usage() {
       << "  -e <name>    Optional env var name to pass response-tail sample path\n"
       << "  --require-poison-eligible\n"
       << "               Reject non-DST1 or poison-ineligible inputs and outputs\n"
+      << "  --foreign-sync-only\n"
+      << "               Write validated candidates only to the SymCC queue (for AFL++ -F sync); do not write to AFL master/queue\n"
+      << "  --symcc-dir <dir>\n"
+      << "               Override SymCC output directory (default: <output_dir>/<name>/<name>_symcc)\n"
       << "  @@           Use @@ in command for file input mode\n";
 }
 
@@ -510,6 +516,10 @@ static CLI parse_args(int argc, char** argv) {
       }
     } else if (a == "--require-poison-eligible") {
       o.require_poison_eligible = true;
+    } else if (a == "--foreign-sync-only") {
+      o.foreign_sync_only = true;
+    } else if (a == "--symcc-dir" && i + 1 < argc) {
+      o.symcc_dir_override = std::filesystem::path(argv[++i]);
     } else if (a == "-h" || a == "--help") {
       usage();
       std::exit(0);
@@ -608,7 +618,7 @@ struct State {
 
 static State init_state(const std::filesystem::path& symcc_dir) {
   std::error_code ec;
-  if (!std::filesystem::create_directory(symcc_dir, ec)) {
+  if (!std::filesystem::create_directories(symcc_dir, ec)) {
     if (ec) throw std::runtime_error("Failed to create SymCC directory: " + symcc_dir.string());
   }
   State s{
@@ -1074,6 +1084,7 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
                                            State& state,
                                            const Logger& log,
                                            bool require_poison_eligible,
+                                           bool foreign_sync_only,
                                            bool& copied_to_afl) {
   copied_to_afl = false;
   // log.debug("Processing test case " + testcase.string());
@@ -1111,17 +1122,19 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
         return TestcaseResult::Uninteresting;
       }
 
-      // 关键：复制到 AFL 队列让 AFL 继续 fuzz
-      const auto src_id = extract_parent_id(parent);
-      std::string copy_err;
-      if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
-        log.warn("Failed to copy to AFL queue: " + copy_err);
-        std::error_code remove_ec;
-        std::filesystem::remove(symcc_dst, remove_ec);
-        if (state.queue.next_id > 0) {
-          state.queue.next_id -= 1;
+      if (!foreign_sync_only) {
+        // 关键：复制到 AFL 队列让 AFL 继续 fuzz（旧兼容模式）
+        const auto src_id = extract_parent_id(parent);
+        std::string copy_err;
+        if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+          log.warn("Failed to copy to AFL queue: " + copy_err);
+          std::error_code remove_ec;
+          std::filesystem::remove(symcc_dst, remove_ec);
+          if (state.queue.next_id > 0) {
+            state.queue.next_id -= 1;
+          }
+          return TestcaseResult::Uninteresting;
         }
-        return TestcaseResult::Uninteresting;
       }
       state.current_bitmap = std::move(candidate_bitmap);
       copied_to_afl = true;
@@ -1141,12 +1154,21 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
   } catch (const std::exception& e) {
     log.warn("Failed to archive crash: " + std::string(e.what()));
   }
-  const auto src_id = extract_parent_id(parent);
-  std::string copy_err;
-  if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
-    log.warn("Failed to copy crash to AFL queue: " + copy_err);
+  if (foreign_sync_only) {
+    try {
+      copy_testcase(testcase, state.queue, parent);
+      copied_to_afl = true;
+    } catch (const std::exception& e) {
+      log.warn("Failed to stage crash in SymCC foreign-sync queue: " + std::string(e.what()));
+    }
   } else {
-    copied_to_afl = true;
+    const auto src_id = extract_parent_id(parent);
+    std::string copy_err;
+    if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+      log.warn("Failed to copy crash to AFL queue: " + copy_err);
+    } else {
+      copied_to_afl = true;
+    }
   }
   return TestcaseResult::Crash;
 }
@@ -1159,7 +1181,8 @@ static void test_input(const SymCCInput& input,
                        bool request_is_high_value,
                        int consumed_semantic_tier,
                        bool consumed_retry_budget,
-                       bool require_poison_eligible) {
+                       bool require_poison_eligible,
+                       bool foreign_sync_only) {
   log.info("Running SymCC on request sample " + input.request_sample.string());
   if (input.response_tail_sample.has_value()) {
     log.info("Using response-tail sample " + input.response_tail_sample->string());
@@ -1195,7 +1218,8 @@ static void test_input(const SymCCInput& input,
     bool copied_to_afl = false;
     const auto tr = process_new_testcase(new_test, input.request_sample, tmp_dir,
                                          input.response_tail_sample, afl, state, log,
-                                         require_poison_eligible, copied_to_afl);
+                                         require_poison_eligible, foreign_sync_only,
+                                         copied_to_afl);
     num_total += 1;
     if (tr == TestcaseResult::New) {
       num_new_coverage += 1;
@@ -1204,7 +1228,13 @@ static void test_input(const SymCCInput& input,
       num_interesting += 1;
     }
   }
-  log.info("Generated " + std::to_string(num_total) + " test cases, copied " + std::to_string(num_interesting) + " to AFL queue");
+  if (foreign_sync_only) {
+    log.info("Generated " + std::to_string(num_total) + " test cases, staged " +
+             std::to_string(num_interesting) + " in foreign-sync queue");
+  } else {
+    log.info("Generated " + std::to_string(num_total) + " test cases, copied " +
+             std::to_string(num_interesting) + " to AFL queue");
+  }
 
   if (res.killed) {
     log.info("The target process was killed (probably timeout/OOM); archiving to " + state.hangs.path.string());
@@ -1260,11 +1290,28 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    // SymCC 输出目录: output_dir / name / symcc_name
-    const auto symcc_dir = options.output_dir / options.name / (options.name + "_symcc");
+    // SymCC 输出目录: 默认 output_dir / name / (name + "_symcc")，可通过 --symcc-dir 覆盖
+    const auto symcc_dir = options.symcc_dir_override.has_value()
+                               ? *options.symcc_dir_override
+                               : (options.output_dir / options.name / (options.name + "_symcc"));
     if (std::filesystem::is_directory(symcc_dir)) {
-      log.error(symcc_dir.string() + " already exists; resuming is not supported");
-      return 1;
+      bool can_reuse_empty_foreign_skeleton = false;
+      if (options.foreign_sync_only && !std::filesystem::exists(symcc_dir / "stats")) {
+        const auto qdir = symcc_dir / "queue";
+        std::error_code qec;
+        if (!std::filesystem::exists(qdir, qec) ||
+            (std::filesystem::is_directory(qdir, qec) && std::filesystem::is_empty(qdir, qec))) {
+          can_reuse_empty_foreign_skeleton = true;
+        }
+      }
+      if (!can_reuse_empty_foreign_skeleton) {
+        log.error(symcc_dir.string() + " already exists; resuming is not supported");
+        return 1;
+      }
+    }
+    if (options.foreign_sync_only) {
+      log.info("Foreign-sync-only mode enabled: writing candidates exclusively to " +
+               (symcc_dir / "queue").string());
     }
 
     if (options.response_tail_dir.has_value() && !std::filesystem::is_directory(*options.response_tail_dir)) {
@@ -1400,7 +1447,7 @@ int main(int argc, char** argv) {
         }
         test_input(symcc_input, symcc, afl, state, log, picked_high_value,
                    picked_semantic_tier, consumed_retry_budget,
-                   options.require_poison_eligible);
+                   options.require_poison_eligible, options.foreign_sync_only);
       }
 
       const auto now = now_ms();

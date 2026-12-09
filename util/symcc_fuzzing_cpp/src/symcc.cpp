@@ -106,15 +106,24 @@ SymCCResult SymCC::run(const SymCCInput& input,
   std::filesystem::create_directory(output_dir, ec);
   if (ec) throw std::runtime_error("Failed to create SymCC output dir: " + ec.message());
 
+  std::string run_timeout_sec = "90";
+  if (const char* env_timeout = std::getenv("SYMCC_RUN_TIMEOUT_SEC");
+      env_timeout != nullptr && *env_timeout != '\0') {
+    run_timeout_sec = env_timeout;
+  }
   std::vector<std::string> argv;
   argv.push_back("timeout");
-  argv.insert(argv.end(), {"-k", "5", "90"});
+  argv.insert(argv.end(), {"-k", "5", run_timeout_sec});
   argv.insert(argv.end(), command.begin(), command.end());
 
   std::map<std::string, std::string> env;
   if (const char* target_ld_path = std::getenv("SYMCC_TARGET_LD_LIBRARY_PATH");
       target_ld_path != nullptr && *target_ld_path != '\0') {
     env["LD_LIBRARY_PATH"] = target_ld_path;
+  }
+  if (const char* target_reply_timeout = std::getenv("SYMCC_TARGET_REPLY_TIMEOUT_MS");
+      target_reply_timeout != nullptr && *target_reply_timeout != '\0') {
+    env["NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS"] = target_reply_timeout;
   }
   env["SYMCC_ENABLE_LINEARIZATION"] = "1";
   env["SYMCC_AFL_COVERAGE_MAP"] = bitmap_file.string();

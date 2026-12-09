@@ -128,9 +128,26 @@ loadSamples(const std::filesystem::path &InputPath) {
   throw InputModelEvalError("输入路径不存在或不可读: " + InputPath.string());
 }
 
+std::string extractPortOrDefault(const std::string &Addr,
+                                 const std::string &Fallback) {
+  const auto Colon = Addr.rfind(':');
+  if (Colon == std::string::npos || Colon + 1U >= Addr.size()) {
+    return Fallback;
+  }
+  const std::string Port = Addr.substr(Colon + 1U);
+  for (unsigned char Ch : Port) {
+    if (Ch < '0' || Ch > '9') {
+      return Fallback;
+    }
+  }
+  return Port;
+}
+
 void renderNamedConf(const std::filesystem::path &TemplatePath,
                      const std::filesystem::path &RuntimeDir,
-                     const std::filesystem::path &OutputPath) {
+                     const std::filesystem::path &OutputPath,
+                     const std::string &ListenPort = "55301",
+                     const std::string &ForwardPort = "55300") {
   std::string Text;
   try {
     Text = readTextFile(TemplatePath);
@@ -138,9 +155,11 @@ void renderNamedConf(const std::filesystem::path &TemplatePath,
     throw InputModelEvalError("读取 named.conf 模板失败 " +
                               TemplatePath.string() + ": " + Err.what());
   }
+  Text = replaceAll(Text, "__RUNTIME_STATE_DIR__", RuntimeDir.string());
+  Text = replaceAll(Text, "__LISTEN_PORT__", ListenPort);
+  Text = replaceAll(Text, "__FORWARD_PORT__", ForwardPort);
   std::filesystem::create_directories(OutputPath.parent_path());
-  json::atomicWriteText(
-      OutputPath, replaceAll(Text, "__RUNTIME_STATE_DIR__", RuntimeDir.string()));
+  json::atomicWriteText(OutputPath, Text);
 }
 
 json::Value::Object byteIdentity(const std::vector<uint8_t> &Data) {
@@ -605,7 +624,17 @@ json::Value::Object runSingleInputModelSample(
   const auto CacheDump = WorkRoot / "bind9.cache.txt";
   const auto StderrPath = WorkRoot / "bind9.stderr";
   const auto StdoutPath = WorkRoot / "bind9.stdout";
-  renderNamedConf(NamedConfTemplate, RuntimeDir, NamedConf);
+  const char *TargetEnvEarly = std::getenv("BIND9_TARGET_ADDR");
+  const std::string EffectiveTargetAddr =
+      (TargetEnvEarly != nullptr && *TargetEnvEarly != '\0') ? TargetEnvEarly
+                                                             : "127.0.0.1:55301";
+  const char *MutatorEnvEarly = std::getenv("BIND9_MUTATOR_ADDR");
+  const std::string EffectiveMutatorAddr =
+      (MutatorEnvEarly != nullptr && *MutatorEnvEarly != '\0') ? MutatorEnvEarly
+                                                               : "127.0.0.1:55300";
+  renderNamedConf(NamedConfTemplate, RuntimeDir, NamedConf,
+                  extractPortOrDefault(EffectiveTargetAddr, "55301"),
+                  extractPortOrDefault(EffectiveMutatorAddr, "55300"));
 
   const auto Bind9Binary = Bind9Tree / "bin" / "named" / ".libs" / "named";
   if (!std::filesystem::is_regular_file(Bind9Binary) ||

@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 
+#include "dnslab_core/aggregation.hpp"
 #include "dnslab_core/input_model_eval.hpp"
 #include "dnslab_core/json_parser.hpp"
 #include "dnslab_core/matrix_runner.hpp"
@@ -699,6 +700,19 @@ void testQueueDigestAndProducerManifestAndMatrix() {
         dnslab::parseTsvFile(OkWorkRoot / "_summary/delta_vs_baseline.tsv");
     assert(OkDeltaTsv.Rows[0].at("status") == "ok");
     assert(OkDeltaTsv.Rows[0].at("delta") == "0.000000");
+    // repeat=2 < 3 -> statistical tests strictly emit insufficient_runs / NA
+    assert(OkDeltaTsv.Rows[0].at("stat_test_status") == "insufficient_runs");
+    assert(OkDeltaTsv.Rows[0].at("mann_whitney_p_two_sided") == "NA");
+    assert(OkDeltaTsv.Rows[0].at("vargha_delaney_a12") == "NA");
+
+    const auto StatTestsJson = dnslab::json::loadRequiredJsonObject(
+        OkWorkRoot / "_summary/statistical_tests.json");
+    assert(*dnslab::json::getNonEmptyString(
+               dnslab::json::findField(StatTestsJson, "contract_name")) ==
+           "nonparametric_statistical_tests");
+    const auto MatrixTs =
+        dnslab::parseTsvFile(OkWorkRoot / "_summary/timeseries.tsv");
+    assert(!MatrixTs.Rows.empty());
 
     const auto ProdExec = dnslab::json::loadRequiredJsonObject(
         WorkRoot / "matrix_runs/full_stack/run-01/producer_execution_manifest.json");
@@ -739,6 +753,126 @@ void testQueueDigestAndProducerManifestAndMatrix() {
       Rejected4Var = true;
     }
     assert(Rejected4Var);
+  }
+
+  // 6. Multi-target 2-core equal-wall aggregation & periodic timeseries export
+  {
+    ScopedTempDir EqTmp{"dnslab_equal_wall_agg"};
+    const auto EqRoot = EqTmp.Path / "equal_wall_campaign";
+    fs::create_directories(EqRoot);
+    // Out-of-order TSV rows to verify monotonic elapsed_sec sorting
+    const auto TsFileR1 = EqRoot / "bind9_sel_r1.tsv";
+    writeText(TsFileR1,
+              "elapsed_sec\tstable_unique_edges\tcorpus_imported\tvalid_corpus_size\n"
+              "300\t1210\t24\t160\n"
+              "60\t800\t5\t45\n"
+              "180\t1050\t15\t110\n");
+    const auto ManifestPath = EqRoot / "runs_manifest.json";
+    writeText(
+        ManifestPath,
+        "{\n"
+        "  \"campaign_name\": \"test_rq2_rq3_equal_wall\",\n"
+        "  \"wall_budget_sec\": 300,\n"
+        "  \"cores_per_arm\": 2,\n"
+        "  \"baseline_arm\": \"afl_pp\",\n"
+        "  \"runs\": [\n"
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":900,\"exclusive_edges\":10,\"valid_corpus_size\":100,\"corpus_imported\":0,\"execs_done\":10000,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":0},"
+        "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":700,\"corpus_imported\":0,\"valid_corpus_size\":40},{\"elapsed_sec\":180,\"stable_unique_edges\":820,\"corpus_imported\":0,\"valid_corpus_size\":75},{\"elapsed_sec\":300,\"stable_unique_edges\":900,\"corpus_imported\":0,\"valid_corpus_size\":100}]},"
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":2,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":920,\"exclusive_edges\":12,\"valid_corpus_size\":110,\"corpus_imported\":0,\"execs_done\":10200,\"wall_sec\":300,\"total_cpu_sec\":592,\"solver_time_sec\":0},"
+        "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":710,\"corpus_imported\":0,\"valid_corpus_size\":42},{\"elapsed_sec\":180,\"stable_unique_edges\":830,\"corpus_imported\":0,\"valid_corpus_size\":78},{\"elapsed_sec\":300,\"stable_unique_edges\":920,\"corpus_imported\":0,\"valid_corpus_size\":110}]},"
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":3,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":940,\"exclusive_edges\":14,\"valid_corpus_size\":120,\"corpus_imported\":0,\"execs_done\":10400,\"wall_sec\":300,\"total_cpu_sec\":594,\"solver_time_sec\":0},"
+        "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":720,\"corpus_imported\":0,\"valid_corpus_size\":44},{\"elapsed_sec\":180,\"stable_unique_edges\":840,\"corpus_imported\":0,\"valid_corpus_size\":81},{\"elapsed_sec\":300,\"stable_unique_edges\":940,\"corpus_imported\":0,\"valid_corpus_size\":120}]},"
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":1210,\"exclusive_edges\":200,\"valid_corpus_size\":160,\"corpus_imported\":24,\"execs_done\":5000,\"wall_sec\":300,\"total_cpu_sec\":588,\"solver_time_sec\":120},"
+        "\"timeseries_file\":\"bind9_sel_r1.tsv\"},"
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":2,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":1230,\"exclusive_edges\":210,\"valid_corpus_size\":170,\"corpus_imported\":26,\"execs_done\":5100,\"wall_sec\":300,\"total_cpu_sec\":589,\"solver_time_sec\":122},"
+        "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":810,\"corpus_imported\":6,\"valid_corpus_size\":48},{\"elapsed_sec\":180,\"stable_unique_edges\":1060,\"corpus_imported\":16,\"valid_corpus_size\":115},{\"elapsed_sec\":300,\"stable_unique_edges\":1230,\"corpus_imported\":26,\"valid_corpus_size\":170}]},"
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":3,\"status\":\"ok\","
+        "\"metrics\":{\"stable_unique_edges\":1250,\"exclusive_edges\":220,\"valid_corpus_size\":180,\"corpus_imported\":28,\"execs_done\":5200,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":124},"
+        "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":820,\"corpus_imported\":7,\"valid_corpus_size\":51},{\"elapsed_sec\":180,\"stable_unique_edges\":1070,\"corpus_imported\":17,\"valid_corpus_size\":120},{\"elapsed_sec\":300,\"stable_unique_edges\":1250,\"corpus_imported\":28,\"valid_corpus_size\":180}]},"
+        "    {\"target\":\"bind9\",\"arm\":\"resolverfuzz\",\"repeat_index\":1,\"status\":\"unavailable_upstream_artifact\",\"diagnostic\":\"requires docker\"},"
+        "    {\"target\":\"c-ares\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":300,\"exclusive_edges\":0,\"valid_corpus_size\":50,\"corpus_imported\":0,\"execs_done\":40000,\"wall_sec\":300,\"total_cpu_sec\":595,\"solver_time_sec\":0}},"
+        "    {\"target\":\"c-ares\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":360,\"exclusive_edges\":60,\"valid_corpus_size\":70,\"corpus_imported\":12,\"execs_done\":20000,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":90}}\n"
+        "  ]\n"
+        "}\n");
+
+    const auto EqOut = EqRoot / "out";
+    assert(dnslab::runEqualWallAggregate(ManifestPath, EqOut) == 0);
+
+    const auto SumTsv = dnslab::parseTsvFile(EqOut / "summary.tsv");
+    assert(SumTsv.Rows.size() == 5U);
+    bool CheckedBind9Sel = false;
+    bool CheckedResolverFuzz = false;
+    for (const auto &Row : SumTsv.Rows) {
+      if (Row.at("target") == "bind9" && Row.at("arm") == "selective_symcc") {
+        CheckedBind9Sel = true;
+        assert(Row.at("status") == "ok");
+        assert(Row.at("ok_run_count") == "3");
+        assert(Row.at("stable_unique_edges_mean") == "1230.000000");
+        assert(Row.at("stable_unique_edges_ci95_lower") != "NA");
+        assert(Row.at("stable_unique_edges_ci95_upper") != "NA");
+      } else if (Row.at("target") == "bind9" && Row.at("arm") == "resolverfuzz") {
+        CheckedResolverFuzz = true;
+        assert(Row.at("status") == "unavailable_upstream_artifact");
+        assert(Row.at("stable_unique_edges_mean") == "NA");
+      }
+    }
+    assert(CheckedBind9Sel && CheckedResolverFuzz);
+
+    const auto DeltaTsv = dnslab::parseTsvFile(EqOut / "delta_vs_baseline.tsv");
+    bool CheckedBind9ExactP = false;
+    bool CheckedCaresInsuff = false;
+    for (const auto &Row : DeltaTsv.Rows) {
+      if (Row.at("target") == "bind9" && Row.at("baseline_arm") == "afl_pp" &&
+          Row.at("candidate_arm") == "selective_symcc" &&
+          Row.at("metric") == "stable_unique_edges") {
+        CheckedBind9ExactP = true;
+        assert(Row.at("stat_test_status") == "ok");
+        assert(Row.at("stat_test_method") == "exact_dp");
+        assert(Row.at("mann_whitney_p_two_sided") == "0.100000");
+        assert(Row.at("vargha_delaney_a12") == "1.000000");
+        assert(Row.at("a12_magnitude") == "large");
+      } else if (Row.at("target") == "c-ares" &&
+                 Row.at("baseline_arm") == "afl_pp" &&
+                 Row.at("candidate_arm") == "selective_symcc" &&
+                 Row.at("metric") == "stable_unique_edges") {
+        CheckedCaresInsuff = true;
+        assert(Row.at("stat_test_status") == "insufficient_runs");
+        assert(Row.at("mann_whitney_p_two_sided") == "NA");
+        assert(Row.at("vargha_delaney_a12") == "NA");
+      }
+    }
+    assert(CheckedBind9ExactP && CheckedCaresInsuff);
+
+    const auto TsTsv = dnslab::parseTsvFile(EqOut / "timeseries.tsv");
+    assert(TsTsv.Rows.size() == 24U); // 18 run rows + 6 aggregate rows
+    std::map<std::string, double> LastElapsed;
+    size_t AggRowCount = 0;
+    for (const auto &Row : TsTsv.Rows) {
+      const double Elapsed = std::stod(Row.at("elapsed_sec"));
+      const std::string SeriesKey = Row.at("row_type") + "|" +
+                                    Row.at("target") + "|" + Row.at("arm") +
+                                    "|" + Row.at("repeat_index");
+      if (LastElapsed.count(SeriesKey) != 0U) {
+        assert(Elapsed >= LastElapsed[SeriesKey]);
+      }
+      LastElapsed[SeriesKey] = Elapsed;
+      if (Row.at("row_type") == "aggregate") {
+        ++AggRowCount;
+        assert(Row.at("run_count") == "3");
+        const double Mean = std::stod(Row.at("stable_unique_edges"));
+        const double Lo = std::stod(Row.at("stable_unique_edges_ci95_lower"));
+        const double Hi = std::stod(Row.at("stable_unique_edges_ci95_upper"));
+        assert(Lo <= Mean && Mean <= Hi);
+      } else {
+        assert(Row.at("stable_unique_edges_ci95_lower") == "NA");
+      }
+    }
+    assert(AggRowCount == 6U);
   }
 }
 
