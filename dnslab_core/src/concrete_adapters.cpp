@@ -415,19 +415,46 @@ prepareBind9ReleaseTarballIfAvailable(const std::filesystem::path &WorkspaceRoot
   return SubjectRoot;
 }
 
+std::string extractPortOrDefault(const std::string &Addr,
+                                 const std::string &Fallback) {
+  const auto Colon = Addr.rfind(':');
+  if (Colon == std::string::npos || Colon + 1U >= Addr.size()) {
+    return Fallback;
+  }
+  const std::string Port = Addr.substr(Colon + 1U);
+  for (unsigned char Ch : Port) {
+    if (Ch < '0' || Ch > '9') {
+      return Fallback;
+    }
+  }
+  return Port;
+}
+
+void replaceAllInPlace(std::string &Text, const std::string &Needle,
+                       const std::string &Replacement) {
+  if (Needle.empty()) {
+    return;
+  }
+  size_t Pos = 0;
+  while ((Pos = Text.find(Needle, Pos)) != std::string::npos) {
+    Text.replace(Pos, Needle.size(), Replacement);
+    Pos += Replacement.size();
+  }
+}
+
 void renderNamedConf(const std::filesystem::path &TemplatePath,
                      const std::filesystem::path &RuntimeDir,
-                     const std::filesystem::path &OutputPath) {
+                     const std::filesystem::path &OutputPath,
+                     const std::string &ListenPort = "55301",
+                     const std::string &ForwardPort = "55300") {
   const auto Template = requireExisting(TemplatePath, "缺少 named.conf 模板");
   std::ifstream Input(Template);
   std::ostringstream Buffer;
   Buffer << Input.rdbuf();
   std::string Text = Buffer.str();
-  const std::string Needle = "__RUNTIME_STATE_DIR__";
-  const auto Position = Text.find(Needle);
-  if (Position != std::string::npos) {
-    Text.replace(Position, Needle.size(), RuntimeDir.string());
-  }
+  replaceAllInPlace(Text, "__RUNTIME_STATE_DIR__", RuntimeDir.string());
+  replaceAllInPlace(Text, "__LISTEN_PORT__", ListenPort);
+  replaceAllInPlace(Text, "__FORWARD_PORT__", ForwardPort);
   std::filesystem::create_directories(OutputPath.parent_path());
   std::ofstream Output(OutputPath);
   Output << Text;
@@ -961,7 +988,9 @@ Bind9ResolverAdapter::runSample(const RunSampleRequest &Request) const {
   const auto NamedConf = RuntimeDir / "named.conf";
 
   std::filesystem::create_directories(Request.RunRoot);
-  renderNamedConf(Config_.NamedConfTemplate, RuntimeDir, NamedConf);
+  renderNamedConf(Config_.NamedConfTemplate, RuntimeDir, NamedConf,
+                  extractPortOrDefault(Config_.TargetAddr, "55301"),
+                  extractPortOrDefault(Config_.MutatorAddr, "55300"));
   const CommandResult Result = runProcess({
       {"timeout", "-k", "2", std::to_string(Config_.SeedTimeoutSec),
        Binary.string(), "-g", "-c", NamedConf.string(), "-A",
@@ -1001,7 +1030,9 @@ Bind9ResolverAdapter::dumpCache(const std::filesystem::path &RunRoot,
   const auto RuntimeDir = RunRoot / "bind9_runtime";
   const auto NamedConf = RuntimeDir / "named.conf";
 
-  renderNamedConf(Config_.NamedConfTemplate, RuntimeDir, NamedConf);
+  renderNamedConf(Config_.NamedConfTemplate, RuntimeDir, NamedConf,
+                  extractPortOrDefault(Config_.TargetAddr, "55301"),
+                  extractPortOrDefault(Config_.MutatorAddr, "55300"));
   const CommandResult Result = runProcess({
       {"timeout", "-k", "2", std::to_string(Config_.SeedTimeoutSec),
        Binary.string(), "-g", "-c", NamedConf.string(), "-A",

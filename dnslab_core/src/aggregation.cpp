@@ -1677,4 +1677,543 @@ int runBatchSummaryRollup(const std::string &Mode,
   throw AggregationError("未知 batch-summary-rollup mode: " + Mode);
 }
 
+void writeTimeseriesTsv(const std::filesystem::path &OutputPath,
+                        const std::vector<TimeseriesPoint> &InputPoints) {
+  const std::vector<std::string> Headers = {
+      "row_type",
+      "target",
+      "arm",
+      "repeat_index",
+      "elapsed_sec",
+      "run_count",
+      "stable_unique_edges",
+      "stable_unique_edges_ci95_lower",
+      "stable_unique_edges_ci95_upper",
+      "corpus_imported",
+      "corpus_imported_ci95_lower",
+      "corpus_imported_ci95_upper",
+      "valid_corpus_size",
+      "valid_corpus_size_ci95_lower",
+      "valid_corpus_size_ci95_upper",
+  };
+
+  std::vector<TimeseriesPoint> Sorted = InputPoints;
+  for (const auto &Pt : Sorted) {
+    if (!std::isfinite(Pt.ElapsedSec) || Pt.ElapsedSec < 0.0) {
+      throw AggregationError("timeseries elapsed_sec 必须为非负有限数值");
+    }
+  }
+  std::sort(Sorted.begin(), Sorted.end(),
+            [](const TimeseriesPoint &A, const TimeseriesPoint &B) {
+              if (A.Target != B.Target) return A.Target < B.Target;
+              if (A.Arm != B.Arm) return A.Arm < B.Arm;
+              if (A.RepeatIndex != B.RepeatIndex) {
+                return A.RepeatIndex < B.RepeatIndex;
+              }
+              return A.ElapsedSec < B.ElapsedSec;
+            });
+
+  std::vector<std::map<std::string, std::string>> Rows;
+  for (const auto &Pt : Sorted) {
+    std::map<std::string, std::string> Row;
+    Row["row_type"] = "run";
+    Row["target"] = Pt.Target;
+    Row["arm"] = Pt.Arm;
+    Row["repeat_index"] = std::to_string(Pt.RepeatIndex);
+    Row["elapsed_sec"] = formatFloat6(Pt.ElapsedSec);
+    Row["run_count"] = "1";
+    Row["stable_unique_edges"] = formatStatOrNa(Pt.StableUniqueEdges);
+    Row["stable_unique_edges_ci95_lower"] = "NA";
+    Row["stable_unique_edges_ci95_upper"] = "NA";
+    Row["corpus_imported"] = formatStatOrNa(Pt.CorpusImported);
+    Row["corpus_imported_ci95_lower"] = "NA";
+    Row["corpus_imported_ci95_upper"] = "NA";
+    Row["valid_corpus_size"] = formatStatOrNa(Pt.ValidCorpusSize);
+    Row["valid_corpus_size_ci95_lower"] = "NA";
+    Row["valid_corpus_size_ci95_upper"] = "NA";
+    Rows.push_back(std::move(Row));
+  }
+
+  struct BucketKey {
+    std::string Target;
+    std::string Arm;
+    std::int64_t ElapsedMicros = 0;
+    bool operator<(const BucketKey &Other) const {
+      if (Target != Other.Target) return Target < Other.Target;
+      if (Arm != Other.Arm) return Arm < Other.Arm;
+      return ElapsedMicros < Other.ElapsedMicros;
+    }
+  };
+  struct BucketAccum {
+    double ElapsedSec = 0.0;
+    std::set<int> RepeatIds;
+    std::vector<double> Edges;
+    std::vector<double> Imported;
+    std::vector<double> ValidCorpus;
+  };
+
+  std::map<BucketKey, BucketAccum> Buckets;
+  for (const auto &Pt : Sorted) {
+    BucketKey Key{Pt.Target, Pt.Arm,
+                  static_cast<std::int64_t>(std::llround(Pt.ElapsedSec * 1e6))};
+    auto &Acc = Buckets[Key];
+    Acc.ElapsedSec = Pt.ElapsedSec;
+    Acc.RepeatIds.insert(Pt.RepeatIndex);
+    if (Pt.StableUniqueEdges.has_value() &&
+        std::isfinite(*Pt.StableUniqueEdges)) {
+      Acc.Edges.push_back(*Pt.StableUniqueEdges);
+    }
+    if (Pt.CorpusImported.has_value() && std::isfinite(*Pt.CorpusImported)) {
+      Acc.Imported.push_back(*Pt.CorpusImported);
+    }
+    if (Pt.ValidCorpusSize.has_value() && std::isfinite(*Pt.ValidCorpusSize)) {
+      Acc.ValidCorpus.push_back(*Pt.ValidCorpusSize);
+    }
+  }
+
+  const auto fillAggMetric = [](std::map<std::string, std::string> &Row,
+                                const std::string &Prefix,
+                                const std::vector<double> &Vals) {
+    if (Vals.empty()) {
+      Row[Prefix] = "NA";
+      Row[Prefix + "_ci95_lower"] = "NA";
+      Row[Prefix + "_ci95_upper"] = "NA";
+      return;
+    }
+    const auto Stats = computeMetricStatistics(Vals);
+    Row[Prefix] = formatFloat6(Stats.Mean);
+    Row[Prefix + "_ci95_lower"] = formatStatOrNa(Stats.Ci95Lower);
+    Row[Prefix + "_ci95_upper"] = formatStatOrNa(Stats.Ci95Upper);
+  };
+
+  for (const auto &[Key, Acc] : Buckets) {
+    std::map<std::string, std::string> Row;
+    Row["row_type"] = "aggregate";
+    Row["target"] = Key.Target;
+    Row["arm"] = Key.Arm;
+    Row["repeat_index"] = "all";
+    Row["elapsed_sec"] = formatFloat6(Acc.ElapsedSec);
+    Row["run_count"] = std::to_string(Acc.RepeatIds.size());
+    fillAggMetric(Row, "stable_unique_edges", Acc.Edges);
+    fillAggMetric(Row, "corpus_imported", Acc.Imported);
+    fillAggMetric(Row, "valid_corpus_size", Acc.ValidCorpus);
+    Rows.push_back(std::move(Row));
+  }
+
+  std::filesystem::create_directories(OutputPath.parent_path());
+  writeTsvRows(OutputPath, Headers, Rows);
+}
+
+int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
+                          const std::filesystem::path &OutputDir,
+                          const std::string &BaselineArmOverride) {
+  const auto ResolvedManifest = normalizePath(ManifestJsonPath);
+  if (!std::filesystem::is_regular_file(ResolvedManifest)) {
+    throw AggregationError("equal-wall manifest 不存在: " +
+                           ResolvedManifest.string());
+  }
+
+  json::Value::Object Manifest;
+  try {
+    Manifest = json::loadRequiredJsonObject(ResolvedManifest);
+  } catch (const std::exception &Err) {
+    throw AggregationError("读取 equal-wall manifest 失败: " +
+                           std::string(Err.what()));
+  }
+
+  const std::string CampaignName = coerceNonEmptyText(
+      json::findField(Manifest, "campaign_name"), "equal_wall_campaign");
+  const double WallBudgetSec =
+      json::getStrictDouble(json::findField(Manifest, "wall_budget_sec"))
+          .value_or(0.0);
+  const std::int64_t CoresPerArm =
+      json::getStrictInt64(json::findField(Manifest, "cores_per_arm"))
+          .value_or(2);
+  std::string BaselineArm = BaselineArmOverride;
+  if (BaselineArm.empty()) {
+    BaselineArm = coerceNonEmptyText(
+        json::findField(Manifest, "baseline_arm"), "afl_pp");
+  }
+
+  const auto *RunsVal = json::findField(Manifest, "runs");
+  const auto *RunsArr =
+      RunsVal == nullptr ? nullptr
+                         : std::get_if<json::Value::Array>(&RunsVal->storage());
+  if (RunsArr == nullptr || RunsArr->empty()) {
+    throw AggregationError("equal-wall manifest 缺少非空 runs 数组");
+  }
+
+  static constexpr const char *kEqualWallMetrics[] = {
+      "stable_unique_edges",
+      "exclusive_edges",
+      "valid_corpus_size",
+      "corpus_imported",
+      "execs_done",
+      "wall_sec",
+      "total_cpu_sec",
+      "solver_time_sec",
+  };
+
+  struct ArmGroup {
+    std::string Target;
+    std::string Arm;
+    size_t TotalRuns = 0;
+    size_t OkRuns = 0;
+    std::string Status = "ok";
+    std::string Diagnostic;
+    std::map<std::string, std::vector<std::optional<double>>> MetricSamples;
+  };
+
+  std::map<std::pair<std::string, std::string>, ArmGroup> Groups;
+  std::set<std::string> Targets;
+  std::vector<TimeseriesPoint> AllPoints;
+
+  for (const auto &RunItem : *RunsArr) {
+    const auto *RunObj = std::get_if<json::Value::Object>(&RunItem.storage());
+    if (RunObj == nullptr) {
+      throw AggregationError("equal-wall runs 元素必须为 JSON 对象");
+    }
+    const std::string Target =
+        coerceNonEmptyText(json::findField(*RunObj, "target"), "");
+    std::string Arm = coerceNonEmptyText(json::findField(*RunObj, "arm"), "");
+    if (Arm.empty()) {
+      Arm = coerceNonEmptyText(json::findField(*RunObj, "variant_name"), "");
+    }
+    if (Target.empty() || Arm.empty()) {
+      throw AggregationError("equal-wall run 缺少 target 或 arm 字段");
+    }
+    const int RepeatIndex = static_cast<int>(
+        json::getStrictInt64(json::findField(*RunObj, "repeat_index"))
+            .value_or(1));
+    const std::string RunStatus =
+        coerceNonEmptyText(json::findField(*RunObj, "status"), "ok");
+    const std::string Diag =
+        coerceNonEmptyText(json::findField(*RunObj, "diagnostic"), "");
+
+    Targets.insert(Target);
+    auto &Grp = Groups[{Target, Arm}];
+    Grp.Target = Target;
+    Grp.Arm = Arm;
+    Grp.TotalRuns += 1U;
+    if (RunStatus != "ok") {
+      if (Grp.OkRuns == 0U) {
+        Grp.Status = RunStatus;
+      }
+      if (!Diag.empty() && Grp.Diagnostic.empty()) {
+        Grp.Diagnostic = Diag;
+      }
+      for (const char *M : kEqualWallMetrics) {
+        Grp.MetricSamples[M].push_back(std::nullopt);
+      }
+      continue;
+    }
+
+    Grp.OkRuns += 1U;
+    Grp.Status = "ok";
+    const auto *MetricsObj = extractObjectField(*RunObj, "metrics");
+    for (const char *M : kEqualWallMetrics) {
+      std::optional<double> Val = std::nullopt;
+      if (MetricsObj != nullptr) {
+        Val = json::getStrictDouble(json::findField(*MetricsObj, M));
+      }
+      Grp.MetricSamples[M].push_back(Val);
+    }
+
+    // Inline timeseries array
+    if (const auto *TsVal = json::findField(*RunObj, "timeseries")) {
+      if (const auto *TsArr =
+              std::get_if<json::Value::Array>(&TsVal->storage())) {
+        for (const auto &PtVal : *TsArr) {
+          const auto *PtObj =
+              std::get_if<json::Value::Object>(&PtVal.storage());
+          if (PtObj == nullptr) {
+            continue;
+          }
+          const auto Elapsed =
+              json::getStrictDouble(json::findField(*PtObj, "elapsed_sec"));
+          if (!Elapsed.has_value()) {
+            continue;
+          }
+          TimeseriesPoint Pt;
+          Pt.Target = Target;
+          Pt.Arm = Arm;
+          Pt.RepeatIndex = RepeatIndex;
+          Pt.ElapsedSec = *Elapsed;
+          Pt.StableUniqueEdges = json::getStrictDouble(
+              json::findField(*PtObj, "stable_unique_edges"));
+          Pt.CorpusImported =
+              json::getStrictDouble(json::findField(*PtObj, "corpus_imported"));
+          Pt.ValidCorpusSize = json::getStrictDouble(
+              json::findField(*PtObj, "valid_corpus_size"));
+          AllPoints.push_back(std::move(Pt));
+        }
+      }
+    }
+
+    // Optional per-run timeseries TSV file
+    if (const auto TsFileStr =
+            json::getNonEmptyString(json::findField(*RunObj, "timeseries_file"));
+        TsFileStr.has_value()) {
+      std::filesystem::path TsPath(*TsFileStr);
+      if (TsPath.is_relative()) {
+        TsPath = ResolvedManifest.parent_path() / TsPath;
+      }
+      if (std::filesystem::is_regular_file(TsPath)) {
+        const auto Table = parseTsvFile(TsPath);
+        for (const auto &Row : Table.Rows) {
+          const auto ElIt = Row.find("elapsed_sec");
+          if (ElIt == Row.end()) continue;
+          const auto Elapsed = parseStrictFiniteFloatCell(ElIt->second);
+          if (!Elapsed.has_value()) continue;
+          TimeseriesPoint Pt;
+          Pt.Target = Target;
+          Pt.Arm = Arm;
+          Pt.RepeatIndex = RepeatIndex;
+          Pt.ElapsedSec = *Elapsed;
+          if (const auto It = Row.find("stable_unique_edges"); It != Row.end()) {
+            Pt.StableUniqueEdges = parseStrictFiniteFloatCell(It->second);
+          }
+          if (const auto It = Row.find("corpus_imported"); It != Row.end()) {
+            Pt.CorpusImported = parseStrictFiniteFloatCell(It->second);
+          }
+          if (const auto It = Row.find("valid_corpus_size"); It != Row.end()) {
+            Pt.ValidCorpusSize = parseStrictFiniteFloatCell(It->second);
+          }
+          AllPoints.push_back(std::move(Pt));
+        }
+      }
+    }
+  }
+
+  const auto OutDir = normalizePath(OutputDir);
+  std::filesystem::create_directories(OutDir);
+
+  // 1. summary.json & summary.tsv
+  std::vector<std::string> SummaryHeaders = {
+      "target",
+      "arm",
+      "status",
+      "run_count",
+      "ok_run_count",
+      "wall_budget_sec",
+      "cores_per_arm",
+  };
+  for (const char *M : kEqualWallMetrics) {
+    const std::string Name(M);
+    SummaryHeaders.push_back(Name + "_mean");
+    SummaryHeaders.push_back(Name + "_sample_stddev");
+    SummaryHeaders.push_back(Name + "_ci95_lower");
+    SummaryHeaders.push_back(Name + "_ci95_upper");
+  }
+
+  std::vector<std::map<std::string, std::string>> SummaryTsvRows;
+  json::Value::Array SummaryJsonGroups;
+  std::map<std::pair<std::string, std::string>,
+           std::map<std::string, std::optional<MetricStatistics>>>
+      ComputedStats;
+
+  for (const auto &[Key, Grp] : Groups) {
+    std::map<std::string, std::string> Row;
+    Row["target"] = Grp.Target;
+    Row["arm"] = Grp.Arm;
+    Row["status"] = Grp.Status;
+    Row["run_count"] = std::to_string(Grp.TotalRuns);
+    Row["ok_run_count"] = std::to_string(Grp.OkRuns);
+    Row["wall_budget_sec"] = formatFloat6(WallBudgetSec);
+    Row["cores_per_arm"] = std::to_string(CoresPerArm);
+
+    json::Value::Object MetricsJson;
+    for (const char *M : kEqualWallMetrics) {
+      const std::string Name(M);
+      std::vector<double> CleanVals;
+      bool AnyMissing = false;
+      const auto It = Grp.MetricSamples.find(Name);
+      if (It != Grp.MetricSamples.end()) {
+        for (const auto &Opt : It->second) {
+          if (Opt.has_value() && std::isfinite(*Opt)) {
+            CleanVals.push_back(*Opt);
+          } else {
+            AnyMissing = true;
+          }
+        }
+      }
+      if (Grp.Status == "ok" && !AnyMissing && !CleanVals.empty()) {
+        const auto S = computeMetricStatistics(CleanVals);
+        ComputedStats[Key][Name] = S;
+        MetricsJson[Name] = toJson(S);
+        Row[Name + "_mean"] = formatFloat6(S.Mean);
+        Row[Name + "_sample_stddev"] = formatStatOrNa(S.SampleStddev);
+        Row[Name + "_ci95_lower"] = formatStatOrNa(S.Ci95Lower);
+        Row[Name + "_ci95_upper"] = formatStatOrNa(S.Ci95Upper);
+      } else {
+        ComputedStats[Key][Name] = std::nullopt;
+        MetricsJson[Name] = json::Value(nullptr);
+        Row[Name + "_mean"] = "NA";
+        Row[Name + "_sample_stddev"] = "NA";
+        Row[Name + "_ci95_lower"] = "NA";
+        Row[Name + "_ci95_upper"] = "NA";
+      }
+    }
+
+    json::Value::Object GrpObj;
+    GrpObj["target"] = Grp.Target;
+    GrpObj["arm"] = Grp.Arm;
+    GrpObj["status"] = Grp.Status;
+    GrpObj["diagnostic"] =
+        Grp.Diagnostic.empty() ? json::Value(nullptr) : json::Value(Grp.Diagnostic);
+    GrpObj["run_count"] = static_cast<std::int64_t>(Grp.TotalRuns);
+    GrpObj["ok_run_count"] = static_cast<std::int64_t>(Grp.OkRuns);
+    GrpObj["metrics"] = std::move(MetricsJson);
+    SummaryJsonGroups.emplace_back(std::move(GrpObj));
+    SummaryTsvRows.push_back(std::move(Row));
+  }
+
+  writeTsvRows(OutDir / "summary.tsv", SummaryHeaders, SummaryTsvRows);
+  {
+    json::Value::Object SummaryPayload;
+    SummaryPayload["contract_name"] = "equal_wall_multi_target_summary";
+    SummaryPayload["contract_version"] = static_cast<std::int64_t>(1);
+    SummaryPayload["generated_at"] = isoLocalTimestampNowSeconds();
+    SummaryPayload["campaign_name"] = CampaignName;
+    SummaryPayload["wall_budget_sec"] = WallBudgetSec;
+    SummaryPayload["cores_per_arm"] = CoresPerArm;
+    SummaryPayload["baseline_arm"] = BaselineArm;
+    SummaryPayload["statistics"] = json::Value(statisticsContract());
+    SummaryPayload["nonparametric_statistics"] =
+        json::Value(nonParametricStatisticsContract());
+    SummaryPayload["groups"] = std::move(SummaryJsonGroups);
+    json::atomicWriteJson(OutDir / "summary.json", json::Value(SummaryPayload),
+                          2);
+  }
+
+  // 2. statistical_tests.json & delta_vs_baseline.tsv
+  const std::vector<std::string> DeltaHeaders = {
+      "target",
+      "baseline_arm",
+      "candidate_arm",
+      "metric",
+      "status",
+      "baseline_mean",
+      "candidate_mean",
+      "delta",
+      "stat_test_status",
+      "stat_test_method",
+      "mann_whitney_u",
+      "mann_whitney_p_two_sided",
+      "vargha_delaney_a12",
+      "a12_magnitude",
+  };
+  std::vector<std::map<std::string, std::string>> DeltaRows;
+  json::Value::Array StatComparisons;
+
+  for (const auto &Target : Targets) {
+    std::vector<std::string> ArmsForTarget;
+    for (const auto &[Key, Grp] : Groups) {
+      if (Key.first == Target) {
+        ArmsForTarget.push_back(Key.second);
+      }
+    }
+    std::set<std::pair<std::string, std::string>> Pairs;
+    if (Groups.count({Target, BaselineArm}) != 0U) {
+      for (const auto &Arm : ArmsForTarget) {
+        if (Arm != BaselineArm) {
+          Pairs.insert({BaselineArm, Arm});
+        }
+      }
+    }
+    if (Groups.count({Target, "selective_symcc"}) != 0U) {
+      for (const auto &Arm : ArmsForTarget) {
+        if (Arm != "selective_symcc") {
+          Pairs.insert({Arm, "selective_symcc"});
+        }
+      }
+    }
+
+    for (const auto &[BaseArm, CandArm] : Pairs) {
+      const auto &BaseGrp = Groups.at({Target, BaseArm});
+      const auto &CandGrp = Groups.at({Target, CandArm});
+      const bool BothOk = (BaseGrp.Status == "ok" && CandGrp.Status == "ok");
+      const std::string PairStatus =
+          BothOk ? "ok"
+                 : (CandGrp.Status != "ok" ? CandGrp.Status : BaseGrp.Status);
+
+      for (const char *M : kEqualWallMetrics) {
+        const std::string MetricName(M);
+        TwoSampleTestResult TestRes;
+        std::string BaseMeanStr = "NA";
+        std::string CandMeanStr = "NA";
+        std::string DeltaStr = "NA";
+        const auto &BaseStatsOpt = ComputedStats[{Target, BaseArm}][MetricName];
+        const auto &CandStatsOpt = ComputedStats[{Target, CandArm}][MetricName];
+        if (BothOk && BaseStatsOpt.has_value() && CandStatsOpt.has_value()) {
+          BaseMeanStr = formatFloat6(BaseStatsOpt->Mean);
+          CandMeanStr = formatFloat6(CandStatsOpt->Mean);
+          DeltaStr = formatFloat6(CandStatsOpt->Mean - BaseStatsOpt->Mean);
+          TestRes = computeMannWhitneyUAndA12Optional(
+              CandGrp.MetricSamples.at(MetricName),
+              BaseGrp.MetricSamples.at(MetricName));
+        } else {
+          TestRes.Status = BothOk ? "missing_values" : PairStatus;
+          TestRes.Method = "none";
+          TestRes.N1 = CandGrp.OkRuns;
+          TestRes.N2 = BaseGrp.OkRuns;
+          TestRes.A12Magnitude = "NA";
+        }
+
+        std::map<std::string, std::string> Row;
+        Row["target"] = Target;
+        Row["baseline_arm"] = BaseArm;
+        Row["candidate_arm"] = CandArm;
+        Row["metric"] = MetricName;
+        Row["status"] = PairStatus;
+        Row["baseline_mean"] = BaseMeanStr;
+        Row["candidate_mean"] = CandMeanStr;
+        Row["delta"] = DeltaStr;
+        Row["stat_test_status"] = TestRes.Status;
+        Row["stat_test_method"] = TestRes.Method;
+        Row["mann_whitney_u"] = formatStatOrNa(TestRes.U1);
+        Row["mann_whitney_p_two_sided"] =
+            formatStatOrNa(TestRes.PValueTwoSided);
+        Row["vargha_delaney_a12"] = formatStatOrNa(TestRes.VarghaDelaneyA12);
+        Row["a12_magnitude"] = TestRes.VarghaDelaneyA12.has_value()
+                                   ? TestRes.A12Magnitude
+                                   : "NA";
+        DeltaRows.push_back(std::move(Row));
+
+        json::Value::Object Comp;
+        Comp["target"] = Target;
+        Comp["baseline_arm"] = BaseArm;
+        Comp["candidate_arm"] = CandArm;
+        Comp["metric"] = MetricName;
+        Comp["status"] = PairStatus;
+        Comp["baseline_stats"] =
+            BaseStatsOpt.has_value() ? toJson(*BaseStatsOpt) : json::Value(nullptr);
+        Comp["candidate_stats"] =
+            CandStatsOpt.has_value() ? toJson(*CandStatsOpt) : json::Value(nullptr);
+        Comp["test"] = toJson(TestRes);
+        StatComparisons.emplace_back(std::move(Comp));
+      }
+    }
+  }
+
+  writeTsvRows(OutDir / "delta_vs_baseline.tsv", DeltaHeaders, DeltaRows);
+  {
+    json::Value::Object StatPayload;
+    StatPayload["contract_name"] = "nonparametric_statistical_tests";
+    StatPayload["contract_version"] = static_cast<std::int64_t>(1);
+    StatPayload["generated_at"] = isoLocalTimestampNowSeconds();
+    StatPayload["campaign_name"] = CampaignName;
+    StatPayload["baseline_arm"] = BaselineArm;
+    StatPayload["statistics_contract"] =
+        json::Value(nonParametricStatisticsContract());
+    StatPayload["comparisons"] = std::move(StatComparisons);
+    json::atomicWriteJson(OutDir / "statistical_tests.json",
+                          json::Value(StatPayload), 2);
+  }
+
+  // 3. timeseries.tsv
+  writeTimeseriesTsv(OutDir / "timeseries.tsv", AllPoints);
+  return 0;
+}
+
 } // namespace dnslab

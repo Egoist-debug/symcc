@@ -1814,6 +1814,27 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
         });
   }
 
+  if (Command == "equal-wall-aggregate") {
+    std::string InputPath;
+    std::string OutputDir;
+    std::string BaselineArm;
+    return parseCliSubcommand(
+        "equal-wall-aggregate",
+        "汇总多目标 2 核同墙钟实验结果（含 Mann-Whitney U / A12 与 timeseries.tsv）",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--input", InputPath, "输入 runs manifest JSON 路径")
+              ->required();
+          App.add_option("--output-dir", OutputDir, "输出目录")->required();
+          App.add_option("--baseline-arm", BaselineArm,
+                         "可选基线对照名称（默认取 manifest baseline_arm 或 afl_pp）");
+        },
+        [&]() {
+          return dnslab::runEqualWallAggregate(InputPath, OutputDir,
+                                               BaselineArm);
+        });
+  }
+
   if (Command == "resolver-matrix-aggregate") {
     std::vector<std::string> MatrixRoots;
     std::string OutputDir;
@@ -2301,6 +2322,8 @@ void printUsage() {
          " [--case-index-cmd <cmd>] [--run-id <id>]\n"
       << "  dnslabctl campaign-aggregate --reports-root <path>"
          " [--output-dir <path>]\n"
+      << "  dnslabctl equal-wall-aggregate --input <manifest.json>"
+         " --output-dir <path> [--baseline-arm <name>]\n"
       << "  dnslabctl resolver-matrix-aggregate --matrix-root <path>..."
          " [--output-dir <path>]\n"
       << "  dnslabctl rq3-snapshot --resolver-variant-summary-tsv <path>"

@@ -44,4 +44,21 @@ int runBatchSummaryRollup(const std::string &Mode,
                           const std::string &QueueLimit,
                           const std::string &BudgetSec);
 
+struct TimeseriesPoint {
+  std::string Target;
+  std::string Arm;
+  int RepeatIndex = 1;
+  double ElapsedSec = 0.0;
+  std::optional<double> StableUniqueEdges;
+  std::optional<double> CorpusImported;
+  std::optional<double> ValidCorpusSize;
+};
+
+void writeTimeseriesTsv(const std::filesystem::path &OutputPath,
+                        const std::vector<TimeseriesPoint> &Points);
+
+int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
+                          const std::filesystem::path &OutputDir,
+                          const std::string &BaselineArmOverride = "");
+
 } // namespace dnslab

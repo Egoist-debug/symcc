@@ -29,6 +29,19 @@ struct MetricStatistics {
   std::optional<double> Ci95Upper;
 };
 
+struct TwoSampleTestResult {
+  std::string Status = "insufficient_runs";
+  std::string Method = "none";
+  size_t N1 = 0;
+  size_t N2 = 0;
+  std::optional<double> U1;
+  std::optional<double> U2;
+  std::optional<double> UMin;
+  std::optional<double> PValueTwoSided;
+  std::optional<double> VarghaDelaneyA12;
+  std::string A12Magnitude = "NA";
+};
+
 inline constexpr const char *kMetricNames[] = {
     "total_samples",
     "included_samples",
@@ -47,9 +60,19 @@ inline constexpr const char *kRequiredCanonicalMetrics[] = {
 };
 
 json::Value::Object statisticsContract();
+json::Value::Object nonParametricStatisticsContract();
 double tCritical95(size_t DegreesOfFreedom);
 MetricStatistics computeMetricStatistics(const std::vector<double> &Values);
 json::Value toJson(const MetricStatistics &Input);
+
+std::string classifyA12Magnitude(double A12);
+TwoSampleTestResult
+computeMannWhitneyUAndA12(const std::vector<double> &Sample1,
+                          const std::vector<double> &Sample2);
+TwoSampleTestResult computeMannWhitneyUAndA12Optional(
+    const std::vector<std::optional<double>> &Sample1,
+    const std::vector<std::optional<double>> &Sample2);
+json::Value toJson(const TwoSampleTestResult &Input);
 
 std::optional<double> parseStrictCountMetric(const json::Value *Item);
 std::optional<double> parseStrictRateMetric(const json::Value *Item);
