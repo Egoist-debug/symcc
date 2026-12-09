@@ -57,33 +57,24 @@ checks should not depend on the relative ordering of backend logs and messages
 that the test program writes to standard output (use stderr instead).
 
 
-                        DNS differential regressions
+                        Selective DSE & core regressions
 
 See docs/Testing.md for the complete build, C++ unit test, selective SymCC
-runtime, and real BIND9 7-stage symbolic closure test matrix. The CI DNS
-regression sequence (.github/workflows/dns_diff_regressions.yml) uses the pure
-C++17 dnslabctl binary and 17 dnslab_core unit tests:
+runtime, producer isolation, and real BIND9 7-stage symbolic closure test
+matrix. The CI regression sequence (.github/workflows/dns_diff_regressions.yml)
+uses the pure C++17 dnslabctl binary and 17 dnslab_core unit tests:
 
 $ xmake f -c -y
-$ xmake build dnslabctl
+$ xmake build dnslabctl gen_input test_dns_format test_dst1_mutator
 $ xmake build -g tests
-$ bash test/test_dns_diff_cli_smoke.sh
-$ bash test/test_follow_diff_pipeline.sh
-$ bash test/test_follow_diff_window.sh
-$ bash test/test_campaign_close_loop.sh
-$ bash test/test_replay_failure_evidence.sh
-$ bash test/test_triage_contract.sh
-$ bash test/test_campaign_report.sh
+$ xmake test
+$ bash test/test_gen_input_three_phase_fail_closed.sh
+$ bash test/test_dst1_mutator_smoke.sh
+$ bash test/test_resolver_cache_patch_layout.sh
+$ bash test/test_named_patch_split.sh
+$ bash test/test_named_worker_port_isolation.sh
 $ bash test/test_multi_run_aggregate.sh
-$ bash test/test_publication_evidence_bundle.sh
 $ bash test/test_publication_readiness_audit.sh
-
-最后三项检查覆盖论文证据质量门，分别验证多轮实验置信区间、证据包内容哈希，
-以及矩阵结果的端到端论文就绪审计。审计回归还会分别篡改报告产物、证据包和
-汇总统计，确认三类漂移都会阻止结果进入 `ready` 状态。
-
-Automatic LLVM discovery is covered separately by:
-
 $ bash test/test_xmake_llvm_discovery.sh
 
 
