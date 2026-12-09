@@ -34,7 +34,6 @@ AGENTS.md
 # Local experiment workdirs and fetched subject trees
 named_experiment/work*
 unbound-1.24*
-unbound_experiment/work*
 experiments/subjects/
 experiments/runs/
 experiments/results/

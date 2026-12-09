@@ -2,7 +2,7 @@
 
 本文档对应 `FUZZ_PROFILE=poison-stateful` 的 BIND9 producer 实验线（锁定基线 `BIND9 v9.20.22`），说明如何运行 **AFL++ Persistent Mode + `libafl_dst1_mutator.so` + 选择性 SymCC（`symcc_fuzzing_helper`）** 并接入纯 C++17 `dnslabctl` 的多解析器同步差分闭环。
 
-> 架构总览见 [`docs/Architecture.md`](../docs/Architecture.md)，证据与审计契约见 [`docs/DNSPoisonEvidenceContract.md`](../docs/DNSPoisonEvidenceContract.md)，阶段 2 实证结果见 [`docs/Phase2GoNoGoReport.md`](../docs/Phase2GoNoGoReport.md)。
+> 完整 Selective DSE 使用手册与多目标等墙钟编排见 [`docs/SelectiveDSEUsageGuide.md`](../docs/SelectiveDSEUsageGuide.md)；架构总览见 [`docs/Architecture.md`](../docs/Architecture.md)，阶段 2 实证结果见 [`docs/Phase2GoNoGoReport.md`](../docs/Phase2GoNoGoReport.md)。
 
 ---
 
@@ -31,9 +31,9 @@ export FUZZ_PROFILE=poison-stateful
 | `PATCH_VARIANT` | `fuzz`（producer 默认）或 `cache`（差分/dump-cache 显式指定；兼容旧值 `diff` -> `cache`） |
 | `ENABLE_DST1_MUTATOR` / `DST1_MUTATOR_ONLY` | 启用 `build/linux/x86_64/release/libafl_dst1_mutator.so`（`poison-stateful` 默认开启） |
 | `ENABLE_SYMCC` / `ENABLE_SECONDARY` | 控制是否启动 `symcc_fuzzing_helper` 与 AFL secondary 实例（消融实验开关） |
-| `SYMCC_SELECTIVE_MODE` | 透传至 helper/SymCC：`dst1_response_sections`（阶段 2 实证推荐）、`dst1_response_rdata`、`dst1_response_full` 或 `all` |
+| `SYMCC_SELECTIVE_MODE` | 透传至 helper/SymCC：`dst1_response_sections`（阶段 2 实证推荐）、`dst1_response_rdata`、`dst1_response_full`、`all` 或 `full` |
 | `SYMCC_SELECTIVE_RESPONSE_INDEX` | 可选 0-based 上游响应索引 CSV（限制符号化的响应序号） |
-| `SYMCC_SYMBOLIC_RANGES` | 可选显式字节区间 CSV（如 `start:end`、`start-end`） |
+| `SYMCC_SYMBOLIC_RANGES` | 可选显式字节区间 CSV（如 `start:end`、`start-end`、`N` 或开放尾区间 `start:`） |
 | `SYMCC_SOLVER_TIMEOUT_MS` | 可选单查询 Z3 求解超时毫秒数（`1..600000`，阶段 2 推荐 `500`） |
 | `SYMCC_SELECTIVE_STATS_FILE` | 可选选择性符号化统计落盘路径（`_exit(0)` 安全刷新） |
 | `PRODUCER_RANDOM_SEED` | 显式十进制随机种子（`0..9223372036854775807`；缺省自动生成并写入 manifest） |
@@ -104,11 +104,8 @@ named_experiment/run_named_afl_symcc.sh dump-cache <dst1-sample> [输出文件]
 实验队列进入多解析器差分评估与论文统计时，**唯一正式闭环入口**为 C++ `dnslabctl campaign-close`：
 
 ```bash
-# C++ dnslabctl 真入口（持有严格 deadline）
+# C++ dnslabctl 入口（持有严格 deadline）
 ./build/linux/x86_64/release/dnslabctl campaign-close --budget-sec 3600
-
-# 等价薄外壳转发入口
-./unbound_experiment/run_unbound_afl_symcc.sh campaign-close --budget-sec 3600
 ```
 
 - **deadline owner**：固定在 C++ `dnslabctl campaign-close`，不由外层 shell `timeout` 接管。
@@ -128,4 +125,4 @@ ENABLE_SYMCC=0 named_experiment/run_named_afl_symcc.sh run 180
 ENABLE_DST1_MUTATOR=0 named_experiment/run_named_afl_symcc.sh run 180
 ```
 
-完整 5 解析器消融矩阵与多轮统计执行见 [`experiments/README.md`](../experiments/README.md)。
+更多多目标等墙钟实验与服务器 24h 编排见 [`experiments/README.md`](../experiments/README.md) 与 [`docs/SelectiveDSEUsageGuide.md`](../docs/SelectiveDSEUsageGuide.md)。

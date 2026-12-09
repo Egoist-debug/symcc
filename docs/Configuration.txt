@@ -112,12 +112,14 @@ environment variables.
 - SYMCC_SYMBOLIC_RANGES (default empty): Comma-separated byte offsets or
   intervals to symbolize while keeping all other concrete input bytes intact
   for valid testcase output. Supported token forms: half-open "start:end"
-  (require start < end), inclusive "start-end" (require start <= end), or a
-  single offset "N". Invalid syntax fails closed at startup.
+  (require start < end), open-ended tail "start:" (meaning [start, EOF)),
+  inclusive "start-end" (require start <= end), or a single offset "N".
+  Invalid syntax fails closed at startup.
 
 - SYMCC_SELECTIVE_MODE (default "all"): Structure-aware selective symbolization
-  mode for DST1 DNS transcripts. Valid values: "all", "dst1_response_rdata",
-  "dst1_response_sections", "dst1_response_full". Unknown values fail closed.
+  mode for DST1 DNS transcripts. Valid values: "all", "full" (explicit alias of
+  "all"), "dst1_response_rdata", "dst1_response_sections", "dst1_response_full".
+  Unknown values fail closed.
   Works with both QSYM and simple backends across read/fread/fgets/getc/fgetc/
   mmap64 while preserving concrete framing bytes.
 

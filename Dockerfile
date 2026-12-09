@@ -109,14 +109,13 @@ RUN export SYMCC_REGULAR_LIBCXX=yes SYMCC_NO_SYMBOLIC_INPUT=yes \
 
 
 #
-# Build SymCC with the Qsym backend
+# Build SymCC with the Qsym backend and C++ symcc_fuzzing_helper
 #
 FROM builder_libcxx AS builder_qsym
 WORKDIR /symcc_source
 RUN xmake f -c -y -o /symcc_build --backend=qsym -m release \
-    && xmake b SymCC \
-    && xmake run check \
-    && cargo install --path /symcc_source/util/symcc_fuzzing_helper
+    && xmake b SymCC symcc_fuzzing_helper \
+    && xmake run check
 
 
 #
@@ -150,7 +149,6 @@ COPY --from=builder_qsym $RUSTUP_HOME $RUSTUP_HOME
 COPY --from=builder_qsym $CARGO_HOME $CARGO_HOME
 
 COPY --from=builder_qsym /symcc_build /symcc_build
-COPY --from=builder_qsym $CARGO_HOME/bin/symcc_fuzzing_helper /symcc_build/
 COPY util/pure_concolic_execution.sh /symcc_build/
 COPY test/test_readme_c_smoke.sh /symcc_build/
 COPY --from=builder_qsym /libcxx_symcc_install /libcxx_symcc_install
