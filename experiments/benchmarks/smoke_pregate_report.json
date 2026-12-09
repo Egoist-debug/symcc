@@ -1,0 +1,941 @@
+{
+  "schema_version": "1.0",
+  "generated_utc": "2026-12-09T03:28:43Z",
+  "host": {
+    "kernel": "7.0.0-48-generic",
+    "cpus": 4
+  },
+  "total_wall_sec": 239,
+  "solver_timeout_ms": 500,
+  "all_targets_passed": true,
+  "aggregation_pipeline_verified": true,
+  "work_root": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate",
+  "third_party_baselines": {
+    "resolverfuzz": {
+      "baseline": "resolverfuzz",
+      "display_name": "ResolverFuzz",
+      "venue": "USENIX Security 2024",
+      "repo_url": "https://github.com/ResolverFuzz/ResolverFuzz.git",
+      "locked_commit_sha": "cd10c2bdb308d89d72bb7081d3acc10e84c04da2",
+      "actual_commit_sha": "cd10c2bdb308d89d72bb7081d3acc10e84c04da2",
+      "status": "unavailable_upstream_artifact",
+      "reason": "Upstream ResolverFuzz build.sh requires Docker Engine (docker=MISSING) and Conda Python 3.8 modules (dnspython/dnslib/docker missing on Python 3.14.4), and pins legacy BIND 9.18.0 / Unbound 1.16.0 Docker images.",
+      "diagnostic_log": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/baselines/resolverfuzz_diagnostic.log",
+      "host_environment": {
+        "kernel": "7.0.0-48-generic",
+        "docker": "MISSING",
+        "podman": "MISSING",
+        "cargo": "/home/egoist/.cargo/bin/cargo",
+        "python3": "Python 3.14.4",
+        "llvm_major_versions": "21"
+      }
+    },
+    "resolfuzz": {
+      "baseline": "resolfuzz",
+      "display_name": "ResolFuzz",
+      "venue": "ESORICS 2023",
+      "repo_url": "https://github.com/dns-differential-fuzzing/dns-differential-fuzzing.git",
+      "locked_commit_sha": "fec59569fd937523cce6a93c3a3f113a44173ec8",
+      "actual_commit_sha": "fec59569fd937523cce6a93c3a3f113a44173ec8",
+      "status": "unavailable_upstream_artifact",
+      "reason": "Upstream ResolFuzz requires Docker or Podman containers (docker=MISSING, podman=MISSING) to build and remote-control fuzzees via fuzzer-protocol/libcoverage.",
+      "diagnostic_log": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/baselines/resolfuzz_diagnostic.log",
+      "host_environment": {
+        "kernel": "7.0.0-48-generic",
+        "docker": "MISSING",
+        "podman": "MISSING",
+        "cargo": "/home/egoist/.cargo/bin/cargo",
+        "python3": "Python 3.14.4",
+        "llvm_major_versions": "21"
+      }
+    },
+    "symqemu": {
+      "baseline": "symqemu",
+      "display_name": "SymQEMU",
+      "venue": "NDSS 2021",
+      "repo_url": "https://github.com/eurecom-s3/symqemu.git",
+      "locked_commit_sha": "6e37dd2c3bace02997f358a7fb5d2b23bf4a5b59",
+      "actual_commit_sha": "6e37dd2c3bace02997f358a7fb5d2b23bf4a5b59",
+      "status": "unavailable_upstream_artifact",
+      "reason": "Upstream SymQEMU Dockerfile explicitly rejects LLVM >= 18 ('LLVM >= 18 currently not supported'; supported range LLVM 12..17), whereas this host only provides LLVM major version(s): 21.",
+      "diagnostic_log": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/baselines/symqemu_diagnostic.log",
+      "host_environment": {
+        "kernel": "7.0.0-48-generic",
+        "docker": "MISSING",
+        "podman": "MISSING",
+        "cargo": "/home/egoist/.cargo/bin/cargo",
+        "python3": "Python 3.14.4",
+        "llvm_major_versions": "21"
+      }
+    }
+  },
+  "targets": [
+    {
+      "target": "bind9",
+      "tag": "v9.20.22",
+      "commit_sha": "e6099075cd523b9715839000a28d32dae6640956",
+      "seed_corpus_sha256": "efde5ffbf18b3e4c8203f84520453cefe851469d852e197acd51f7b54f6d50bf",
+      "selective_config": {
+        "strategy": "dst1_structured_mode",
+        "symcc_selective_mode": "dst1_response_sections",
+        "symcc_symbolic_ranges": null,
+        "full_control_mode": "full",
+        "unselected_prefix_bytes": null,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "DST1 transcript framing, client query, and 12-byte DNS response header remain concrete; response sections (RR/RDATA) are symbolized."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 5,
+        "seeds_with_nonzero_symbolic_bytes": 5,
+        "total_symbolic_bytes": 569,
+        "total_emitted_candidates": 1087,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "01_a_aaaa_answer.dst1",
+            "total_bytes": 190,
+            "symbolic_bytes": 76,
+            "concrete_bytes": 114,
+            "resolved_intervals": [
+              [
+                80,
+                156
+              ]
+            ],
+            "constraints": 659,
+            "emitted_candidates": 203,
+            "unselected_header_prefix_bytes": 80,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 4192904
+          },
+          {
+            "seed": "02_cname_dname_chain.dst1",
+            "total_bytes": 272,
+            "symbolic_bytes": 98,
+            "concrete_bytes": 174,
+            "resolved_intervals": [
+              [
+                94,
+                153
+              ],
+              [
+                193,
+                232
+              ]
+            ],
+            "constraints": 917,
+            "emitted_candidates": 299,
+            "unselected_header_prefix_bytes": 94,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 3957611
+          },
+          {
+            "seed": "03_ns_glue_bailiwick.dst1",
+            "total_bytes": 328,
+            "symbolic_bytes": 199,
+            "concrete_bytes": 129,
+            "resolved_intervals": [
+              [
+                90,
+                289
+              ]
+            ],
+            "constraints": 504,
+            "emitted_candidates": 171,
+            "unselected_header_prefix_bytes": 90,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 7619061
+          },
+          {
+            "seed": "04_compression_pointer.dst1",
+            "total_bytes": 283,
+            "symbolic_bytes": 97,
+            "concrete_bytes": 186,
+            "resolved_intervals": [
+              [
+                100,
+                156
+              ],
+              [
+                199,
+                240
+              ]
+            ],
+            "constraints": 947,
+            "emitted_candidates": 230,
+            "unselected_header_prefix_bytes": 100,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 2768601
+          },
+          {
+            "seed": "05_negative_nxdomain_nodata_soa.dst1",
+            "total_bytes": 237,
+            "symbolic_bytes": 99,
+            "concrete_bytes": 138,
+            "resolved_intervals": [
+              [
+                96,
+                195
+              ]
+            ],
+            "constraints": 442,
+            "emitted_candidates": 184,
+            "unselected_header_prefix_bytes": 96,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 3666632
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "bind9",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 4044,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 282,
+          "corpus_imported": 12,
+          "execs_done": 12199,
+          "wall_sec": 66,
+          "total_cpu_sec": 74.960,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 35.700,
+          "worker2_cpu_sec": 39.260
+        },
+        "foreign_sync_files": 12,
+        "helper_queue_files": 30,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/bind9/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/bind9/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "unbound",
+      "tag": "release-1.24.2",
+      "commit_sha": "f6269baa605d31859f28770e01a24e3677e5f82c",
+      "seed_corpus_sha256": "efde5ffbf18b3e4c8203f84520453cefe851469d852e197acd51f7b54f6d50bf",
+      "selective_config": {
+        "strategy": "dst1_structured_mode",
+        "symcc_selective_mode": "dst1_response_sections",
+        "symcc_symbolic_ranges": null,
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": null,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "DST1 transcript framing and client query stay concrete; unbound-fuzzme reinjects SymCC shadows on reply bytes [2..len) in libworker_handle_service_reply before mesh_report_reply."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 5,
+        "seeds_with_nonzero_symbolic_bytes": 5,
+        "total_symbolic_bytes": 569,
+        "total_emitted_candidates": 1187,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "01_a_aaaa_answer.dst1",
+            "total_bytes": 190,
+            "symbolic_bytes": 76,
+            "concrete_bytes": 114,
+            "resolved_intervals": [
+              [
+                80,
+                156
+              ]
+            ],
+            "constraints": 331,
+            "emitted_candidates": 164,
+            "unselected_header_prefix_bytes": 80,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 18511781
+          },
+          {
+            "seed": "02_cname_dname_chain.dst1",
+            "total_bytes": 272,
+            "symbolic_bytes": 98,
+            "concrete_bytes": 174,
+            "resolved_intervals": [
+              [
+                94,
+                153
+              ],
+              [
+                193,
+                232
+              ]
+            ],
+            "constraints": 491,
+            "emitted_candidates": 257,
+            "unselected_header_prefix_bytes": 94,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 12012630
+          },
+          {
+            "seed": "03_ns_glue_bailiwick.dst1",
+            "total_bytes": 328,
+            "symbolic_bytes": 199,
+            "concrete_bytes": 129,
+            "resolved_intervals": [
+              [
+                90,
+                289
+              ]
+            ],
+            "constraints": 365,
+            "emitted_candidates": 153,
+            "unselected_header_prefix_bytes": 90,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 18568744
+          },
+          {
+            "seed": "04_compression_pointer.dst1",
+            "total_bytes": 283,
+            "symbolic_bytes": 97,
+            "concrete_bytes": 186,
+            "resolved_intervals": [
+              [
+                100,
+                156
+              ],
+              [
+                199,
+                240
+              ]
+            ],
+            "constraints": 686,
+            "emitted_candidates": 392,
+            "unselected_header_prefix_bytes": 100,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 15071940
+          },
+          {
+            "seed": "05_negative_nxdomain_nodata_soa.dst1",
+            "total_bytes": 237,
+            "symbolic_bytes": 99,
+            "concrete_bytes": 138,
+            "resolved_intervals": [
+              [
+                96,
+                195
+              ]
+            ],
+            "constraints": 343,
+            "emitted_candidates": 221,
+            "unselected_header_prefix_bytes": 96,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 15310073
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "unbound",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 2831,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 55,
+          "corpus_imported": 16,
+          "execs_done": 426,
+          "wall_sec": 92,
+          "total_cpu_sec": 53.940,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 0.260,
+          "worker2_cpu_sec": 53.680
+        },
+        "foreign_sync_files": 16,
+        "helper_queue_files": 27,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/unbound/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/unbound/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "dnsmasq",
+      "tag": "v2.92",
+      "commit_sha": "d8f66f4fda02ca50616f428d9c161c8ca1a0cb70",
+      "seed_corpus_sha256": "e74b1b135327994aac4e6a1183eaf376616a890ca714ecbcefc2046c9965baea",
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "12:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 12,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "12-byte DNS wire header [0, 12) stays concrete; Question/Answer/Authority/Additional RR sections [12, EOF) are symbolized."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 4,
+        "seeds_with_nonzero_symbolic_bytes": 4,
+        "total_symbolic_bytes": 508,
+        "total_emitted_candidates": 1622,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "seed_01_a_aaaa.dns",
+            "total_bytes": 110,
+            "symbolic_bytes": 98,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                110
+              ]
+            ],
+            "constraints": 854,
+            "emitted_candidates": 358,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 2569853
+          },
+          {
+            "seed": "seed_02_cname.dns",
+            "total_bytes": 122,
+            "symbolic_bytes": 110,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                122
+              ]
+            ],
+            "constraints": 1467,
+            "emitted_candidates": 453,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 3317130
+          },
+          {
+            "seed": "seed_03_mx_srv_txt.dns",
+            "total_bytes": 176,
+            "symbolic_bytes": 164,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                176
+              ]
+            ],
+            "constraints": 1224,
+            "emitted_candidates": 406,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 2220781
+          },
+          {
+            "seed": "seed_04_soa_edns0.dns",
+            "total_bytes": 148,
+            "symbolic_bytes": 136,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                148
+              ]
+            ],
+            "constraints": 1179,
+            "emitted_candidates": 405,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 4115833
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "dnsmasq",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 568,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 154,
+          "corpus_imported": 2,
+          "execs_done": 35784,
+          "wall_sec": 68,
+          "total_cpu_sec": 121.420,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 63.550,
+          "worker2_cpu_sec": 57.870
+        },
+        "foreign_sync_files": 2,
+        "helper_queue_files": 27,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/dnsmasq/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/dnsmasq/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "c-ares",
+      "tag": "v1.34.4",
+      "commit_sha": "b82840329a4081a1f1b125e6e6b760d4e1237b52",
+      "seed_corpus_sha256": "e74b1b135327994aac4e6a1183eaf376616a890ca714ecbcefc2046c9965baea",
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "12:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 12,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "12-byte DNS header [0, 12) stays concrete; RR sections, labels, and RDATA [12, EOF) are symbolized."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 4,
+        "seeds_with_nonzero_symbolic_bytes": 4,
+        "total_symbolic_bytes": 508,
+        "total_emitted_candidates": 1184,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "seed_01_a_aaaa.dns",
+            "total_bytes": 110,
+            "symbolic_bytes": 98,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                110
+              ]
+            ],
+            "constraints": 659,
+            "emitted_candidates": 254,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 3278704
+          },
+          {
+            "seed": "seed_02_cname.dns",
+            "total_bytes": 122,
+            "symbolic_bytes": 110,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                122
+              ]
+            ],
+            "constraints": 734,
+            "emitted_candidates": 267,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 2743528
+          },
+          {
+            "seed": "seed_03_mx_srv_txt.dns",
+            "total_bytes": 176,
+            "symbolic_bytes": 164,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                176
+              ]
+            ],
+            "constraints": 1112,
+            "emitted_candidates": 344,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 7058350
+          },
+          {
+            "seed": "seed_04_soa_edns0.dns",
+            "total_bytes": 148,
+            "symbolic_bytes": 136,
+            "concrete_bytes": 12,
+            "resolved_intervals": [
+              [
+                12,
+                148
+              ]
+            ],
+            "constraints": 874,
+            "emitted_candidates": 319,
+            "unselected_header_prefix_bytes": 12,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 2929324
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "c-ares",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 967,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 176,
+          "corpus_imported": 3,
+          "execs_done": 17670,
+          "wall_sec": 44,
+          "total_cpu_sec": 80.280,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 41.760,
+          "worker2_cpu_sec": 38.520
+        },
+        "foreign_sync_files": 3,
+        "helper_queue_files": 52,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/c-ares/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/c-ares/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "libpcap",
+      "tag": "libpcap-1.10.5",
+      "commit_sha": "bbcbc9174df3298a854daee2b3e666a4b6e5383a",
+      "seed_corpus_sha256": "d408b09faa23cd9c20fea2cacc05b58b7dfdf91090f07002d32ad35648ba6758",
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "40:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 40,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "24-byte pcap global header + 16-byte first packet record header [0, 40) stay concrete; L2/L3/L4 frame payload & BPF filter evaluation [40, EOF) are symbolized."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 3,
+        "seeds_with_nonzero_symbolic_bytes": 3,
+        "total_symbolic_bytes": 174,
+        "total_emitted_candidates": 66,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "seed_01_eth_ipv4_udp_dns.pcap",
+            "total_bytes": 94,
+            "symbolic_bytes": 54,
+            "concrete_bytes": 40,
+            "resolved_intervals": [
+              [
+                40,
+                94
+              ]
+            ],
+            "constraints": 29,
+            "emitted_candidates": 28,
+            "unselected_header_prefix_bytes": 40,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 103873
+          },
+          {
+            "seed": "seed_02_eth_ipv4_tcp_tls.pcap",
+            "total_bytes": 94,
+            "symbolic_bytes": 54,
+            "concrete_bytes": 40,
+            "resolved_intervals": [
+              [
+                40,
+                94
+              ]
+            ],
+            "constraints": 28,
+            "emitted_candidates": 28,
+            "unselected_header_prefix_bytes": 40,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 95089
+          },
+          {
+            "seed": "seed_03_vlan_ipv6_icmpv6.pcap",
+            "total_bytes": 106,
+            "symbolic_bytes": 66,
+            "concrete_bytes": 40,
+            "resolved_intervals": [
+              [
+                40,
+                106
+              ]
+            ],
+            "constraints": 11,
+            "emitted_candidates": 10,
+            "unselected_header_prefix_bytes": 40,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 41808
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "libpcap",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 1143,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 91,
+          "corpus_imported": 3,
+          "execs_done": 29528,
+          "wall_sec": 44,
+          "total_cpu_sec": 58.710,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 41.530,
+          "worker2_cpu_sec": 17.180
+        },
+        "foreign_sync_files": 3,
+        "helper_queue_files": 11,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/libpcap/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/libpcap/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "libpng",
+      "tag": "v1.6.45",
+      "commit_sha": "51f5bd68b9b806d2c92b4318164d28b49357da31",
+      "seed_corpus_sha256": "6a4301c612bf40657dbb142181bb334abc8b3d8abb33d9c409b0cc8430a88bc1",
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "33:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 33,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "8-byte PNG signature + 25-byte IHDR chunk [0, 33) stay concrete; subsequent ancillary/PLTE/IDAT/IEND chunks [33, EOF) are symbolized."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 3,
+        "seeds_with_nonzero_symbolic_bytes": 3,
+        "total_symbolic_bytes": 213,
+        "total_emitted_candidates": 752,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "seed_01_rgb_gama.png",
+            "total_bytes": 91,
+            "symbolic_bytes": 58,
+            "concrete_bytes": 33,
+            "resolved_intervals": [
+              [
+                33,
+                91
+              ]
+            ],
+            "constraints": 318,
+            "emitted_candidates": 209,
+            "unselected_header_prefix_bytes": 33,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 1463311
+          },
+          {
+            "seed": "seed_02_palette_trns.png",
+            "total_bytes": 101,
+            "symbolic_bytes": 68,
+            "concrete_bytes": 33,
+            "resolved_intervals": [
+              [
+                33,
+                101
+              ]
+            ],
+            "constraints": 417,
+            "emitted_candidates": 271,
+            "unselected_header_prefix_bytes": 33,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 1115890
+          },
+          {
+            "seed": "seed_03_gray_text_phys.png",
+            "total_bytes": 120,
+            "symbolic_bytes": 87,
+            "concrete_bytes": 33,
+            "resolved_intervals": [
+              [
+                33,
+                120
+              ]
+            ],
+            "constraints": 471,
+            "emitted_candidates": 272,
+            "unselected_header_prefix_bytes": 33,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 1080611
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "libpng",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 1018,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 186,
+          "corpus_imported": 3,
+          "execs_done": 29760,
+          "wall_sec": 44,
+          "total_cpu_sec": 78.540,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 41.700,
+          "worker2_cpu_sec": 36.840
+        },
+        "foreign_sync_files": 3,
+        "helper_queue_files": 38,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/libpng/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/libpng/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    },
+    {
+      "target": "zlib",
+      "tag": "v1.3.1",
+      "commit_sha": "51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
+      "seed_corpus_sha256": "d5aecf8e70753b5d8471fbe895fea3f2b1c0122b90cf18527a6dc3f76a1b533c",
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "2:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 2,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "2-byte CMF/FLG zlib header [0, 2) stays concrete; DEFLATE bitstream & Adler-32 trailer [2, EOF) are symbolized (high-throughput greybox counter-example)."
+      },
+      "taint_and_header_audit": {
+        "seed_count": 3,
+        "seeds_with_nonzero_symbolic_bytes": 3,
+        "total_symbolic_bytes": 156,
+        "total_emitted_candidates": 154,
+        "total_unselected_byte_mismatches": 0,
+        "unselected_header_100pct_preserved": true,
+        "per_seed": [
+          {
+            "seed": "seed_01_level0.zlib",
+            "total_bytes": 72,
+            "symbolic_bytes": 70,
+            "concrete_bytes": 2,
+            "resolved_intervals": [
+              [
+                2,
+                72
+              ]
+            ],
+            "constraints": 20,
+            "emitted_candidates": 17,
+            "unselected_header_prefix_bytes": 2,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 1794069
+          },
+          {
+            "seed": "seed_02_level1.zlib",
+            "total_bytes": 28,
+            "symbolic_bytes": 26,
+            "concrete_bytes": 2,
+            "resolved_intervals": [
+              [
+                2,
+                28
+              ]
+            ],
+            "constraints": 306,
+            "emitted_candidates": 92,
+            "unselected_header_prefix_bytes": 2,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 597704
+          },
+          {
+            "seed": "seed_03_level9.zlib",
+            "total_bytes": 62,
+            "symbolic_bytes": 60,
+            "concrete_bytes": 2,
+            "resolved_intervals": [
+              [
+                2,
+                62
+              ]
+            ],
+            "constraints": 346,
+            "emitted_candidates": 45,
+            "unselected_header_prefix_bytes": 2,
+            "unselected_byte_mismatches": 0,
+            "solver_time_us": 634410
+          }
+        ]
+      },
+      "live_afl_foreign_sync_smoke": {
+        "target": "zlib",
+        "arm": "selective_symcc_afl",
+        "repeat_index": 1,
+        "status": "ok",
+        "metrics": {
+          "stable_unique_edges": 206,
+          "exclusive_edges": 0,
+          "valid_corpus_size": 51,
+          "corpus_imported": 1,
+          "execs_done": 34003,
+          "wall_sec": 44,
+          "total_cpu_sec": 68.470,
+          "solver_time_sec": 0.000
+        },
+        "cpu_breakdown": {
+          "worker1_cpu_sec": 41.550,
+          "worker2_cpu_sec": 26.920
+        },
+        "foreign_sync_files": 1,
+        "helper_queue_files": 23,
+        "denoised_edges_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/zlib/denoised_edges.txt",
+        "timeseries_file": "/home/egoist/dev/symcc/experiments/runs/smoke_pregate/live/zlib/timeseries.tsv"
+      },
+      "checks": {
+        "nonzero_symbolic_bytes_in_configured_range": true,
+        "unselected_header_bytes_preserved_100pct": true,
+        "afl_foreign_sync_imported": true,
+        "denoised_coverage_positive": true
+      },
+      "passed": true
+    }
+  ]
+}

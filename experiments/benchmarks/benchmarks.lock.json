@@ -1,0 +1,524 @@
+{
+  "schema_version": "1.1",
+  "description": "Locked multi-target structured protocol & parser benchmark inventory with unified patch-based source adaptation (Tasks 4.1-7.2).",
+  "branch": "paper/selective-dse",
+  "patch_apply_command": "patch -d <build_tree> -p1 --batch --forward --no-backup-if-mismatch < <patch_file>",
+  "seed_corpus_hash_rule": "cd <seed_dir> && LC_ALL=C sha256sum * | sha256sum | awk '{print $1}'",
+  "default_solver_timeout_ms": 500,
+  "targets": {
+    "bind9": {
+      "category": "dns_resolver_primary",
+      "rq_group": "rq1_rq2",
+      "repo_url": "https://gitlab.isc.org/isc-projects/bind9.git",
+      "tag": "v9.20.22",
+      "commit_sha": "e6099075cd523b9715839000a28d32dae6640956",
+      "source_relpath": "experiments/subjects/bind9/v9.20.22",
+      "input_format": "dst1_transcript",
+      "patches": [
+        {
+          "path": "experiments/benchmarks/patches/bind9/0001-bind9-v9.20.22-afl-symcc-cache-harness.patch",
+          "sha256": "95ce1156375b2763dd385568f1330bafab688c3a29eb80b7e3a7c829dd95294e",
+          "purpose": "Add in-process DST1 persistent-mode orchestrator, mutator server, cache-dump hooks, and BIND 9.20.22 header/dispatch compatibility fixes."
+        }
+      ],
+      "selective_config": {
+        "strategy": "dst1_structured_mode",
+        "symcc_selective_mode": "dst1_response_sections",
+        "symcc_symbolic_ranges": null,
+        "full_control_mode": "full",
+        "unselected_prefix_bytes": null,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "DST1 transcript framing, client query, and 12-byte DNS response header remain concrete; response sections (RR/RDATA) are symbolized."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/bind9",
+      "seed_corpus_sha256": "efde5ffbf18b3e4c8203f84520453cefe851469d852e197acd51f7b54f6d50bf",
+      "seed_files": [
+        {
+          "name": "01_a_aaaa_answer.dst1",
+          "sha256": "06deebc7ff95c6a521b0fc01842f5abb65677d63fbc31f578d59931b4da2f48f"
+        },
+        {
+          "name": "02_cname_dname_chain.dst1",
+          "sha256": "54c56b2b4a942f52932e08e81e7fd40ce1c809f02d8d180bb863e415b9f60828"
+        },
+        {
+          "name": "03_ns_glue_bailiwick.dst1",
+          "sha256": "2c509865f8271ad85eae9a640d1e48950dcdb39f32c1806de5c9876f2a060981"
+        },
+        {
+          "name": "04_compression_pointer.dst1",
+          "sha256": "ddb1280ad6e9fcea13de39e0f0d19dd6310891a6bf212b111cdf2119b222649a"
+        },
+        {
+          "name": "05_negative_nxdomain_nodata_soa.dst1",
+          "sha256": "38002073d891d5c3dd6170e4fb3c030bd60f95c20d21554f04c12a6444a27712"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "CPPFLAGS": ""
+          },
+          "configure_flags": "--enable-fuzzing=afl --without-libxml2 --without-json-c --without-libidn2 --without-lmdb",
+          "binary_relpath": "experiments/subjects/bind9/v9.20.22-afl/bin/named/.libs/named",
+          "ld_library_paths_rel": [
+            "experiments/subjects/bind9/v9.20.22-afl/lib/isc/.libs",
+            "experiments/subjects/bind9/v9.20.22-afl/lib/dns/.libs",
+            "experiments/subjects/bind9/v9.20.22-afl/lib/ns/.libs",
+            "experiments/subjects/bind9/v9.20.22-afl/lib/isccc/.libs",
+            "experiments/subjects/bind9/v9.20.22-afl/lib/isccfg/.libs",
+            "experiments/subjects/bind9/v9.20.22-afl/lib/bind9/.libs"
+          ]
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1",
+            "CPPFLAGS": ""
+          },
+          "configure_flags": "--enable-fuzzing=afl --without-libxml2 --without-json-c --without-libidn2 --without-lmdb",
+          "binary_relpath": "experiments/subjects/bind9/v9.20.22-cmplog/bin/named/.libs/named",
+          "ld_library_paths_rel": [
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/isc/.libs",
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/dns/.libs",
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/ns/.libs",
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/isccc/.libs",
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/isccfg/.libs",
+            "experiments/subjects/bind9/v9.20.22-cmplog/lib/bind9/.libs"
+          ]
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1",
+            "CPPFLAGS": "-DENABLE_AFL -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+          },
+          "configure_flags": "--without-libxml2 --without-json-c --without-libidn2 --without-lmdb",
+          "binary_relpath": "experiments/subjects/bind9/v9.20.22-symcc/bin/named/.libs/named",
+          "ld_library_paths_rel": [
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/isc/.libs",
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/dns/.libs",
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/ns/.libs",
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/isccc/.libs",
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/isccfg/.libs",
+            "experiments/subjects/bind9/v9.20.22-symcc/lib/bind9/.libs",
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "unbound": {
+      "category": "dns_resolver_secondary",
+      "rq_group": "rq2",
+      "repo_url": "https://github.com/NLnetLabs/unbound.git",
+      "tag": "release-1.24.2",
+      "commit_sha": "f6269baa605d31859f28770e01a24e3677e5f82c",
+      "source_relpath": "experiments/subjects/unbound/release-1.24.2",
+      "input_format": "dst1_transcript",
+      "patches": [
+        {
+          "path": "experiments/benchmarks/patches/unbound/0001-unbound-1.24.2-fuzzme-harness.patch",
+          "sha256": "c1200d18b84c3842598bf478ff4995f0784b2205cdce2c50e25ffff9943a92f6",
+          "purpose": "Add unbound-fuzzme DST1 orchestrator, loopback mutator server, libworker oracle hooks, and Makefile.in build rules."
+        },
+        {
+          "path": "experiments/benchmarks/patches/unbound/0002-unbound-1.24.2-symcc-shadow-reinject-and-localzone.patch",
+          "sha256": "09e0b1954e25ecbe6b1ba344bc6ab6d4f5bc7107f9bb2c5fd775640d9b6b9ec8",
+          "purpose": "Reinject SymCC shadows on reply wire bytes [2..len) in libworker_handle_service_reply and remove built-in RFC 6761 local-zones for curated .test/.example/.invalid seeds."
+        }
+      ],
+      "selective_config": {
+        "strategy": "dst1_structured_mode",
+        "symcc_selective_mode": "dst1_response_sections",
+        "symcc_symbolic_ranges": null,
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": null,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "DST1 transcript framing and client query stay concrete; unbound-fuzzme reinjects SymCC shadows on reply bytes [2..len) in libworker_handle_service_reply before mesh_report_reply."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/unbound",
+      "seed_corpus_sha256": "efde5ffbf18b3e4c8203f84520453cefe851469d852e197acd51f7b54f6d50bf",
+      "seed_files": [
+        {
+          "name": "01_a_aaaa_answer.dst1",
+          "sha256": "06deebc7ff95c6a521b0fc01842f5abb65677d63fbc31f578d59931b4da2f48f"
+        },
+        {
+          "name": "02_cname_dname_chain.dst1",
+          "sha256": "54c56b2b4a942f52932e08e81e7fd40ce1c809f02d8d180bb863e415b9f60828"
+        },
+        {
+          "name": "03_ns_glue_bailiwick.dst1",
+          "sha256": "2c509865f8271ad85eae9a640d1e48950dcdb39f32c1806de5c9876f2a060981"
+        },
+        {
+          "name": "04_compression_pointer.dst1",
+          "sha256": "ddb1280ad6e9fcea13de39e0f0d19dd6310891a6bf212b111cdf2119b222649a"
+        },
+        {
+          "name": "05_negative_nxdomain_nodata_soa.dst1",
+          "sha256": "38002073d891d5c3dd6170e4fb3c030bd60f95c20d21554f04c12a6444a27712"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "configure_flags": "--disable-shared --enable-static --disable-flto --without-pythonmodule --without-pyunbound",
+          "binary_relpath": "experiments/subjects/unbound/release-1.24.2-afl/unbound-fuzzme",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "configure_flags": "--disable-shared --enable-static --disable-flto --without-pythonmodule --without-pyunbound",
+          "binary_relpath": "experiments/subjects/unbound/release-1.24.2-cmplog/unbound-fuzzme",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1",
+            "CPPFLAGS": "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+          },
+          "configure_flags": "--disable-shared --enable-static --disable-flto --without-pythonmodule --without-pyunbound",
+          "binary_relpath": "experiments/subjects/unbound/release-1.24.2-symcc/unbound-fuzzme",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "dnsmasq": {
+      "category": "dns_resolver_fallback",
+      "rq_group": "rq2_fallback",
+      "repo_url": "https://github.com/imp/dnsmasq.git",
+      "tag": "v2.92",
+      "commit_sha": "d8f66f4fda02ca50616f428d9c161c8ca1a0cb70",
+      "source_relpath": "experiments/subjects/dnsmasq/v2.92",
+      "input_format": "raw_dns_wire",
+      "patches": [],
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "12:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 12,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "12-byte DNS wire header [0, 12) stays concrete; Question/Answer/Authority/Additional RR sections [12, EOF) are symbolized."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/dnsmasq",
+      "seed_corpus_sha256": "e74b1b135327994aac4e6a1183eaf376616a890ca714ecbcefc2046c9965baea",
+      "seed_files": [
+        {
+          "name": "seed_01_a_aaaa.dns",
+          "sha256": "d50e8e20e6fb3eda4d73097b3fb7cf2d30ffa3dd5f2f234858690bd68b53ba86"
+        },
+        {
+          "name": "seed_02_cname.dns",
+          "sha256": "135b55bd30417acec9895da1181c838d8b3607da37e012479ed4a3cd391af169"
+        },
+        {
+          "name": "seed_03_mx_srv_txt.dns",
+          "sha256": "37e8827fc979cac25245ec117406d1ca95b3a727eb0d496e2f5cf87b0880908f"
+        },
+        {
+          "name": "seed_04_soa_edns0.dns",
+          "sha256": "f1b2a57560f18d016022a722fe561c2a9908960cbad10576e5e8457c33ae6c22"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "harness": "experiments/benchmarks/harnesses/dnsmasq_fuzz.c",
+          "binary_relpath": "experiments/subjects/dnsmasq/v2.92-build/dnsmasq-afl",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/dnsmasq_fuzz.c",
+          "binary_relpath": "experiments/subjects/dnsmasq/v2.92-build/dnsmasq-cmplog",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/dnsmasq_fuzz.c",
+          "binary_relpath": "experiments/subjects/dnsmasq/v2.92-build/dnsmasq-symcc",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "c-ares": {
+      "category": "structured_parser",
+      "rq_group": "rq3",
+      "repo_url": "https://github.com/c-ares/c-ares.git",
+      "tag": "v1.34.4",
+      "commit_sha": "b82840329a4081a1f1b125e6e6b760d4e1237b52",
+      "source_relpath": "experiments/subjects/c-ares/v1.34.4",
+      "input_format": "raw_dns_wire",
+      "patches": [],
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "12:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 12,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "12-byte DNS header [0, 12) stays concrete; RR sections, labels, and RDATA [12, EOF) are symbolized."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/c-ares",
+      "seed_corpus_sha256": "e74b1b135327994aac4e6a1183eaf376616a890ca714ecbcefc2046c9965baea",
+      "seed_files": [
+        {
+          "name": "seed_01_a_aaaa.dns",
+          "sha256": "d50e8e20e6fb3eda4d73097b3fb7cf2d30ffa3dd5f2f234858690bd68b53ba86"
+        },
+        {
+          "name": "seed_02_cname.dns",
+          "sha256": "135b55bd30417acec9895da1181c838d8b3607da37e012479ed4a3cd391af169"
+        },
+        {
+          "name": "seed_03_mx_srv_txt.dns",
+          "sha256": "37e8827fc979cac25245ec117406d1ca95b3a727eb0d496e2f5cf87b0880908f"
+        },
+        {
+          "name": "seed_04_soa_edns0.dns",
+          "sha256": "f1b2a57560f18d016022a722fe561c2a9908960cbad10576e5e8457c33ae6c22"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "harness": "experiments/subjects/c-ares/v1.34.4/test/ares-test-fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/c-ares/v1.34.4-build/c-ares-afl",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "harness": "experiments/subjects/c-ares/v1.34.4/test/ares-test-fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/c-ares/v1.34.4-build/c-ares-cmplog",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1"
+          },
+          "harness": "experiments/subjects/c-ares/v1.34.4/test/ares-test-fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/c-ares/v1.34.4-build/c-ares-symcc",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "libpcap": {
+      "category": "structured_parser",
+      "rq_group": "rq3",
+      "repo_url": "https://github.com/the-tcpdump-group/libpcap.git",
+      "tag": "libpcap-1.10.5",
+      "commit_sha": "bbcbc9174df3298a854daee2b3e666a4b6e5383a",
+      "source_relpath": "experiments/subjects/libpcap/libpcap-1.10.5",
+      "input_format": "pcap_file",
+      "patches": [],
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "40:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 40,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "24-byte pcap global header + 16-byte first packet record header [0, 40) stay concrete; L2/L3/L4 frame payload & BPF filter evaluation [40, EOF) are symbolized."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/libpcap",
+      "seed_corpus_sha256": "d408b09faa23cd9c20fea2cacc05b58b7dfdf91090f07002d32ad35648ba6758",
+      "seed_files": [
+        {
+          "name": "seed_01_eth_ipv4_udp_dns.pcap",
+          "sha256": "2dfe9d421f906d96a4ccecaaaff9334b347dde71b80c9295731ca567cf50f1eb"
+        },
+        {
+          "name": "seed_02_eth_ipv4_tcp_tls.pcap",
+          "sha256": "a49ef0e289327e87eb68fdf0aaef66b8fc3a44b05118f616cbe24b13e068285f"
+        },
+        {
+          "name": "seed_03_vlan_ipv6_icmpv6.pcap",
+          "sha256": "5016ee5b1febca832beac39a679defb8c360b26db2f69fcac4ed98870fd6d570"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "harness": "experiments/benchmarks/harnesses/libpcap_fuzz.c",
+          "binary_relpath": "experiments/subjects/libpcap/libpcap-1.10.5-build/libpcap-afl",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/libpcap_fuzz.c",
+          "binary_relpath": "experiments/subjects/libpcap/libpcap-1.10.5-build/libpcap-cmplog",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/libpcap_fuzz.c",
+          "binary_relpath": "experiments/subjects/libpcap/libpcap-1.10.5-build/libpcap-symcc",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "libpng": {
+      "category": "structured_parser",
+      "rq_group": "rq3",
+      "repo_url": "https://github.com/pnggroup/libpng.git",
+      "tag": "v1.6.45",
+      "commit_sha": "51f5bd68b9b806d2c92b4318164d28b49357da31",
+      "source_relpath": "experiments/subjects/libpng/v1.6.45",
+      "input_format": "png_file",
+      "patches": [],
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "33:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 33,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "8-byte PNG signature + 25-byte IHDR chunk [0, 33) stay concrete; subsequent ancillary/PLTE/IDAT/IEND chunks [33, EOF) are symbolized."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/libpng",
+      "seed_corpus_sha256": "6a4301c612bf40657dbb142181bb334abc8b3d8abb33d9c409b0cc8430a88bc1",
+      "seed_files": [
+        {
+          "name": "seed_01_rgb_gama.png",
+          "sha256": "6cbad56b4707bddf7f182256a5dcba178685796697768634abb23eae2fbc7ba4"
+        },
+        {
+          "name": "seed_02_palette_trns.png",
+          "sha256": "535e43e88457240d43ce2fb4c0ce1e991eeba1087572ab32436c6b80c2d72fa1"
+        },
+        {
+          "name": "seed_03_gray_text_phys.png",
+          "sha256": "2db32e58179be3dd1c329d647c1ab4715371be7920fc038f6f01bb7639e40e54"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "harness": "experiments/benchmarks/harnesses/libpng_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/libpng/v1.6.45-build/libpng-afl",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/libpng_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/libpng/v1.6.45-build/libpng-cmplog",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/libpng_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/libpng/v1.6.45-build/libpng-symcc",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    },
+    "zlib": {
+      "category": "counterexample_high_throughput",
+      "rq_group": "rq3_counterexample",
+      "repo_url": "https://github.com/madler/zlib.git",
+      "tag": "v1.3.1",
+      "commit_sha": "51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
+      "source_relpath": "experiments/subjects/zlib/v1.3.1",
+      "input_format": "zlib_stream",
+      "patches": [],
+      "selective_config": {
+        "strategy": "open_tail_range",
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "2:",
+        "full_control_mode": "all",
+        "unselected_prefix_bytes": 2,
+        "symcc_solver_timeout_ms": 500,
+        "notes": "2-byte CMF/FLG zlib header [0, 2) stays concrete; DEFLATE bitstream & Adler-32 trailer [2, EOF) are symbolized (high-throughput greybox counter-example)."
+      },
+      "seed_dir": "experiments/benchmarks/seeds/zlib",
+      "seed_corpus_sha256": "d5aecf8e70753b5d8471fbe895fea3f2b1c0122b90cf18527a6dc3f76a1b533c",
+      "seed_files": [
+        {
+          "name": "seed_01_level0.zlib",
+          "sha256": "92a9277af2ce624d8173563401952dca5f2fbad1b146d3a98b1cf53cebd97c29"
+        },
+        {
+          "name": "seed_02_level1.zlib",
+          "sha256": "c7f3dd9b11bc733cf8e62face781ae732ba0a665a943e2ac82d878051579b212"
+        },
+        {
+          "name": "seed_03_level9.zlib",
+          "sha256": "265e00a99d40897d864ebd243ec373a336d7fd53bf3666cccd66151b99880213"
+        }
+      ],
+      "build_recipes": {
+        "afl": {
+          "compiler": "afl-clang-fast",
+          "env": {},
+          "harness": "experiments/benchmarks/harnesses/zlib_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/zlib/v1.3.1-build/zlib-afl",
+          "ld_library_paths_rel": []
+        },
+        "cmplog": {
+          "compiler": "afl-clang-fast",
+          "env": {
+            "AFL_LLVM_CMPLOG": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/zlib_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/zlib/v1.3.1-build/zlib-cmplog",
+          "ld_library_paths_rel": []
+        },
+        "symcc": {
+          "compiler": "build/linux/x86_64/release/symcc",
+          "env": {
+            "SYMCC_NO_SYMBOLIC_INPUT": "1"
+          },
+          "harness": "experiments/benchmarks/harnesses/zlib_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+          "binary_relpath": "experiments/subjects/zlib/v1.3.1-build/zlib-symcc",
+          "ld_library_paths_rel": [
+            "build/linux/x86_64/release"
+          ]
+        }
+      }
+    }
+  }
+}

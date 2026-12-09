@@ -1,0 +1,5319 @@
+diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_mutator_server.h bind9_new/bin/named/include/named/resolver_afl_symcc_mutator_server.h
+--- a/bin/named/include/named/resolver_afl_symcc_mutator_server.h	1970-01-01 08:00:00.000000000 +0800
++++ b/bin/named/include/named/resolver_afl_symcc_mutator_server.h	2026-12-09 11:47:16.710577443 +0800
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <inttypes.h>
++#include <stddef.h>
++
++#include <isc/buffer.h>
++#include <isc/region.h>
++#include <isc/result.h>
++
++#include <dns/dispatch.h>
++
++typedef struct named_resolver_afl_symcc_mutator_counters {
++	uint64_t received;
++	uint64_t replied;
++	uint64_t parse_errors;
++} named_resolver_afl_symcc_mutator_counters_t;
++
++isc_result_t
++named_resolver_afl_symcc_mutator_server_start(const char *config);
++
++isc_result_t
++named_resolver_afl_symcc_mutator_dispatch_hook(
++	dns_dispentry_t *resp, const isc_region_t *request,
++	unsigned char *response_buf, size_t response_buf_size,
++	isc_region_t *response, void *arg);
++
++void
++named_resolver_afl_symcc_mutator_server_stop(void);
++
++void
++named_resolver_afl_symcc_mutator_server_add_received(uint64_t delta);
++
++void
++named_resolver_afl_symcc_mutator_server_add_replied(uint64_t delta);
++
++void
++named_resolver_afl_symcc_mutator_server_add_parse_errors(uint64_t delta);
++
++void
++named_resolver_afl_symcc_mutator_server_get_counters(
++	named_resolver_afl_symcc_mutator_counters_t *counters);
++
++void
++named_resolver_afl_symcc_mutator_server_reset_response_sequence(void);
++
++void
++named_resolver_afl_symcc_mutator_server_set_responses(
++	const uint8_t *const *responses, const size_t *response_lens,
++	size_t response_count);
++
++void
++named_resolver_afl_symcc_mutator_server_clear_responses(void);
++
+diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_orchestrator.h bind9_new/bin/named/include/named/resolver_afl_symcc_orchestrator.h
+--- a/bin/named/include/named/resolver_afl_symcc_orchestrator.h	1970-01-01 08:00:00.000000000 +0800
++++ b/bin/named/include/named/resolver_afl_symcc_orchestrator.h	2026-12-09 11:47:16.677302903 +0800
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <isc/result.h>
++
++#include <dns/dispatch.h>
++
++isc_result_t
++named_resolver_afl_symcc_orchestrator_start(const char *config);
++
++void
++named_resolver_afl_symcc_orchestrator_dispatchmgr_ready(dns_dispatchmgr_t *mgr);
++
++void
++named_resolver_afl_symcc_orchestrator_stop(void);
+diff -ruN bind9_orig/bin/named/main.c bind9_new/bin/named/main.c
+--- a/bin/named/main.c	2026-04-01 00:31:08.000000000 +0800
++++ b/bin/named/main.c	2026-12-09 11:47:16.516552516 +0800
+@@ -19,6 +19,8 @@
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/resource.h>
++#include <uv.h>
+ 
+ #ifdef HAVE_DNSTAP
+ #include <protobuf-c/protobuf-c.h>
+@@ -29,20 +31,16 @@
+ #include <isc/commandline.h>
+ #include <isc/dir.h>
+ #include <isc/file.h>
+-#include <isc/fips.h>
+ #include <isc/hash.h>
+ #include <isc/httpd.h>
+ #include <isc/managers.h>
+ #include <isc/netmgr.h>
+ #include <isc/os.h>
+ #include <isc/result.h>
+-#include <isc/signal.h>
+ #include <isc/stdio.h>
+ #include <isc/string.h>
+ #include <isc/timer.h>
+ #include <isc/util.h>
+-#include <isc/uv.h>
+-#include <isc/xml.h>
+ 
+ #include <dns/dispatch.h>
+ #include <dns/dyndb.h>
+@@ -80,18 +78,14 @@
+ #include <named/log.h>
+ #include <named/main.h>
+ #include <named/os.h>
++#include <named/resolver_afl_symcc_orchestrator.h>
+ #include <named/server.h>
+ #ifdef HAVE_LIBSCF
+ #include <named/smf_globals.h>
+ #endif /* ifdef HAVE_LIBSCF */
+ 
+ #include <openssl/crypto.h>
+-#include <openssl/evp.h>
+ #include <openssl/opensslv.h>
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && OPENSSL_API_LEVEL >= 30000
+-#include <openssl/err.h>
+-#include <openssl/provider.h>
+-#endif
+ #ifdef HAVE_LIBXML2
+ #include <libxml/parser.h>
+ #include <libxml/xmlversion.h>
+@@ -102,27 +96,22 @@
+ #ifdef HAVE_LIBNGHTTP2
+ #include <nghttp2/nghttp2.h>
+ #endif
+-
+-/* On DragonFly BSD the header does not provide jemalloc API */
+-#if defined(HAVE_MALLOC_NP_H) && !defined(__DragonFly__)
+-#include <malloc_np.h>
+-#include <sys/malloc.h> /* For M_VERSION */
+-#elif defined(HAVE_JEMALLOC)
+-#include <jemalloc/jemalloc.h>
+-#endif
+-
+ /*
+  * Include header files for database drivers here.
+  */
+ /* #include "xxdb.h" */
+ 
++/*
++ * The maximum number of stack frames to dump on assertion failure.
++ */
++#ifndef BACKTRACE_MAXFRAME
++#define BACKTRACE_MAXFRAME 128
++#endif /* ifndef BACKTRACE_MAXFRAME */
++
+ extern unsigned int dns_zone_mkey_hour;
+ extern unsigned int dns_zone_mkey_day;
+ extern unsigned int dns_zone_mkey_month;
+ 
+-extern unsigned int dns_adb_entrywindow;
+-extern unsigned int dns_adb_cachemin;
+-
+ static bool want_stats = false;
+ static char program_name[NAME_MAX] = "named";
+ static char absolute_conffile[PATH_MAX];
+@@ -130,6 +119,8 @@
+ static char ellipsis[5] = { 0 };
+ static char version[512];
+ static int maxudp = 0;
++static bool fuzz_resolver_afl_symcc_mode = false;
++static const char *fuzz_resolver_afl_symcc_config = NULL;
+ 
+ /*
+  * -T options:
+@@ -145,7 +136,6 @@
+ static bool nonearest = false;
+ static bool nosoa = false;
+ static bool notcp = false;
+-static bool rpzslow = false;
+ static bool sigvalinsecs = false;
+ static bool transferinsecs = false;
+ static bool transferslowly = false;
+@@ -157,10 +147,6 @@
+ static bool disable6 = false;
+ static bool disable4 = false;
+ 
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && OPENSSL_API_LEVEL >= 30000
+-static OSSL_PROVIDER *fips = NULL, *base = NULL;
+-#endif
+-
+ void
+ named_main_earlywarning(const char *format, ...) {
+ 	va_list args;
+@@ -209,6 +195,9 @@
+ static void
+ assertion_failed(const char *file, int line, isc_assertiontype_t type,
+ 		 const char *cond) {
++	void *tracebuf[BACKTRACE_MAXFRAME];
++	int nframes;
++
+ 	/*
+ 	 * Handle assertion failures.
+ 	 */
+@@ -220,12 +209,24 @@
+ 		 */
+ 		isc_assertion_setcallback(NULL);
+ 
++		nframes = isc_backtrace(tracebuf, BACKTRACE_MAXFRAME);
+ 		isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 			      NAMED_LOGMODULE_MAIN, ISC_LOG_CRITICAL,
+-			      "%s:%d: %s(%s) failed", file, line,
+-			      isc_assertion_typetotext(type), cond);
+-		isc_backtrace_log(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-				  NAMED_LOGMODULE_MAIN, ISC_LOG_CRITICAL);
++			      "%s:%d: %s(%s) failed%s", file, line,
++			      isc_assertion_typetotext(type), cond,
++			      (nframes > 0) ? ", back trace" : "");
++		if (nframes > 0) {
++			char **strs = isc_backtrace_symbols(tracebuf, nframes);
++			if (strs != NULL) {
++				for (int i = 0; i < nframes; i++) {
++					isc_log_write(named_g_lctx,
++						      NAMED_LOGCATEGORY_GENERAL,
++						      NAMED_LOGMODULE_MAIN,
++						      ISC_LOG_CRITICAL, "%s",
++						      strs[i]);
++				}
++			}
++		}
+ 		isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 			      NAMED_LOGMODULE_MAIN, ISC_LOG_CRITICAL,
+ 			      "exiting (due to assertion failure)");
+@@ -317,7 +318,7 @@
+ 			"[-p port] [-s]\n"
+ 			"             [-S sockets] [-t chrootdir] [-u "
+ 			"username] [-U listeners]\n"
+-			"             [-m "
++			"             [-X lockfile] [-m "
+ 			"{usage|trace|record}]\n"
+ 			"             [-M fill|nofill]\n"
+ 			"usage: named [-v|-V|-C]\n");
+@@ -414,6 +415,25 @@
+ 	return tmp;
+ }
+ 
++static const char *
++parse_optional_fuzz_mode_payload(const char *mode, const char *arg) {
++	const size_t mode_len = strlen(mode);
++
++	if (arg[mode_len] == '\0') {
++		return NULL;
++	}
++
++	if (arg[mode_len] != ':') {
++		named_main_earlyfatal("unknown fuzzing type '%s'", arg);
++	}
++
++	if (arg[mode_len + 1] == '\0') {
++		named_main_earlyfatal("empty fuzzing mode payload in '%s'", arg);
++	}
++
++	return arg + mode_len + 1;
++}
++
+ static struct flag_def {
+ 	const char *name;
+ 	unsigned int value;
+@@ -470,7 +490,7 @@
+ static void
+ list_dnssec_algorithms(isc_buffer_t *b) {
+ 	for (dst_algorithm_t i = DST_ALG_UNKNOWN; i < DST_MAX_ALGS; i++) {
+-		if (i == DST_ALG_GSSAPI ||
++		if (i == DST_ALG_DH || i == DST_ALG_GSSAPI ||
+ 		    (i >= DST_ALG_HMAC_FIRST && i <= DST_ALG_HMAC_LAST))
+ 		{
+ 			continue;
+@@ -548,7 +568,11 @@
+ 	(*emit)(&b);
+ 
+ 	isc_buffer_init(&b, buf, sizeof(buf));
+-	isc_buffer_printf(&b, "TKEY mode 2 support (Diffie-Hellman): %s", "no");
++	isc_buffer_printf(&b, "TKEY mode 2 support (Diffie-Hellman): %s",
++			  (dst_algorithm_supported(DST_ALG_DH) &&
++			   dst_algorithm_supported(DST_ALG_HMACMD5))
++				  ? "yes"
++				  : "non");
+ 	(*emit)(&b);
+ 
+ 	isc_buffer_init(&b, buf, sizeof(buf));
+@@ -591,6 +615,9 @@
+ #endif /* ifdef __GNUC__ */
+ #endif /* if defined(__ICC) || defined(__INTEL_COMPILER) */
+ #endif /* ifdef __clang__ */
++#ifdef _MSC_VER
++	printf("compiled by MSVC %d\n", _MSC_VER);
++#endif /* ifdef _MSC_VER */
+ #ifdef __SUNPRO_C
+ 	printf("compiled by Solaris Studio %x\n", __SUNPRO_C);
+ #endif /* ifdef __SUNPRO_C */
+@@ -608,14 +635,6 @@
+ 	printf("compiled with libuv version: %d.%d.%d\n", UV_VERSION_MAJOR,
+ 	       UV_VERSION_MINOR, UV_VERSION_PATCH);
+ 	printf("linked to libuv version: %s\n", uv_version_string());
+-	printf("compiled with %s version: %s\n", RCU_FLAVOR, RCU_VERSION);
+-#if defined(JEMALLOC_VERSION)
+-	printf("compiled with jemalloc version: %u.%u.%u\n",
+-	       JEMALLOC_VERSION_MAJOR, JEMALLOC_VERSION_MINOR,
+-	       JEMALLOC_VERSION_BUGFIX);
+-#elif defined(M_VERSION)
+-	printf("compiled with system jemalloc version: %u\n", M_VERSION);
+-#endif
+ #if HAVE_LIBNGHTTP2
+ 	nghttp2_info *nginfo = NULL;
+ 	printf("compiled with libnghttp2 version: %s\n", NGHTTP2_VERSION);
+@@ -675,6 +694,7 @@
+ 	printf("default paths:\n");
+ 	printf("  named configuration:  %s\n", named_g_conffile);
+ 	printf("  rndc configuration:   %s\n", rndcconf);
++	printf("  DNSSEC root key:      %s\n", named_g_defaultbindkeys);
+ 	printf("  nsupdate session key: %s\n", named_g_defaultsessionkeyfile);
+ 	printf("  named PID file:       %s\n", named_g_defaultpidfile);
+ #if defined(HAVE_GEOIP2)
+@@ -694,7 +714,20 @@
+ 
+ static void
+ parse_fuzz_arg(void) {
+-	if (!strncmp(isc_commandline_argument, "client:", 7)) {
++	static const char resolver_afl_symcc_mode[] = "resolver-afl-symcc";
++
++	fuzz_resolver_afl_symcc_mode = false;
++	fuzz_resolver_afl_symcc_config = NULL;
++
++	if (!strncmp(isc_commandline_argument, resolver_afl_symcc_mode,
++		     sizeof(resolver_afl_symcc_mode) - 1))
++	{
++		fuzz_resolver_afl_symcc_mode = true;
++		fuzz_resolver_afl_symcc_config = parse_optional_fuzz_mode_payload(
++			resolver_afl_symcc_mode, isc_commandline_argument);
++		named_g_fuzz_addr = fuzz_resolver_afl_symcc_config;
++		named_g_fuzz_type = isc_fuzz_none;
++	} else if (!strncmp(isc_commandline_argument, "client:", 7)) {
+ 		named_g_fuzz_addr = isc_commandline_argument + 7;
+ 		named_g_fuzz_type = isc_fuzz_client;
+ 	} else if (!strncmp(isc_commandline_argument, "tcp:", 4)) {
+@@ -793,8 +826,6 @@
+ 		if (dns_zone_mkey_month < dns_zone_mkey_day) {
+ 			named_main_earlyfatal("bad mkeytimer");
+ 		}
+-	} else if (!strcmp(option, "rpzslow")) {
+-		rpzslow = true;
+ 	} else if (!strcmp(option, "sigvalinsecs")) {
+ 		sigvalinsecs = true;
+ 	} else if (!strcmp(option, "transferinsecs")) {
+@@ -805,10 +836,6 @@
+ 		transferstuck = true;
+ 	} else if (!strncmp(option, "tat=", 4)) {
+ 		named_g_tat_interval = atoi(option + 4);
+-	} else if (!strncmp(option, "adbentrywindow=", 15)) {
+-		dns_adb_entrywindow = atoi(option + 15);
+-	} else if (!strncmp(option, "adbcachemin=", 12)) {
+-		dns_adb_cachemin = atoi(option + 12);
+ 	} else {
+ 		fprintf(stderr, "unknown -T flag '%s'\n", option);
+ 	}
+@@ -982,29 +1009,8 @@
+ 			named_main_earlyfatal("option '-X' has been removed");
+ 			break;
+ 		case 'F':
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && OPENSSL_API_LEVEL >= 30000
+-			fips = OSSL_PROVIDER_load(NULL, "fips");
+-			if (fips == NULL) {
+-				ERR_clear_error();
+-				named_main_earlyfatal(
+-					"Failed to load FIPS provider");
+-			}
+-			base = OSSL_PROVIDER_load(NULL, "base");
+-			if (base == NULL) {
+-				OSSL_PROVIDER_unload(fips);
+-				ERR_clear_error();
+-				named_main_earlyfatal(
+-					"Failed to load base provider");
+-			}
+-#endif
+-			if (isc_fips_mode()) { /* Already in FIPS mode. */
+-				break;
+-			}
+-			if (isc_fips_set_mode(1) != ISC_R_SUCCESS) {
+-				named_main_earlyfatal(
+-					"setting FIPS mode failed");
+-			}
+-			break;
++			/* Reserved for FIPS mode */
++			FALLTHROUGH;
+ 		case '?':
+ 			usage();
+ 			if (isc_commandline_option == '?') {
+@@ -1038,14 +1044,11 @@
+ 
+ static isc_result_t
+ create_managers(void) {
+-	/*
+-	 * Set the default named_g_cpus if it was not set from the command line
+-	 */
+ 	INSIST(named_g_cpus_detected > 0);
++
+ 	if (named_g_cpus == 0) {
+ 		named_g_cpus = named_g_cpus_detected;
+ 	}
+-
+ 	isc_log_write(
+ 		named_g_lctx, NAMED_LOGCATEGORY_GENERAL, NAMED_LOGMODULE_SERVER,
+ 		ISC_LOG_INFO, "found %u CPU%s, using %u worker thread%s",
+@@ -1061,8 +1064,19 @@
+ }
+ 
+ static void
++destroy_managers(void) {
++	isc_managers_destroy(&named_g_mctx, &named_g_loopmgr, &named_g_netmgr);
++}
++
++static void
+ setup(void) {
+ 	isc_result_t result;
++	struct rlimit rl;
++	uint64_t initstacksize = 0;
++	uint64_t initdatasize = 0;
++	uint64_t initcoresize = 0;
++	uint64_t initopenfiles = 0;
++	uint64_t old_openfiles = 0;
+ 	ns_server_t *sctx;
+ #ifdef HAVE_LIBSCF
+ 	char *instance = NULL;
+@@ -1164,6 +1178,11 @@
+ #endif /* ifdef __GNUC__ */
+ #endif /* if defined(__ICC) || defined(__INTEL_COMPILER) */
+ #endif /* ifdef __clang__ */
++#ifdef _MSC_VER
++	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
++		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
++		      "compiled by MSVC %d", _MSC_VER);
++#endif /* ifdef _MSC_VER */
+ #ifdef __SUNPRO_C
+ 	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+@@ -1193,30 +1212,6 @@
+ 	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+ 		      "linked to libuv version: %s", uv_version_string());
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "compiled with %s version: %s", RCU_FLAVOR, RCU_VERSION);
+-#if defined(JEMALLOC_VERSION)
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "compiled with jemalloc version: %u.%u.%u",
+-		      JEMALLOC_VERSION_MAJOR, JEMALLOC_VERSION_MINOR,
+-		      JEMALLOC_VERSION_BUGFIX);
+-#elif defined(M_VERSION)
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "compiled with system jemalloc version: %u", M_VERSION);
+-#endif
+-#if HAVE_LIBNGHTTP2
+-	nghttp2_info *nginfo = NULL;
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "compiled with libnghttp2 version: %s", NGHTTP2_VERSION);
+-	nginfo = nghttp2_version(1);
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "linked to libnghttp2 version: %s", nginfo->version_str);
+-#endif
+ #ifdef HAVE_LIBXML2
+ 	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+@@ -1242,21 +1237,6 @@
+ 		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+ 		      "linked to zlib version: %s", zlibVersion());
+ #endif /* if defined(HAVE_ZLIB) && defined(ZLIB_VERSION) */
+-#if defined(HAVE_GEOIP2)
+-	/* Unfortunately, no version define on link time */
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "linked to maxminddb version: %s", MMDB_lib_version());
+-#endif /* if defined(HAVE_GEOIP2) */
+-#if defined(HAVE_DNSTAP)
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "compiled with protobuf-c version: %s",
+-		      PROTOBUF_C_VERSION);
+-	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+-		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+-		      "linked to protobuf-c version: %s", protobuf_c_version());
+-#endif /* if defined(HAVE_DNSTAP) */
+ 	isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
+ 		      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
+ 		      "----------------------------------------------------");
+@@ -1277,10 +1257,33 @@
+ 		      "----------------------------------------------------");
+ 
+ 	/*
++	 * Get the initial resource limits.
++	 */
++	RUNTIME_CHECK(getrlimit(RLIMIT_STACK, &rl) == 0);
++	initstacksize = (uint64_t)rl.rlim_cur;
++	RUNTIME_CHECK(getrlimit(RLIMIT_DATA, &rl) == 0);
++	initdatasize = (uint64_t)rl.rlim_cur;
++	RUNTIME_CHECK(getrlimit(RLIMIT_CORE, &rl) == 0);
++	initcoresize = (uint64_t)rl.rlim_cur;
++	RUNTIME_CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0);
++	initopenfiles = (uint64_t)rl.rlim_cur;
++
++	/*
+ 	 * System resources cannot effectively be tuned on some systems.
+ 	 * Raise the limit in such cases for safety.
+ 	 */
++	old_openfiles = initopenfiles;
+ 	named_os_adjustnofile();
++	RUNTIME_CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0);
++	initopenfiles = (uint64_t)rl.rlim_cur;
++	if (old_openfiles != initopenfiles) {
++		isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
++			      NAMED_LOGMODULE_MAIN, ISC_LOG_NOTICE,
++			      "adjusted limit on open files from "
++			      "%" PRIu64 " to "
++			      "%" PRIu64,
++			      old_openfiles, initopenfiles);
++	}
+ 
+ 	/*
+ 	 * If the named configuration filename is relative, prepend the current
+@@ -1378,9 +1381,6 @@
+ 	if (notcp) {
+ 		ns_server_setoption(sctx, NS_SERVER_NOTCP, true);
+ 	}
+-	if (rpzslow) {
+-		ns_server_setoption(sctx, NS_SERVER_RPZSLOW, true);
+-	}
+ 	if (sigvalinsecs) {
+ 		ns_server_setoption(sctx, NS_SERVER_SIGVALINSECS, true);
+ 	}
+@@ -1397,6 +1397,8 @@
+ 
+ static void
+ cleanup(void) {
++	destroy_managers();
++
+ 	if (named_g_mapped != NULL) {
+ 		dns_acl_detach(&named_g_mapped);
+ 	}
+@@ -1515,6 +1517,10 @@
+ 	(void)ProfilerStart(NULL);
+ #endif /* ifdef HAVE_GPERFTOOLS_PROFILER */
+ 
++#ifdef HAVE_LIBXML2
++	xmlInitParser();
++#endif /* HAVE_LIBXML2 */
++
+ 	/*
+ 	 * Technically, this call is superfluous because on startup of the main
+ 	 * program, the portable "C" locale is selected by default.  This
+@@ -1553,11 +1559,15 @@
+ 	parse_command_line(argc, argv);
+ 
+ #ifdef ENABLE_AFL
+-	if (named_g_fuzz_type != isc_fuzz_none) {
++	if (named_g_fuzz_type != isc_fuzz_none &&
++	    !fuzz_resolver_afl_symcc_mode)
++	{
+ 		named_fuzz_setup();
+ 	}
+ 
+-	if (named_g_fuzz_type == isc_fuzz_resolver) {
++	if (named_g_fuzz_type == isc_fuzz_resolver ||
++	    fuzz_resolver_afl_symcc_mode)
++	{
+ 		dns_resolver_setfuzzing();
+ 	} else if (named_g_fuzz_type == isc_fuzz_http) {
+ 		isc_httpd_setfinishhook(named_fuzz_notify);
+@@ -1579,19 +1589,28 @@
+ 		}
+ 	}
+ 
+-	setup();
++	isc_mem_create(&named_g_mctx);
+ 	isc_mem_setname(named_g_mctx, "main");
++
++	setup();
+ 	INSIST(named_g_server != NULL);
+ 
+-	/*
+-	 * Start things running
+-	 */
+-	isc_signal_start(named_g_server->sighup);
++#ifdef ENABLE_AFL
++	if (fuzz_resolver_afl_symcc_mode) {
++		result = named_resolver_afl_symcc_orchestrator_start(
++			fuzz_resolver_afl_symcc_config);
++		if (result != ISC_R_SUCCESS) {
++			named_main_earlyfatal(
++				"resolver-afl-symcc orchestrator start failed: %s",
++				isc_result_totext(result));
++		}
++	}
++#endif /* ifdef ENABLE_AFL */
+ 
+ 	/*
+-	 * Pause the loop manager in fatal.
++	 * Start things running and then wait for a shutdown request
++	 * or reload.
+ 	 */
+-	named_g_loopmgr_running = true;
+ 	isc_loopmgr_run(named_g_loopmgr);
+ 
+ #ifdef HAVE_LIBSCF
+@@ -1611,6 +1630,12 @@
+ 	}
+ #endif /* HAVE_LIBSCF */
+ 
++#ifdef ENABLE_AFL
++	if (fuzz_resolver_afl_symcc_mode) {
++		named_resolver_afl_symcc_orchestrator_stop();
++	}
++#endif /* ifdef ENABLE_AFL */
++
+ 	cleanup();
+ 
+ 	if (want_stats) {
+@@ -1625,15 +1650,7 @@
+ 			(void)isc_stdio_close(fp);
+ 		}
+ 	}
+-
+-	isc_managers_destroy(&named_g_mctx, &named_g_loopmgr, &named_g_netmgr);
+-
+-#if ENABLE_LEAK_DETECTION
+-	isc__tls_setdestroycheck(true);
+-	isc__uv_setdestroycheck(true);
+-	isc__xml_setdestroycheck(true);
+-#endif
+-
++	isc_mem_destroy(&named_g_mctx);
+ 	isc_mem_checkdestroyed(stderr);
+ 
+ 	named_main_setmemstats(NULL);
+@@ -1642,14 +1659,9 @@
+ 
+ 	named_os_shutdown();
+ 
+-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && OPENSSL_API_LEVEL >= 30000
+-	if (base != NULL) {
+-		OSSL_PROVIDER_unload(base);
+-	}
+-	if (fips != NULL) {
+-		OSSL_PROVIDER_unload(fips);
+-	}
+-#endif
++#ifdef HAVE_LIBXML2
++	xmlCleanupParser();
++#endif /* HAVE_LIBXML2 */
+ 
+ #ifdef HAVE_GPERFTOOLS_PROFILER
+ 	ProfilerStop();
+diff -ruN bind9_orig/bin/named/Makefile.am bind9_new/bin/named/Makefile.am
+--- a/bin/named/Makefile.am	2026-04-01 00:31:08.000000000 +0800
++++ b/bin/named/Makefile.am	2026-12-09 11:47:16.551492353 +0800
+@@ -61,6 +61,8 @@
+ 	logconf.c			\
+ 	main.c				\
+ 	os.c				\
++	resolver_afl_symcc_orchestrator.c \
++	resolver_afl_symcc_mutator_server.c \
+ 	server.c			\
+ 	statschannel.c			\
+ 	tkeyconf.c			\
+@@ -78,6 +80,8 @@
+ 	include/named/logconf.h		\
+ 	include/named/main.h		\
+ 	include/named/os.h		\
++	include/named/resolver_afl_symcc_orchestrator.h \
++	include/named/resolver_afl_symcc_mutator_server.h \
+ 	include/named/server.h		\
+ 	include/named/smf_globals.h	\
+ 	include/named/statschannel.h	\
+diff -ruN bind9_orig/bin/named/resolver_afl_symcc_mutator_server.c bind9_new/bin/named/resolver_afl_symcc_mutator_server.c
+--- a/bin/named/resolver_afl_symcc_mutator_server.c	1970-01-01 08:00:00.000000000 +0800
++++ b/bin/named/resolver_afl_symcc_mutator_server.c	2026-12-09 11:47:16.638552634 +0800
+@@ -0,0 +1,681 @@
++/*
++ * Copyright (C) Internet Systems Consortium, Inc. ("ISC")
++ *
++ * SPDX-License-Identifier: MPL-2.0
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, you can obtain one at https://mozilla.org/MPL/2.0/.
++ *
++ * See the COPYRIGHT file distributed with this work for additional
++ * information regarding copyright ownership.
++ */
++
++#include <dirent.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#include <isc/result.h>
++#include <isc/region.h>
++#include <isc/util.h>
++
++#include <named/resolver_afl_symcc_mutator_server.h>
++
++/*
++ * Minimal DNS packet structure for parsing and responding.
++ */
++typedef struct {
++	uint16_t id;
++	uint16_t flags;
++	uint16_t qdcount;
++	uint16_t ancount;
++	uint16_t nscount;
++	uint16_t arcount;
++} dns_header_t;
++
++#define NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES 16
++
++typedef struct named_resolver_afl_symcc_mutator_server {
++	uint64_t tail_pick_count;
++	uint64_t received;
++	uint64_t replied;
++	uint64_t parse_errors;
++	const uint8_t *memory_responses[NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES];
++	size_t memory_response_lens[NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES];
++	size_t memory_response_count;
++	bool memory_response_override;
++} named_resolver_afl_symcc_mutator_server_t;
++
++static named_resolver_afl_symcc_mutator_server_t *g_server = NULL;
++
++/*
++ * SymCC 符号源注入（实验 B2a′，C2 白盒证据线）。
++ *
++ * 把 dispatch hook 合成的伪造上游响应字节标记为符号输入，使 SymCC 能沿
++ * 已插桩的 libdns 缓存插入路径（dns__db_addrdataset 等）传播 taint，
++ * 进而求解"攻击者字节是否因果流入被缓存 rdata"。
++ *
++ * 安全约束（双重门控，确保不破坏现有 build / campaign）：
++ *  1. weak 声明：同一份源码也会编译进 afl build（不链接 libsymcc-rt）。
++ *     weak 符号在缺少 runtime 时解析为 NULL，afl build 仍可正常链接。
++ *  2. 运行时 env 门控：仅当 NAMED_RESOLVER_AFL_SYMCC_MARK_SYMBOLIC 与
++ *     SYMCC_MEMORY_INPUT 同时设置时才调用。symcc_make_symbolic 在
++ *     SYMCC_MEMORY_INPUT 未设时会抛 C++ 异常（穿过 C 栈即崩溃），故
++ *     必须先确认 MEMORY_INPUT 已开。默认不设任一开关 => 现有 campaign
++ *     行为完全不变（opt-in）。
++ */
++extern void symcc_make_symbolic(const void *start, size_t byte_length)
++	__attribute__((weak));
++extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
++	__attribute__((weak));
++
++static bool
++mutator_shadow_probe_enabled(void) {
++	static int cached = -1;
++	if (cached < 0) {
++		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
++		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
++				 ? 1
++				 : 0;
++	}
++	return cached == 1;
++}
++
++static size_t
++mutator_shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
++	size_t sym_count = 0;
++	size_t idx;
++	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
++		return 0;
++	}
++	for (idx = 0; idx < len; idx++) {
++		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
++				     true) != NULL)
++		{
++			sym_count++;
++		}
++	}
++	return sym_count;
++}
++
++static void
++named_resolver_afl_symcc_mark_response_symbolic(const unsigned char *buf,
++						size_t len) {
++	if (buf == NULL || len == 0) {
++		return;
++	}
++	/* opt-in 开关：未显式开启则什么都不做。 */
++	if (getenv("NAMED_RESOLVER_AFL_SYMCC_MARK_SYMBOLIC") == NULL) {
++		return;
++	}
++	/* MEMORY_INPUT 未开时 symcc_make_symbolic 会抛异常，拒绝调用。 */
++	if (getenv("SYMCC_MEMORY_INPUT") == NULL) {
++		return;
++	}
++	/* weak 符号：afl build（无 runtime）下为 NULL，跳过。 */
++	if (symcc_make_symbolic == NULL) {
++		return;
++	}
++	symcc_make_symbolic(buf, len);
++}
++
++/*
++ * Parse DNS header from buffer.
++ * Returns 0 on success, -1 on error.
++ */
++static int
++parse_dns_header(const uint8_t *buf, size_t len, dns_header_t *hdr) {
++	if (len < 12) {
++		return -1;
++	}
++
++	hdr->id = (buf[0] << 8) | buf[1];
++	hdr->flags = (buf[2] << 8) | buf[3];
++	hdr->qdcount = (buf[4] << 8) | buf[5];
++	hdr->ancount = (buf[6] << 8) | buf[7];
++	hdr->nscount = (buf[8] << 8) | buf[9];
++	hdr->arcount = (buf[10] << 8) | buf[11];
++
++	return 0;
++}
++
++static int
++parse_dns_question_end(const uint8_t *packet, size_t packet_len,
++		       const dns_header_t *hdr, size_t *question_end) {
++	size_t pos = 12;
++	uint16_t index;
++
++	for (index = 0; index < hdr->qdcount; index++) {
++		while (pos < packet_len) {
++			uint8_t label_len = packet[pos];
++
++			if (label_len == 0) {
++				pos++;
++				break;
++			}
++
++			if ((label_len & 0xC0) == 0xC0) {
++				if (pos + 1 >= packet_len) {
++					return -1;
++				}
++				pos += 2;
++				break;
++			}
++
++			if (label_len > 63 || pos + 1 + label_len > packet_len) {
++				return -1;
++			}
++
++			pos += 1 + label_len;
++		}
++
++		if (pos + 4 > packet_len) {
++			return -1;
++		}
++		pos += 4;
++	}
++
++	*question_end = pos;
++	return 0;
++}
++
++static bool
++copy_path_string(char *dst, size_t dst_size, const char *src) {
++	int written;
++
++	if (dst == NULL || dst_size == 0 || src == NULL || *src == '\0') {
++		return false;
++	}
++
++	written = snprintf(dst, dst_size, "%s", src);
++	return written > 0 && (size_t)written < dst_size;
++}
++
++static bool
++pick_sorted_regular_file(const char *dir_path, uint64_t wanted_index, char *path,
++			 size_t path_size) {
++	uint64_t rank;
++	char last_path[PATH_MAX];
++	char candidate[PATH_MAX];
++
++	last_path[0] = '\0';
++
++	for (rank = 0; rank <= wanted_index; rank++) {
++		DIR *dir = opendir(dir_path);
++		struct dirent *entry = NULL;
++		struct stat st;
++		bool found = false;
++		char best_path[PATH_MAX];
++
++		if (dir == NULL) {
++			return false;
++		}
++
++		best_path[0] = '\0';
++		while ((entry = readdir(dir)) != NULL) {
++			if (entry->d_name[0] == '.') {
++				continue;
++			}
++
++			snprintf(candidate, sizeof(candidate), "%s/%s", dir_path,
++				 entry->d_name);
++			if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) {
++				continue;
++			}
++			if (last_path[0] != '\0' && strcmp(candidate, last_path) <= 0) {
++				continue;
++			}
++			if (!found || strcmp(candidate, best_path) < 0) {
++				snprintf(best_path, sizeof(best_path), "%s",
++					 candidate);
++				found = true;
++			}
++		}
++
++		closedir(dir);
++		if (!found) {
++			return false;
++		}
++
++		snprintf(last_path, sizeof(last_path), "%s", best_path);
++	}
++
++	return copy_path_string(path, path_size, last_path);
++}
++
++static bool
++pick_response_tail_path(named_resolver_afl_symcc_mutator_server_t *server,
++			char *path, size_t path_size) {
++	const char *direct_path = getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL");
++	const char *dir_path =
++		getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_DIR");
++	DIR *dir = NULL;
++	struct dirent *entry = NULL;
++	struct stat st;
++	uint64_t file_count = 0;
++	uint64_t wanted_index = 0;
++	char candidate[PATH_MAX];
++
++	if (copy_path_string(path, path_size, direct_path)) {
++		return true;
++	}
++
++	if (dir_path == NULL || *dir_path == '\0') {
++		return false;
++	}
++
++	dir = opendir(dir_path);
++	if (dir == NULL) {
++		return false;
++	}
++
++	while ((entry = readdir(dir)) != NULL) {
++		if (entry->d_name[0] == '.') {
++			continue;
++		}
++
++		snprintf(candidate, sizeof(candidate), "%s/%s", dir_path,
++			 entry->d_name);
++		if (stat(candidate, &st) == 0 && S_ISREG(st.st_mode)) {
++			file_count++;
++		}
++	}
++
++	if (file_count == 0) {
++		closedir(dir);
++		return false;
++	}
++
++	wanted_index = server->tail_pick_count % file_count;
++	closedir(dir);
++	if (!pick_sorted_regular_file(dir_path, wanted_index, path, path_size)) {
++		return false;
++	}
++
++	server->tail_pick_count++;
++	return true;
++}
++
++static int
++load_file_bytes(const char *path, uint8_t *buf, size_t buf_size, size_t *len) {
++	FILE *fp = fopen(path, "rb");
++	size_t bytes_read;
++
++	if (fp == NULL) {
++		return -1;
++	}
++
++	bytes_read = fread(buf, 1, buf_size, fp);
++	if (ferror(fp) != 0) {
++		fclose(fp);
++		return -1;
++	}
++
++	fclose(fp);
++	*len = bytes_read;
++	return 0;
++}
++
++static int
++load_response_tail_preserve(size_t *preserve) {
++	const char *raw =
++		getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_PRESERVE");
++	char *end = NULL;
++	unsigned long long parsed;
++
++	if (raw == NULL || *raw == '\0' || preserve == NULL) {
++		return -1;
++	}
++
++	errno = 0;
++	parsed = strtoull(raw, &end, 10);
++	if (errno != 0 || end == raw || *end != '\0' || parsed > SIZE_MAX) {
++		return -1;
++	}
++
++	*preserve = (size_t)parsed;
++	return 0;
++}
++
++static int
++load_response_packet(named_resolver_afl_symcc_mutator_server_t *server,
++			 uint8_t *packet, size_t packet_max,
++			 size_t *packet_len) {
++	const char *symbolic_suffix_path =
++		getenv("NAMED_RESOLVER_AFL_SYMCC_RESPONSE_TAIL_SYMBOLIC_SUFFIX");
++	uint8_t symbolic_suffix[65536];
++	size_t symbolic_suffix_len = 0;
++	size_t preserve = 0;
++	char path[PATH_MAX];
++
++	if (server != NULL && server->memory_response_override) {
++		if (server->memory_response_count == 0) {
++			return 0;
++		}
++		uint64_t wanted_index =
++			server->tail_pick_count % server->memory_response_count;
++		size_t resp_len = server->memory_response_lens[wanted_index];
++		const uint8_t *resp_data = server->memory_responses[wanted_index];
++
++		server->tail_pick_count++;
++		if (resp_len > packet_max) {
++			return -1;
++		}
++		memcpy(packet, resp_data, resp_len);
++		*packet_len = resp_len;
++		return 1;
++	}
++
++	if (!pick_response_tail_path(server, path, sizeof(path))) {
++		return 0;
++	}
++
++	if (load_file_bytes(path, packet, packet_max, packet_len) != 0) {
++		return -1;
++	}
++
++	if (symbolic_suffix_path == NULL || *symbolic_suffix_path == '\0') {
++		return 1;
++	}
++
++	if (load_response_tail_preserve(&preserve) != 0) {
++		return -1;
++	}
++
++	if (load_file_bytes(symbolic_suffix_path, symbolic_suffix,
++			    sizeof(symbolic_suffix), &symbolic_suffix_len) != 0)
++	{
++		return -1;
++	}
++
++	if (preserve >= *packet_len) {
++		return 1;
++	}
++
++	if (preserve + symbolic_suffix_len > packet_max) {
++		return -1;
++	}
++
++	memcpy(packet + preserve, symbolic_suffix, symbolic_suffix_len);
++	*packet_len = preserve + symbolic_suffix_len;
++	return 1;
++}
++
++static int
++load_response_sections(named_resolver_afl_symcc_mutator_server_t *server,
++		       uint8_t *sections, size_t sections_max,
++		       size_t *sections_len, dns_header_t *tail_hdr,
++		       uint8_t *tail_flags_hi, uint8_t *tail_flags_lo) {
++	uint8_t packet[65536];
++	size_t packet_len = 0;
++	size_t question_end = 0;
++
++	*sections_len = 0;
++	memset(tail_hdr, 0, sizeof(*tail_hdr));
++	*tail_flags_hi = 0;
++	*tail_flags_lo = 0;
++
++	if (load_response_packet(server, packet, sizeof(packet), &packet_len) == 0) {
++		return 0;
++	}
++	if (packet_len == 0) {
++		return -1;
++	}
++
++	if (parse_dns_header(packet, packet_len, tail_hdr) != 0) {
++		return -1;
++	}
++
++	if (parse_dns_question_end(packet, packet_len, tail_hdr, &question_end) !=
++	    0)
++	{
++		return -1;
++	}
++
++	if (question_end > packet_len || packet_len - question_end > sections_max) {
++		return -1;
++	}
++
++	memcpy(sections, packet + question_end, packet_len - question_end);
++	*sections_len = packet_len - question_end;
++	*tail_flags_hi = packet[2];
++	*tail_flags_lo = packet[3];
++	return 1;
++}
++
++static int
++build_dns_response(named_resolver_afl_symcc_mutator_server_t *server,
++		   const uint8_t *query, size_t query_len, uint8_t *response,
++		   size_t response_max) {
++	dns_header_t query_hdr;
++	dns_header_t tail_hdr;
++	uint8_t sections[65536];
++	uint8_t tail_flags_hi = 0;
++	uint8_t tail_flags_lo = 0;
++	size_t question_end = 0;
++	size_t sections_len = 0;
++	int tail_status;
++
++	if (parse_dns_header(query, query_len, &query_hdr) != 0) {
++		return -1;
++	}
++
++	if (parse_dns_question_end(query, query_len, &query_hdr, &question_end) !=
++	    0)
++	{
++		return -1;
++	}
++
++	if (question_end > response_max) {
++		return -1;
++	}
++
++	memcpy(response, query, question_end);
++	response[2] = (query[2] & 0x79) | 0x80;
++	response[3] = 0;
++	response[6] = 0;
++	response[7] = 0;
++	response[8] = 0;
++	response[9] = 0;
++	response[10] = 0;
++	response[11] = 0;
++
++	tail_status = load_response_sections(server, sections, sizeof(sections),
++					     &sections_len, &tail_hdr,
++					     &tail_flags_hi, &tail_flags_lo);
++	if (tail_status < 0) {
++		return (int)question_end;
++	}
++
++	if (tail_status > 0) {
++		if (question_end + sections_len > response_max) {
++			return -1;
++		}
++
++		memcpy(response + question_end, sections, sections_len);
++		response[2] =
++			(query[2] & 0x79) | 0x80 | (tail_flags_hi & 0x06);
++		response[3] = tail_flags_lo;
++		response[6] = (tail_hdr.ancount >> 8) & 0xff;
++		response[7] = tail_hdr.ancount & 0xff;
++		response[8] = (tail_hdr.nscount >> 8) & 0xff;
++		response[9] = tail_hdr.nscount & 0xff;
++		response[10] = (tail_hdr.arcount >> 8) & 0xff;
++		response[11] = tail_hdr.arcount & 0xff;
++		return (int)(question_end + sections_len);
++	}
++
++	return (int)question_end;
++}
++
++isc_result_t
++named_resolver_afl_symcc_mutator_server_start(const char *config) {
++	UNUSED(config);
++
++	if (g_server != NULL) {
++		return ISC_R_SUCCESS;
++	}
++
++	g_server = (named_resolver_afl_symcc_mutator_server_t *)malloc(
++		sizeof(named_resolver_afl_symcc_mutator_server_t));
++	if (g_server == NULL) {
++		return ISC_R_NOMEMORY;
++	}
++
++	memset(g_server, 0, sizeof(*g_server));
++	g_server->tail_pick_count = 0;
++	return ISC_R_SUCCESS;
++}
++
++isc_result_t
++named_resolver_afl_symcc_mutator_dispatch_hook(
++	dns_dispentry_t *resp, const isc_region_t *request,
++	unsigned char *response_buf, size_t response_buf_size,
++	isc_region_t *response, void *arg) {
++	int response_len;
++
++	UNUSED(resp);
++	UNUSED(arg);
++
++	if (g_server == NULL) {
++		return ISC_R_NOTFOUND;
++	}
++	if (request == NULL || request->base == NULL || response == NULL ||
++	    response_buf == NULL)
++	{
++		return ISC_R_TIMEDOUT;
++	}
++	if (getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL) {
++		fprintf(stderr,
++			"[resolver-afl-symcc][debug] mutator hook request_len=%u\n",
++			request->length);
++	}
++
++	g_server->received++;
++
++	response_len = build_dns_response(g_server, request->base,
++					  (size_t)request->length,
++					  response_buf, response_buf_size);
++	if (response_len < 0) {
++		g_server->parse_errors++;
++		return ISC_R_TIMEDOUT;
++	}
++
++	if (mutator_shadow_probe_enabled()) {
++		fprintf(stderr,
++			"SHADOW_PROBE hop=mutator_response len=%d sym_bytes=%zu\n",
++			response_len,
++			mutator_shadow_probe_count_bytes(
++				response_buf, (size_t)response_len));
++	}
++
++	response->base = response_buf;
++	response->length = (unsigned int)response_len;
++
++	/*
++	 * 把真正注入 resolver 的伪造响应字节标记为符号（opt-in，见上方
++	 * named_resolver_afl_symcc_mark_response_symbolic 的门控说明）。
++	 * 此处 response_buf 是 build_dns_response 刚合成、即将经 dispatch
++	 * 返回给 libdns 解析/缓存路径的具体字节——在此打符号标记可绕开
++	 * 此前 write->fread round-trip 对 taint 的剥离。
++	 */
++	named_resolver_afl_symcc_mark_response_symbolic(response_buf,
++							(size_t)response_len);
++
++	g_server->replied++;
++	return ISC_R_SUCCESS;
++}
++
++void
++named_resolver_afl_symcc_mutator_server_stop(void) {
++	if (g_server == NULL) {
++		return;
++	}
++
++	free(g_server);
++	g_server = NULL;
++}
++
++void
++named_resolver_afl_symcc_mutator_server_add_received(uint64_t delta) {
++	if (g_server != NULL) {
++		g_server->received += delta;
++	}
++}
++
++void
++named_resolver_afl_symcc_mutator_server_add_replied(uint64_t delta) {
++	if (g_server != NULL) {
++		g_server->replied += delta;
++	}
++}
++
++void
++named_resolver_afl_symcc_mutator_server_add_parse_errors(uint64_t delta) {
++	if (g_server != NULL) {
++		g_server->parse_errors += delta;
++	}
++}
++
++void
++named_resolver_afl_symcc_mutator_server_get_counters(
++	named_resolver_afl_symcc_mutator_counters_t *counters) {
++	if (counters == NULL) {
++		return;
++	}
++
++	if (g_server != NULL) {
++		counters->received = g_server->received;
++		counters->replied = g_server->replied;
++		counters->parse_errors = g_server->parse_errors;
++	} else {
++		counters->received = 0;
++		counters->replied = 0;
++		counters->parse_errors = 0;
++	}
++}
++
++void
++named_resolver_afl_symcc_mutator_server_reset_response_sequence(void) {
++	if (g_server != NULL) {
++		g_server->tail_pick_count = 0;
++	}
++}
++
++void
++named_resolver_afl_symcc_mutator_server_set_responses(
++	const uint8_t *const *responses, const size_t *response_lens,
++	size_t response_count) {
++	size_t i;
++	if (g_server == NULL) {
++		return;
++	}
++	g_server->memory_response_override = true;
++	if (responses == NULL || response_lens == NULL || response_count == 0) {
++		g_server->memory_response_count = 0;
++		return;
++	}
++	if (response_count > NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES) {
++		response_count = NAMED_RESOLVER_AFL_SYMCC_MAX_MEMORY_RESPONSES;
++	}
++	for (i = 0; i < response_count; i++) {
++		g_server->memory_responses[i] = responses[i];
++		g_server->memory_response_lens[i] = response_lens[i];
++	}
++	g_server->memory_response_count = response_count;
++}
++
++void
++named_resolver_afl_symcc_mutator_server_clear_responses(void) {
++	if (g_server != NULL) {
++		g_server->memory_response_count = 0;
++		g_server->memory_response_override = false;
++	}
++}
++
+diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/named/resolver_afl_symcc_orchestrator.c
+--- a/bin/named/resolver_afl_symcc_orchestrator.c	1970-01-01 08:00:00.000000000 +0800
++++ b/bin/named/resolver_afl_symcc_orchestrator.c	2026-12-09 11:47:16.581220888 +0800
+@@ -0,0 +1,1395 @@
++/*
++ * Copyright (C) Internet Systems Consortium, Inc. ("ISC")
++ *
++ * SPDX-License-Identifier: MPL-2.0
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, you can obtain one at https://mozilla.org/MPL/2.0/.
++ *
++ * See the COPYRIGHT file distributed with this work for additional
++ * information regarding copyright ownership.
++ */
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <isc/netmgr.h>
++#include <isc/result.h>
++#include <isc/util.h>
++
++#include <dns/cache.h>
++#include <dns/message.h>
++#include <dns/name.h>
++#include <dns/rdataset.h>
++#include <dns/db.h>
++#include <dns/dispatch.h>
++#include <dns/masterdump.h>
++#include <dns/types.h>
++#include <dns/view.h>
++
++#include <ns/client.h>
++#include <ns/interfacemgr.h>
++#include <ns/query.h>
++
++#include <isc/async.h>
++#include <named/globals.h>
++#include <named/resolver_afl_symcc_mutator_server.h>
++#include <named/resolver_afl_symcc_orchestrator.h>
++#include <named/server.h>
++
++#ifndef __AFL_FUZZ_TESTCASE_LEN
++#define NAMED_AFL_FUZZ_FALLBACK 1
++static ssize_t named_afl_fuzz_len __attribute__((unused));
++static unsigned char named_afl_fuzz_buf[65536];
++#define __AFL_FUZZ_TESTCASE_LEN named_afl_fuzz_len
++#define __AFL_FUZZ_TESTCASE_BUF named_afl_fuzz_buf
++#define __AFL_FUZZ_INIT() void sync(void)
++#define __AFL_LOOP(_max)                                                   \
++	((named_afl_fuzz_len =                                            \
++		  read(STDIN_FILENO, named_afl_fuzz_buf,                  \
++		       sizeof(named_afl_fuzz_buf))) > 0)
++#define __AFL_INIT() sync()
++#endif
++
++__AFL_FUZZ_INIT();
++
++#define NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAGIC "DST1"
++#define NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES 16
++#define NAMED_RESOLVER_AFL_SYMCC_MAX_LEGACY_INPUT 4096
++#define NAMED_RESOLVER_AFL_SYMCC_MAX_TRANSCRIPT_INPUT 16384
++
++typedef struct named_resolver_afl_symcc_request_context {
++	pthread_mutex_t mutex;
++	pthread_cond_t cond;
++	const uint8_t *request;
++	size_t request_len;
++	isc_sockaddr_t local;
++	isc_sockaddr_t peer;
++	long timeout_ms;
++	ns_client_t *client;
++	bool finished;
++	bool reply_sent;
++	bool client_result_valid;
++	bool matched_fetch;
++	bool fake_reply_dispatched;
++	bool timed_out;
++	isc_result_t result;
++} named_resolver_afl_symcc_request_context_t;
++
++typedef struct named_resolver_afl_symcc_transcript {
++	const uint8_t *client_query;
++	size_t client_query_len;
++	const uint8_t *post_check_query;
++	size_t post_check_query_len;
++	const uint8_t *responses[NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES];
++	size_t response_lens[NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES];
++	size_t response_count;
++} named_resolver_afl_symcc_transcript_t;
++
++typedef struct named_resolver_afl_symcc_transcript_oracle {
++	bool parse_ok;
++	bool resolver_fetch_started;
++	bool response_accepted;
++	bool fake_reply_dispatched;
++	bool client_result_valid;
++	bool second_query_hit;
++	bool cache_entry_created;
++	bool timeout;
++} named_resolver_afl_symcc_transcript_oracle_t;
++
++typedef struct named_resolver_afl_symcc_orchestrator {
++	pthread_t injector_thread_id;
++	bool injector_thread_started;
++	char *config;
++	isc_fuzztype_t saved_fuzztype;
++	ns_fuzzcb_t saved_fuzznotify;
++	bool hooks_installed;
++	uint64_t requests_sent;
++	uint64_t replies_received;
++	uint64_t reply_timeouts;
++	uint64_t send_failures;
++	uint64_t transcript_cases;
++	uint64_t transcript_parse_errors;
++	uint64_t oracle_parse_ok;
++	uint64_t oracle_fetch_started;
++	uint64_t oracle_response_accepted;
++	uint64_t oracle_second_query_hit;
++	uint64_t oracle_cache_entry_created;
++	uint64_t oracle_timeouts;
++} named_resolver_afl_symcc_orchestrator_t;
++
++static bool g_initialized = false;
++static named_resolver_afl_symcc_orchestrator_t g_orchestrator = { 0 };
++static pthread_mutex_t g_request_context_lock = PTHREAD_MUTEX_INITIALIZER;
++static named_resolver_afl_symcc_request_context_t *g_request_context = NULL;
++
++static void
++maybe_dump_cache(void) {
++	const char *dump_path = getenv("NAMED_RESOLVER_AFL_SYMCC_CACHE_DUMP_PATH");
++	FILE *fp = NULL;
++	dns_view_t *view = NULL;
++	bool dumped_shared_cache = false;
++
++	if (dump_path == NULL || *dump_path == '\0' || named_g_server == NULL) {
++		return;
++	}
++
++	fp = fopen(dump_path, "w");
++	if (fp == NULL) {
++		fprintf(stderr,
++			"[resolver-afl-symcc] cache dump open failed: %s\n",
++			dump_path);
++		return;
++	}
++
++	for (view = ISC_LIST_HEAD(named_g_server->viewlist); view != NULL;
++	     view = ISC_LIST_NEXT(view, link))
++	{
++		dns_db_t *cachedb = NULL;
++		isc_result_t result;
++
++		if (view->cachedb == NULL) {
++			continue;
++		}
++		if (dns_view_iscacheshared(view)) {
++			if (dumped_shared_cache) {
++				continue;
++			}
++			dumped_shared_cache = true;
++		}
++
++		/*
++		 * 记录级 cache dump（实验 B0，C0 前置修复）。
++		 *
++		 * 原实现调 dns_cache_dumpstats() 只输出缓存聚合统计（hits/
++		 * misses/nodes 计数），不含任何 RR 记录，导致解析器
++		 * iterBind9Records 恒解出 0 条 → before=after=0 空 dump。
++		 * 改用记录级 dns_master_dumptostream() 导出真实缓存内容，
++		 * 并补一行 "; Cache dump of view '<name>'" 段头，与 rndc
++		 * dumpdb 输出格式一致，使 iterBind9Records 能进入 RRSET 段
++		 * 解析。dumptostream 为同步 API（不依赖 mainloop），适配
++		 * orchestrator 独立线程语境；server.c 用的 async 版依赖
++		 * named_g_mainloop 在跑，此处不满足。
++		 */
++		fprintf(fp, ";\n; Cache dump of view '%s'\n;\n", view->name);
++
++		dns_db_attach(view->cachedb, &cachedb);
++		result = dns_master_dumptostream(
++			named_g_mctx, cachedb, NULL, &dns_master_style_cache,
++			dns_masterformat_text, NULL, fp);
++		if (result != ISC_R_SUCCESS) {
++			fprintf(fp, "; cache dump failed: %s\n",
++				isc_result_totext(result));
++			fprintf(stderr,
++				"[resolver-afl-symcc] cache dump failed for "
++				"view '%s': %s\n",
++				view->name, isc_result_totext(result));
++		}
++		dns_db_detach(&cachedb);
++	}
++
++	fclose(fp);
++}
++
++static isc_result_t
++observed_dispatch_hook(dns_dispentry_t *resp, const isc_region_t *request,
++                       unsigned char *response_buf, size_t response_buf_size,
++                       isc_region_t *response, void *arg);
++
++static void
++install_dispatch_hook_if_ready(dns_dispatchmgr_t *mgr) {
++	if (!g_initialized || mgr == NULL) {
++		return;
++	}
++
++	dns_dispatchmgr_setudpresphook(
++		mgr, observed_dispatch_hook, NULL);
++}
++
++static named_resolver_afl_symcc_request_context_t *
++get_request_context(void) {
++	named_resolver_afl_symcc_request_context_t *ctx = NULL;
++
++	pthread_mutex_lock(&g_request_context_lock);
++	ctx = g_request_context;
++	pthread_mutex_unlock(&g_request_context_lock);
++	return ctx;
++}
++
++static void
++set_request_context(named_resolver_afl_symcc_request_context_t *ctx) {
++	pthread_mutex_lock(&g_request_context_lock);
++	g_request_context = ctx;
++	pthread_mutex_unlock(&g_request_context_lock);
++}
++
++static bool
++matching_dns_message(const uint8_t *query, size_t query_len,
++                     const uint8_t *packet, size_t packet_len, bool response) {
++	dns_message_t *messages[2] = { NULL, NULL };
++	const uint8_t *wire[2] = { query, packet };
++	size_t lengths[2] = { query_len, packet_len };
++	dns_name_t *names[2];
++	dns_rdataset_t *questions[2];
++	bool valid = false;
++
++	for (size_t i = 0; i < 2; i++) {
++		isc_buffer_t buffer;
++		if (wire[i] == NULL || lengths[i] < 12 || lengths[i] > 65535) {
++			goto done;
++		}
++		dns_message_create(named_g_mctx, NULL, NULL, DNS_MESSAGE_INTENTPARSE, &messages[i]);
++		isc_buffer_constinit(&buffer, wire[i], (unsigned int)lengths[i]);
++		isc_buffer_add(&buffer, (unsigned int)lengths[i]);
++		if (dns_message_parse(messages[i], &buffer, 0) != ISC_R_SUCCESS ||
++		    isc_buffer_remaininglength(&buffer) != 0 ||
++		    messages[i]->opcode != dns_opcode_query ||
++		    messages[i]->counts[DNS_SECTION_QUESTION] != 1)
++		{
++			goto done;
++		}
++		names[i] = ISC_LIST_HEAD(messages[i]->sections[DNS_SECTION_QUESTION]);
++		if (names[i] == NULL) {
++			goto done;
++		}
++		questions[i] = ISC_LIST_HEAD(names[i]->list);
++		if (questions[i] == NULL) {
++			goto done;
++		}
++	}
++	if ((messages[0]->flags & DNS_MESSAGEFLAG_QR) != 0 ||
++	    !dns_name_equal(names[0], names[1]) ||
++	    questions[0]->type != questions[1]->type ||
++	    questions[0]->rdclass != questions[1]->rdclass)
++	{
++		goto done;
++	}
++	if (response) {
++		valid = messages[0]->id == messages[1]->id &&
++			(messages[1]->flags & (DNS_MESSAGEFLAG_QR | DNS_MESSAGEFLAG_TC)) == DNS_MESSAGEFLAG_QR &&
++			(messages[1]->rcode == dns_rcode_noerror || messages[1]->rcode == dns_rcode_nxdomain);
++	} else {
++		valid = (messages[1]->flags & DNS_MESSAGEFLAG_QR) == 0;
++	}
++done:
++	for (size_t i = 0; i < 2; i++) {
++		if (messages[i] != NULL) {
++			dns_message_detach(&messages[i]);
++		}
++	}
++	return valid;
++}
++
++static isc_result_t
++observed_dispatch_hook(dns_dispentry_t *resp, const isc_region_t *request,
++                       unsigned char *response_buf, size_t response_buf_size,
++                       isc_region_t *response, void *arg) {
++	named_resolver_afl_symcc_request_context_t *ctx = get_request_context();
++	bool matched = ctx != NULL && request != NULL &&
++		matching_dns_message(ctx->request, ctx->request_len,
++			request->base, request->length, false);
++	isc_result_t result = named_resolver_afl_symcc_mutator_dispatch_hook(
++		resp, request, response_buf, response_buf_size, response, arg);
++	if (matched) {
++		pthread_mutex_lock(&ctx->mutex);
++		ctx->matched_fetch = true;
++		/* dispatch 在 hook 成功后同步投递 response，无 socket 发送推断。 */
++		ctx->fake_reply_dispatched |= result == ISC_R_SUCCESS &&
++			response != NULL && response->base != NULL && response->length > 0;
++		pthread_mutex_unlock(&ctx->mutex);
++	}
++	return result;
++}
++
++static bool
++parse_port_number(const char *text, int *port) {
++	char *endp = NULL;
++	long value;
++
++	if (text == NULL || *text == '\0' || port == NULL) {
++		return false;
++	}
++
++	errno = 0;
++	value = strtol(text, &endp, 10);
++	if (errno != 0 || endp == text || *endp != '\0' || value <= 0 ||
++	    value > 65535)
++	{
++		return false;
++	}
++
++	*port = (int)value;
++	return true;
++}
++
++static void
++load_request_target(char *host, size_t host_size, int *port) {
++	const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_TARGET");
++	const char *colon = NULL;
++	int default_port = (named_g_port != 0) ? (int)named_g_port : 53;
++
++	snprintf(host, host_size, "%s", "127.0.0.1");
++	*port = default_port;
++
++	if (env == NULL || *env == '\0') {
++		return;
++	}
++
++	colon = strrchr(env, ':');
++	if (colon == NULL) {
++		snprintf(host, host_size, "%s", env);
++		return;
++	}
++
++	if ((size_t)(colon - env) >= host_size) {
++		return;
++	}
++
++	if (!parse_port_number(colon + 1, port)) {
++		*port = default_port;
++		return;
++	}
++
++	memcpy(host, env, (size_t)(colon - env));
++	host[colon - env] = '\0';
++}
++
++static long
++load_reply_timeout_ms(void) {
++	const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS");
++	char *endp = NULL;
++	long value;
++
++	if (env == NULL || *env == '\0') {
++		return 1000;
++	}
++
++	errno = 0;
++	value = strtol(env, &endp, 10);
++	if (errno != 0 || endp == env || *endp != '\0' || value <= 0) {
++		return 1000;
++	}
++
++	return value;
++}
++
++static unsigned int
++load_persistent_loop_limit(void) {
++	const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_PERSISTENT_ITERS");
++	char *endp = NULL;
++	unsigned long value;
++
++	if (env == NULL || *env == '\0') {
++		return 100000U;
++	}
++
++	errno = 0;
++	value = strtoul(env, &endp, 10);
++	if (errno != 0 || endp == env || *endp != '\0' || value == 0 ||
++	    value > 1000000UL)
++	{
++		return 100000U;
++	}
++
++	return (unsigned int)value;
++}
++
++static bool
++load_request_input_path(const char *config, char *path, size_t path_size) {
++	const char *cursor = config;
++
++	if (config == NULL || path == NULL || path_size == 0) {
++		return false;
++	}
++
++	while (*cursor != '\0') {
++		const char *segment = cursor;
++		const char *comma = strchr(cursor, ',');
++		size_t segment_len;
++
++		if (comma == NULL) {
++			segment_len = strlen(segment);
++			cursor = segment + segment_len;
++		} else {
++			segment_len = (size_t)(comma - segment);
++			cursor = comma + 1;
++		}
++
++		if (segment_len > 6 && strncmp(segment, "input=", 6) == 0) {
++			size_t path_len = strlen(segment + 6);
++
++			if (path_len >= path_size) {
++				return false;
++			}
++			memcpy(path, segment + 6, path_len);
++			path[path_len] = '\0';
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static bool
++use_afl_persistent_driver(void) {
++	return getenv("__AFL_PERSISTENT") != NULL ||
++	       getenv("__AFL_SHM_FUZZ_ID") != NULL ||
++	       getenv("__AFL_SHM_ID") != NULL || getenv("AFL_CMIN") != NULL;
++}
++
++extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
++	__attribute__((weak));
++extern void _sym_flush_selective_stats(void) __attribute__((weak));
++
++static bool
++shadow_probe_enabled(void) {
++	static int cached = -1;
++	if (cached < 0) {
++		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
++		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
++				 ? 1
++				 : 0;
++	}
++	return cached == 1;
++}
++
++static size_t
++shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
++	size_t sym_count = 0;
++	size_t idx;
++	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
++		return 0;
++	}
++	for (idx = 0; idx < len; idx++) {
++		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
++				     true) != NULL)
++		{
++			sym_count++;
++		}
++	}
++	return sym_count;
++}
++
++static bool
++persistent_debug_enabled(void) {
++	return getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL;
++}
++
++static ssize_t
++read_request_bytes(const char *config, uint8_t *request, size_t request_size) {
++	char input_path[PATH_MAX];
++	int fd;
++	ssize_t length;
++
++	if (!load_request_input_path(config, input_path, sizeof(input_path))) {
++		return read(STDIN_FILENO, request, request_size);
++	}
++
++	fd = open(input_path, O_RDONLY);
++	if (fd < 0) {
++		return -1;
++	}
++
++	length = read(fd, request, request_size);
++	close(fd);
++	return length;
++}
++
++static void
++wait_until_named_running(void) {
++#ifdef ENABLE_AFL
++	while (!named_g_run_done) {
++		usleep(10000);
++	}
++#endif /* ifdef ENABLE_AFL */
++}
++
++static uint16_t
++read_u16le(const uint8_t *data) {
++	return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
++}
++
++static bool
++build_second_query_from_client_query(const uint8_t *client_query,
++					 size_t client_query_len,
++					 uint8_t *second_query) {
++	uint16_t txid;
++
++	if (client_query == NULL || second_query == NULL || client_query_len < 2) {
++		return false;
++	}
++
++	memcpy(second_query, client_query, client_query_len);
++	txid = ((uint16_t)client_query[0] << 8) | (uint16_t)client_query[1];
++	txid = (uint16_t)(txid + 0x0101U);
++	second_query[0] = (uint8_t)(txid >> 8);
++	second_query[1] = (uint8_t)(txid & 0x00ffU);
++	return true;
++}
++
++static bool
++looks_like_transcript(const uint8_t *input, size_t input_len) {
++	return input_len >= 4 &&
++	       memcmp(input, NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAGIC, 4) == 0;
++}
++
++static bool
++input_length_supported(const uint8_t *input, size_t input_len) {
++	if (looks_like_transcript(input, input_len)) {
++		return input_len <= NAMED_RESOLVER_AFL_SYMCC_MAX_TRANSCRIPT_INPUT;
++	}
++
++	return input_len <= NAMED_RESOLVER_AFL_SYMCC_MAX_LEGACY_INPUT;
++}
++
++static bool
++parse_transcript_input(const uint8_t *input, size_t input_len,
++		       named_resolver_afl_symcc_transcript_t *transcript) {
++	size_t cursor = 0;
++	size_t header_len = 0;
++	size_t index;
++
++	if (input == NULL || transcript == NULL || input_len < 10 ||
++	    !looks_like_transcript(input, input_len))
++	{
++		return false;
++	}
++
++	memset(transcript, 0, sizeof(*transcript));
++	transcript->response_count = input[4];
++	if (transcript->response_count >
++	    NAMED_RESOLVER_AFL_SYMCC_TRANSCRIPT_MAX_RESPONSES)
++	{
++		return false;
++	}
++
++	header_len = 10 + transcript->response_count * 2;
++	if (header_len > input_len) {
++		return false;
++	}
++
++	cursor = header_len;
++	transcript->client_query_len = read_u16le(input + 6);
++	transcript->post_check_query_len = read_u16le(input + 8);
++	if (transcript->client_query_len == 0 ||
++	    cursor + transcript->client_query_len > input_len)
++	{
++		return false;
++	}
++
++	transcript->client_query = input + cursor;
++	cursor += transcript->client_query_len;
++
++	for (index = 0; index < transcript->response_count; index++) {
++		size_t response_len = read_u16le(input + 10 + index * 2);
++
++		if (response_len == 0 || cursor + response_len > input_len) {
++			return false;
++		}
++
++		transcript->responses[index] = input + cursor;
++		transcript->response_lens[index] = response_len;
++		cursor += response_len;
++	}
++
++	if (transcript->post_check_query_len > 0) {
++		if (cursor + transcript->post_check_query_len != input_len) {
++			return false;
++		}
++
++		transcript->post_check_query = input + cursor;
++	} else if (cursor != input_len) {
++		return false;
++	}
++
++	return true;
++}
++
++static void
++emit_oracle_summary(bool parse_ok, bool resolver_fetch_started,
++		    bool fake_reply_dispatched, bool response_accepted, bool second_query_hit,
++		    bool cache_entry_created, bool timeout) {
++	const char *log_env = getenv("NAMED_RESOLVER_AFL_SYMCC_LOG");
++
++	if (log_env == NULL || strcmp(log_env, "0") == 0) {
++		return;
++	}
++
++	fprintf(stderr,
++		"ORACLE_SUMMARY parse_ok=%u resolver_fetch_started=%u "
++		"fake_reply_dispatched=%u response_accepted=%u second_query_hit=%u "
++		"cache_entry_created=%u timeout=%u\n",
++		parse_ok ? 1U : 0U,
++		resolver_fetch_started ? 1U : 0U,
++		fake_reply_dispatched ? 1U : 0U,
++		response_accepted ? 1U : 0U,
++		second_query_hit ? 1U : 0U,
++		cache_entry_created ? 1U : 0U,
++		timeout ? 1U : 0U);
++}
++
++static void
++update_basic_oracle_counters(named_resolver_afl_symcc_orchestrator_t *orchestrator,
++			     bool parse_ok, bool resolver_fetch_started,
++			     bool fake_reply_dispatched, bool response_accepted, bool timeout) {
++	if (orchestrator == NULL) {
++		return;
++	}
++
++	if (parse_ok) {
++		orchestrator->oracle_parse_ok++;
++	}
++	if (resolver_fetch_started) {
++		orchestrator->oracle_fetch_started++;
++	}
++	if (response_accepted) {
++		orchestrator->oracle_response_accepted++;
++	}
++	if (timeout) {
++		orchestrator->oracle_timeouts++;
++	}
++
++	emit_oracle_summary(parse_ok, resolver_fetch_started, fake_reply_dispatched, response_accepted,
++			   false, false, timeout);
++
++	if (getenv("NAMED_RESOLVER_AFL_SYMCC_TRACE_ORACLE") != NULL) {
++		fprintf(stderr,
++			"[resolver-afl-symcc] oracle parse_ok=%d fetch_started=%d "
++			"response_accepted=%d second_query_hit=0 "
++			"cache_entry_created=0 timeout=%d\n",
++			parse_ok, resolver_fetch_started, response_accepted,
++			timeout);
++	}
++}
++
++static void
++update_transcript_oracle(
++	named_resolver_afl_symcc_orchestrator_t *orchestrator,
++	const named_resolver_afl_symcc_transcript_oracle_t *oracle) {
++	if (orchestrator == NULL || oracle == NULL) {
++		return;
++	}
++
++	orchestrator->transcript_cases++;
++	update_basic_oracle_counters(orchestrator, oracle->parse_ok,
++				     oracle->resolver_fetch_started,
++				     oracle->fake_reply_dispatched,
++				     oracle->response_accepted,
++				     oracle->timeout);
++	if (oracle->second_query_hit) {
++		orchestrator->oracle_second_query_hit++;
++	}
++	if (oracle->cache_entry_created) {
++		orchestrator->oracle_cache_entry_created++;
++	}
++
++	emit_oracle_summary(oracle->parse_ok, oracle->resolver_fetch_started,
++			   oracle->fake_reply_dispatched,
++			   oracle->response_accepted,
++			   oracle->second_query_hit,
++			   oracle->cache_entry_created, oracle->timeout);
++
++	if (getenv("NAMED_RESOLVER_AFL_SYMCC_TRACE_ORACLE") != NULL) {
++		fprintf(stderr,
++			"[resolver-afl-symcc] oracle parse_ok=%d fetch_started=%d "
++			"response_accepted=%d second_query_hit=%d "
++			"cache_entry_created=%d timeout=%d\n",
++			oracle->parse_ok, oracle->resolver_fetch_started,
++			oracle->response_accepted, oracle->second_query_hit,
++			oracle->cache_entry_created, oracle->timeout);
++	}
++}
++
++static void
++print_stats_and_exit(
++	const named_resolver_afl_symcc_orchestrator_t *orchestrator) {
++	named_resolver_afl_symcc_mutator_counters_t counters;
++
++	named_resolver_afl_symcc_mutator_server_get_counters(&counters);
++	fprintf(stderr,
++		"[resolver-afl-symcc] Statistics:\n"
++		"  Requests sent: %" PRIu64 "\n"
++		"  Replies received: %" PRIu64 "\n"
++		"  Reply timeouts: %" PRIu64 "\n"
++		"  Send failures: %" PRIu64 "\n"
++		"  Transcript cases: %" PRIu64 "\n"
++		"  Transcript parse errors: %" PRIu64 "\n"
++		"  Oracle parse_ok: %" PRIu64 "\n"
++		"  Oracle resolver_fetch_started: %" PRIu64 "\n"
++		"  Oracle response_accepted: %" PRIu64 "\n"
++		"  Oracle second_query_hit: %" PRIu64 "\n"
++		"  Oracle cache_entry_created: %" PRIu64 "\n"
++		"  Oracle timeout: %" PRIu64 "\n"
++		"  Received: %" PRIu64 "\n"
++		"  Replied: %" PRIu64 "\n"
++		"  Parse errors: %" PRIu64 "\n",
++		orchestrator->requests_sent, orchestrator->replies_received,
++		orchestrator->reply_timeouts, orchestrator->send_failures,
++		orchestrator->transcript_cases,
++		orchestrator->transcript_parse_errors,
++		orchestrator->oracle_parse_ok,
++		orchestrator->oracle_fetch_started,
++		orchestrator->oracle_response_accepted,
++		orchestrator->oracle_second_query_hit,
++		orchestrator->oracle_cache_entry_created,
++		orchestrator->oracle_timeouts,
++		counters.received, counters.replied, counters.parse_errors);
++	fflush(NULL);
++	if (_sym_flush_selective_stats != NULL) {
++		_sym_flush_selective_stats();
++	}
++	_exit(0);
++}
++
++static void
++finish_request_context(named_resolver_afl_symcc_request_context_t *ctx,
++		       isc_result_t result) {
++	if (ctx == NULL) {
++		return;
++	}
++
++	pthread_mutex_lock(&ctx->mutex);
++	if (ctx->result == ISC_R_UNSET) {
++		ctx->result = result;
++	}
++	ctx->finished = true;
++	pthread_cond_signal(&ctx->cond);
++	pthread_mutex_unlock(&ctx->mutex);
++}
++
++static void
++cancel_request_client(ns_client_t *client) {
++	if (client == NULL) {
++		return;
++	}
++
++	if (client->state != NS_CLIENTSTATE_WORKING &&
++	    client->state != NS_CLIENTSTATE_RECURSING)
++	{
++		return;
++	}
++
++	client->sendcb = NULL;
++	ns_query_cancel(client);
++}
++
++static void
++resolver_afl_symcc_request_done_notify(void) {
++	/*
++	 * ns_client_endrequest() can be called again from handle reset after the
++	 * injector thread has already moved to the next testcase.  Completion is
++	 * therefore reported from sendcb, which is tied to the active reply path.
++	 */
++}
++
++static void
++resolver_afl_symcc_client_sendcb(isc_buffer_t *buffer) {
++	named_resolver_afl_symcc_request_context_t *ctx = get_request_context();
++	isc_region_t region;
++
++
++	if (ctx == NULL) {
++		return;
++	}
++
++	if (getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL && buffer != NULL) {
++		isc_buffer_usedregion(buffer, &region);
++		if (region.length >= 12) {
++			uint16_t flags = ((uint16_t)region.base[2] << 8) | region.base[3];
++			uint16_t ancount =
++				((uint16_t)region.base[6] << 8) | region.base[7];
++			uint16_t nscount =
++				((uint16_t)region.base[8] << 8) | region.base[9];
++			uint16_t arcount =
++				((uint16_t)region.base[10] << 8) | region.base[11];
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] client reply len=%u "
++				"flags=0x%04x rcode=%u an=%u ns=%u ar=%u\n",
++				region.length, flags, flags & 0x000f, ancount,
++				nscount, arcount);
++		} else {
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] client reply len=%u\n",
++				region.length);
++		}
++	}
++
++	pthread_mutex_lock(&ctx->mutex);
++	ctx->reply_sent = true;
++	if (buffer != NULL) {
++		isc_buffer_usedregion(buffer, &region);
++		ctx->client_result_valid = matching_dns_message(ctx->request,
++			ctx->request_len, region.base, region.length, true);
++	}
++	pthread_mutex_unlock(&ctx->mutex);
++	finish_request_context(ctx, ISC_R_SUCCESS);
++}
++
++static void
++resolver_afl_symcc_request_connected(isc_nmhandle_t *handle,
++					 isc_result_t result, void *arg) {
++	named_resolver_afl_symcc_request_context_t *ctx =
++		(named_resolver_afl_symcc_request_context_t *)arg;
++	ns_interface_t ifp = { 0 };
++	isc_region_t region;
++	ns_client_t *client = NULL;
++	ns_clientmgr_t *clientmgr = NULL;
++	bool timed_out = false;
++
++	if (result != ISC_R_SUCCESS) {
++		finish_request_context(ctx, result);
++		return;
++	}
++
++	pthread_mutex_lock(&ctx->mutex);
++	timed_out = ctx->timed_out;
++	pthread_mutex_unlock(&ctx->mutex);
++	if (timed_out) {
++		isc_nmhandle_detach(&handle);
++		finish_request_context(ctx, ISC_R_TIMEDOUT);
++		return;
++	}
++
++	ifp.mgr = named_g_server->interfacemgr;
++	clientmgr = ns_interfacemgr_getclientmgr(ifp.mgr);
++	client = isc_nmhandle_getdata(handle);
++	if (client == NULL) {
++		client = isc_mem_get(clientmgr->mctx, sizeof(*client));
++		ns__client_setup(client, clientmgr, true);
++	} else {
++		ns__client_setup(client, NULL, false);
++	}
++	client->state = NS_CLIENTSTATE_READY;
++	if (client->handle == NULL) {
++		isc_nmhandle_setdata(handle, client, ns__client_reset_cb,
++				     ns__client_put_cb);
++		client->handle = handle;
++	}
++
++	pthread_mutex_lock(&ctx->mutex);
++	ctx->client = client;
++	timed_out = ctx->timed_out;
++	pthread_mutex_unlock(&ctx->mutex);
++
++	if (timed_out) {
++		isc_nmhandle_detach(&handle);
++		finish_request_context(ctx, ISC_R_TIMEDOUT);
++		return;
++	}
++
++	client->sendcb = resolver_afl_symcc_client_sendcb;
++	region.base = (unsigned char *)ctx->request;
++	region.length = (unsigned int)ctx->request_len;
++
++	ns_client_request(handle, ISC_R_SUCCESS, &region, &ifp);
++}
++
++static void
++resolver_afl_symcc_start_udpconnect(void *arg) {
++	named_resolver_afl_symcc_request_context_t *ctx =
++		(named_resolver_afl_symcc_request_context_t *)arg;
++
++	isc_nm_udpconnect(named_g_netmgr, &ctx->local, &ctx->peer,
++			  resolver_afl_symcc_request_connected, ctx,
++			  (unsigned int)ctx->timeout_ms);
++}
++
++static isc_result_t
++inject_request_bytes(const uint8_t *request, size_t request_len,
++			 long timeout_ms, named_resolver_afl_symcc_transcript_oracle_t *oracle) {
++	named_resolver_afl_symcc_request_context_t *ctx = NULL;
++	struct timespec deadline;
++	char host[64];
++	int port = 0;
++	isc_sockaddr_t local;
++	isc_sockaddr_t peer;
++	struct sockaddr_in peer4;
++	struct sockaddr_in6 peer6;
++	isc_result_t result;
++	ns_client_t *client = NULL;
++	int rc;
++
++	if (request == NULL || request_len == 0) {
++		return ISC_R_FAILURE;
++	}
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		return ISC_R_NOMEMORY;
++	}
++
++	pthread_mutex_init(&ctx->mutex, NULL);
++	pthread_cond_init(&ctx->cond, NULL);
++	ctx->request = request;
++	ctx->request_len = request_len;
++	ctx->timeout_ms = timeout_ms;
++	ctx->result = ISC_R_UNSET;
++
++	load_request_target(host, sizeof(host), &port);
++
++	memset(&peer4, 0, sizeof(peer4));
++	peer4.sin_family = AF_INET;
++	peer4.sin_port = htons((uint16_t)port);
++	if (inet_pton(AF_INET, host, &peer4.sin_addr) == 1) {
++		isc_sockaddr_fromin(&peer, &peer4.sin_addr,
++				     ntohs(peer4.sin_port));
++		isc_sockaddr_any(&local);
++	} else {
++		memset(&peer6, 0, sizeof(peer6));
++		peer6.sin6_family = AF_INET6;
++		peer6.sin6_port = htons((uint16_t)port);
++		if (inet_pton(AF_INET6, host, &peer6.sin6_addr) != 1) {
++			pthread_cond_destroy(&ctx->cond);
++			pthread_mutex_destroy(&ctx->mutex);
++			free(ctx);
++			return ISC_R_FAILURE;
++		}
++		isc_sockaddr_fromin6(&peer, &peer6.sin6_addr,
++				      ntohs(peer6.sin6_port));
++		isc_sockaddr_any6(&local);
++	}
++
++	set_request_context(ctx);
++	ctx->local = local;
++	ctx->peer = peer;
++	isc_async_run(named_g_mainloop, resolver_afl_symcc_start_udpconnect,
++		      ctx);
++
++	clock_gettime(CLOCK_REALTIME, &deadline);
++	deadline.tv_sec += timeout_ms / 1000;
++	deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
++	if (deadline.tv_nsec >= 1000000000L) {
++		deadline.tv_sec += 1;
++		deadline.tv_nsec -= 1000000000L;
++	}
++
++	pthread_mutex_lock(&ctx->mutex);
++	while (!ctx->finished) {
++		rc = pthread_cond_timedwait(&ctx->cond, &ctx->mutex, &deadline);
++		if (rc == ETIMEDOUT) {
++			ctx->timed_out = true;
++			ctx->result = ISC_R_TIMEDOUT;
++			client = ctx->client;
++			break;
++		}
++	}
++	result = ctx->result;
++	oracle->resolver_fetch_started = ctx->matched_fetch;
++	oracle->fake_reply_dispatched = ctx->fake_reply_dispatched;
++	oracle->client_result_valid = ctx->client_result_valid;
++	oracle->response_accepted = result == ISC_R_SUCCESS &&
++		ctx->matched_fetch && ctx->fake_reply_dispatched && ctx->client_result_valid;
++	pthread_mutex_unlock(&ctx->mutex);
++
++	if (ctx->timed_out) {
++		cancel_request_client(client);
++		set_request_context(NULL);
++		return result;
++	}
++
++	set_request_context(NULL);
++
++	pthread_cond_destroy(&ctx->cond);
++	pthread_mutex_destroy(&ctx->mutex);
++	free(ctx);
++
++	if (result != ISC_R_SUCCESS) {
++		return result;
++	}
++	return ISC_R_SUCCESS;
++}
++
++static isc_result_t
++execute_legacy_request(named_resolver_afl_symcc_orchestrator_t *orchestrator,
++		       const uint8_t *input, size_t input_len, long timeout_ms,
++                       named_resolver_afl_symcc_transcript_oracle_t *oracle) {
++	isc_result_t result;
++
++	orchestrator->requests_sent++;
++	result = inject_request_bytes(input, input_len, timeout_ms, oracle);
++	if (result == ISC_R_SUCCESS) {
++		orchestrator->replies_received++;
++	} else if (result == ISC_R_TIMEDOUT) {
++		orchestrator->reply_timeouts++;
++	} else {
++		orchestrator->send_failures++;
++	}
++
++	return result;
++}
++
++static isc_result_t
++execute_legacy_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
++		    const uint8_t *input, size_t input_len, long timeout_ms) {
++	named_resolver_afl_symcc_transcript_oracle_t oracle = { 0 };
++	isc_result_t result = execute_legacy_request(orchestrator, input, input_len,
++		timeout_ms, &oracle);
++	update_basic_oracle_counters(orchestrator, oracle.resolver_fetch_started,
++		oracle.resolver_fetch_started, oracle.fake_reply_dispatched,
++		oracle.response_accepted, result == ISC_R_TIMEDOUT);
++	return result;
++}
++
++static isc_result_t
++execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
++			const uint8_t *input, size_t input_len, long timeout_ms) {
++	named_resolver_afl_symcc_transcript_t transcript;
++	named_resolver_afl_symcc_transcript_oracle_t oracle = { 0 };
++	named_resolver_afl_symcc_mutator_counters_t counters_before;
++	named_resolver_afl_symcc_mutator_counters_t counters_after_first;
++	named_resolver_afl_symcc_mutator_counters_t counters_after_second;
++	isc_result_t result = ISC_R_FAILURE;
++
++	if (!parse_transcript_input(input, input_len, &transcript)) {
++		orchestrator->transcript_parse_errors++;
++		orchestrator->send_failures++;
++		return ISC_R_FAILURE;
++	}
++
++	if (shadow_probe_enabled()) {
++		size_t resp_i;
++		for (resp_i = 0; resp_i < transcript.response_count; resp_i++) {
++			fprintf(stderr,
++				"SHADOW_PROBE hop=orchestrator_response idx=%zu len=%zu sym_bytes=%zu\n",
++				resp_i, transcript.response_lens[resp_i],
++				shadow_probe_count_bytes(
++					transcript.responses[resp_i],
++					transcript.response_lens[resp_i]));
++		}
++	}
++
++	oracle.parse_ok = true;
++
++	named_resolver_afl_symcc_mutator_server_set_responses(
++		transcript.responses, transcript.response_lens,
++		transcript.response_count);
++	named_resolver_afl_symcc_mutator_server_reset_response_sequence();
++	named_resolver_afl_symcc_mutator_server_get_counters(&counters_before);
++
++	result = execute_legacy_request(orchestrator, transcript.client_query,
++					transcript.client_query_len, timeout_ms, &oracle);
++	named_resolver_afl_symcc_mutator_server_get_counters(
++		&counters_after_first);
++	if (result != ISC_R_SUCCESS) {
++		if (result == ISC_R_TIMEDOUT) {
++			oracle.timeout = true;
++		}
++		goto done;
++	}
++
++	counters_after_second = counters_after_first;
++	if (transcript.post_check_query != NULL &&
++	    transcript.post_check_query_len > 0)
++	{
++		bool post_check_hit = false;
++		named_resolver_afl_symcc_transcript_oracle_t post_oracle = { 0 };
++
++		result = execute_legacy_request(orchestrator,
++						transcript.post_check_query,
++						transcript.post_check_query_len,
++						timeout_ms, &post_oracle);
++		named_resolver_afl_symcc_mutator_server_get_counters(
++			&counters_after_second);
++		post_check_hit =
++			oracle.response_accepted && post_oracle.client_result_valid &&
++			result == ISC_R_SUCCESS &&
++			counters_after_second.received ==
++				counters_after_first.received &&
++			counters_after_second.replied ==
++				counters_after_first.replied &&
++			counters_after_second.parse_errors ==
++				counters_after_first.parse_errors;
++		if (post_check_hit) {
++			/* 实际 post-check 的无上游代理指标，不证明真实缓存项或投毒。 */
++			oracle.second_query_hit = true;
++			oracle.cache_entry_created = true;
++		}
++		if (result == ISC_R_TIMEDOUT) {
++			oracle.timeout = true;
++		}
++	}
++
++done:
++	named_resolver_afl_symcc_mutator_server_clear_responses();
++	update_transcript_oracle(orchestrator, &oracle);
++	return result;
++}
++
++static isc_result_t
++execute_input_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
++		   const uint8_t *input, size_t input_len, long timeout_ms) {
++	if (looks_like_transcript(input, input_len)) {
++		return execute_transcript_case(orchestrator, input, input_len,
++					       timeout_ms);
++	}
++
++	return execute_legacy_case(orchestrator, input, input_len, timeout_ms);
++}
++
++static void *
++request_injector_thread(void *arg) {
++	named_resolver_afl_symcc_orchestrator_t *orchestrator =
++		(named_resolver_afl_symcc_orchestrator_t *)arg;
++	uint8_t request[65536];
++	const uint8_t *afl_request;
++	long timeout_ms;
++	ssize_t length;
++	isc_result_t result;
++	unsigned int persistent_loop_limit;
++
++	wait_until_named_running();
++
++	timeout_ms = load_reply_timeout_ms();
++	persistent_loop_limit = load_persistent_loop_limit();
++
++	if (use_afl_persistent_driver()) {
++		/*
++		 * testcase 注入仍在独立线程里执行；持久化握手交给
++		 * AFL 官方的 __AFL_LOOP 驱动。
++		 */
++		if (persistent_debug_enabled()) {
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] persistent branch "
++				"enabled shm_fuzz=%s shm=%s persistent=%s cmin=%s\n",
++				getenv("__AFL_SHM_FUZZ_ID") != NULL ? "1" : "0",
++				getenv("__AFL_SHM_ID") != NULL ? "1" : "0",
++				getenv("__AFL_PERSISTENT") != NULL ? "1" : "0",
++				getenv("AFL_CMIN") != NULL ? "1" : "0");
++		}
++#ifdef __AFL_HAVE_MANUAL_CONTROL
++		if (persistent_debug_enabled()) {
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] deferred init skipped\n");
++		}
++#endif
++		afl_request = __AFL_FUZZ_TESTCASE_BUF;
++		if (persistent_debug_enabled()) {
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] testcase buffer ready\n");
++		}
++
++		for (int loop = 0; __AFL_LOOP(persistent_loop_limit); loop++) {
++#ifdef NAMED_AFL_FUZZ_FALLBACK
++			length = named_afl_fuzz_len;
++#else
++			length = (ssize_t)__AFL_FUZZ_TESTCASE_LEN;
++#endif
++			if (persistent_debug_enabled()) {
++				fprintf(stderr,
++					"[resolver-afl-symcc][debug] loop=%d len=%zd\n",
++					loop, length);
++			}
++			if (length <= 0) {
++#ifdef NAMED_AFL_FUZZ_FALLBACK
++				usleep(1000000);
++#else
++				if (persistent_debug_enabled()) {
++					fprintf(stderr,
++						"[resolver-afl-symcc][debug] "
++						"empty testcase, skipping\n");
++				}
++#endif
++				continue;
++			}
++
++			if (!input_length_supported(afl_request, (size_t)length)) {
++				orchestrator->send_failures++;
++				if (persistent_debug_enabled()) {
++					fprintf(stderr,
++						"[resolver-afl-symcc][debug] "
++						"unsupported len=%zd, skipping\n",
++						length);
++				}
++				continue;
++			}
++
++			result = execute_input_case(orchestrator, afl_request,
++						    (size_t)length, timeout_ms);
++			if (persistent_debug_enabled()) {
++				fprintf(stderr,
++					"[resolver-afl-symcc][debug] execute "
++					"result=%d\n",
++					result);
++			}
++			if (result == ISC_R_TIMEDOUT) {
++				continue;
++			}
++
++			if (persistent_debug_enabled()) {
++				fprintf(stderr,
++					"[resolver-afl-symcc][debug] case done, "
++					"continuing AFL loop\n");
++			}
++		}
++
++		print_stats_and_exit(orchestrator);
++	}
++
++	length = read_request_bytes(orchestrator->config, request,
++				      sizeof(request));
++	if (shadow_probe_enabled() && length > 0) {
++		fprintf(stderr,
++			"SHADOW_PROBE hop=orchestrator_read len=%zd sym_bytes=%zu\n",
++			length,
++			shadow_probe_count_bytes(request, (size_t)length));
++	}
++	if (length > 0 && input_length_supported(request, (size_t)length)) {
++		(void)execute_input_case(orchestrator, request, (size_t)length,
++					 timeout_ms);
++		} else if (length > 0) {
++			orchestrator->send_failures++;
++		}
++
++		maybe_dump_cache();
++		print_stats_and_exit(orchestrator);
++		return NULL;
++	}
++
++isc_result_t
++named_resolver_afl_symcc_orchestrator_start(const char *config) {
++	isc_result_t result;
++
++	if (g_initialized) {
++		return ISC_R_SUCCESS;
++	}
++
++	result = named_resolver_afl_symcc_mutator_server_start(config);
++	if (result != ISC_R_SUCCESS) {
++		fprintf(stderr,
++			"[resolver-afl-symcc] mutator server start failed: %d\n",
++			result);
++		return result;
++	}
++
++	memset(&g_orchestrator, 0, sizeof(g_orchestrator));
++	if (config != NULL) {
++		g_orchestrator.config = strdup(config);
++		if (g_orchestrator.config == NULL) {
++			named_resolver_afl_symcc_mutator_server_stop();
++			return ISC_R_NOMEMORY;
++		}
++	}
++
++	if (named_g_server != NULL && named_g_server->sctx != NULL) {
++		g_orchestrator.saved_fuzztype = named_g_server->sctx->fuzztype;
++		g_orchestrator.saved_fuzznotify =
++			named_g_server->sctx->fuzznotify;
++		named_g_server->sctx->fuzztype = isc_fuzz_resolver;
++		named_g_server->sctx->fuzznotify =
++			resolver_afl_symcc_request_done_notify;
++		g_orchestrator.hooks_installed = true;
++	}
++
++	if (pthread_create(&g_orchestrator.injector_thread_id, NULL,
++			   request_injector_thread, &g_orchestrator) != 0)
++	{
++		fprintf(stderr,
++			"[resolver-afl-symcc] injector thread create failed: %s\n",
++			strerror(errno));
++		if (named_g_dispatchmgr != NULL) {
++			dns_dispatchmgr_setudpresphook(named_g_dispatchmgr, NULL,
++							 NULL);
++		}
++		if (g_orchestrator.hooks_installed) {
++			named_g_server->sctx->fuzztype =
++				g_orchestrator.saved_fuzztype;
++			named_g_server->sctx->fuzznotify =
++				g_orchestrator.saved_fuzznotify;
++		}
++		free(g_orchestrator.config);
++		g_orchestrator.config = NULL;
++		named_resolver_afl_symcc_mutator_server_stop();
++		return ISC_R_FAILURE;
++	}
++
++	g_orchestrator.injector_thread_started = true;
++	g_initialized = true;
++	install_dispatch_hook_if_ready(named_g_dispatchmgr);
++	return ISC_R_SUCCESS;
++}
++
++void
++named_resolver_afl_symcc_orchestrator_dispatchmgr_ready(dns_dispatchmgr_t *mgr) {
++	install_dispatch_hook_if_ready(mgr);
++}
++
++void
++named_resolver_afl_symcc_orchestrator_stop(void) {
++	named_resolver_afl_symcc_mutator_counters_t counters;
++
++	if (!g_initialized) {
++		return;
++	}
++
++	if (g_orchestrator.injector_thread_started) {
++		pthread_join(g_orchestrator.injector_thread_id, NULL);
++		g_orchestrator.injector_thread_started = false;
++	}
++
++	if (named_g_dispatchmgr != NULL) {
++		dns_dispatchmgr_setudpresphook(named_g_dispatchmgr, NULL, NULL);
++	}
++	if (g_orchestrator.hooks_installed && named_g_server != NULL &&
++	    named_g_server->sctx != NULL)
++	{
++		named_g_server->sctx->fuzztype = g_orchestrator.saved_fuzztype;
++		named_g_server->sctx->fuzznotify =
++			g_orchestrator.saved_fuzznotify;
++		g_orchestrator.hooks_installed = false;
++	}
++
++	named_resolver_afl_symcc_mutator_server_get_counters(&counters);
++
++	fprintf(stderr,
++		"[resolver-afl-symcc] Statistics:\n"
++		"  Requests sent: %" PRIu64 "\n"
++		"  Replies received: %" PRIu64 "\n"
++		"  Reply timeouts: %" PRIu64 "\n"
++		"  Send failures: %" PRIu64 "\n"
++		"  Transcript cases: %" PRIu64 "\n"
++		"  Transcript parse errors: %" PRIu64 "\n"
++		"  Oracle parse_ok: %" PRIu64 "\n"
++		"  Oracle resolver_fetch_started: %" PRIu64 "\n"
++		"  Oracle response_accepted: %" PRIu64 "\n"
++		"  Oracle second_query_hit: %" PRIu64 "\n"
++		"  Oracle cache_entry_created: %" PRIu64 "\n"
++		"  Oracle timeout: %" PRIu64 "\n"
++		"  Received: %" PRIu64 "\n"
++		"  Replied: %" PRIu64 "\n"
++		"  Parse errors: %" PRIu64 "\n",
++		g_orchestrator.requests_sent, g_orchestrator.replies_received,
++		g_orchestrator.reply_timeouts, g_orchestrator.send_failures,
++		g_orchestrator.transcript_cases,
++		g_orchestrator.transcript_parse_errors,
++		g_orchestrator.oracle_parse_ok,
++		g_orchestrator.oracle_fetch_started,
++		g_orchestrator.oracle_response_accepted,
++		g_orchestrator.oracle_second_query_hit,
++		g_orchestrator.oracle_cache_entry_created,
++		g_orchestrator.oracle_timeouts,
++		counters.received, counters.replied, counters.parse_errors);
++
++	named_resolver_afl_symcc_mutator_server_stop();
++
++	free(g_orchestrator.config);
++	memset(&g_orchestrator, 0, sizeof(g_orchestrator));
++	g_initialized = false;
++	fflush(NULL);
++	if (_sym_flush_selective_stats != NULL) {
++		_sym_flush_selective_stats();
++	}
++	_exit(0);
++}
+diff -ruN bind9_orig/lib/dns/dispatch.c bind9_new/lib/dns/dispatch.c
+--- a/lib/dns/dispatch.c	2026-04-01 00:31:08.000000000 +0800
++++ b/lib/dns/dispatch.c	2026-12-09 11:47:16.817671971 +0800
+@@ -15,14 +15,14 @@
+ 
+ #include <inttypes.h>
+ #include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+-#include <isc/async.h>
+-#include <isc/hash.h>
+-#include <isc/hashmap.h>
+-#include <isc/loop.h>
++#include <isc/atomic.h>
+ #include <isc/mem.h>
+ #include <isc/mutex.h>
+ #include <isc/net.h>
+@@ -33,8 +33,6 @@
+ #include <isc/string.h>
+ #include <isc/tid.h>
+ #include <isc/time.h>
+-#include <isc/tls.h>
+-#include <isc/urcu.h>
+ #include <isc/util.h>
+ 
+ #include <dns/acl.h>
+@@ -45,8 +43,61 @@
+ #include <dns/transport.h>
+ #include <dns/types.h>
+ 
++#ifndef TIME_NOW
++#define TIME_NOW(tp) (*(tp) = isc_time_now())
++#endif
++
++#define isc_nm_tid isc_tid
++#define isc_net_getudpportrange isc_net_getportrange
++#define isc_nm_udpconnect_compat(mgr, local, peer, cb, cbarg, timeout, flags) \
++	isc_nm_udpconnect(mgr, local, peer, cb, cbarg, timeout)
++#define isc_nm_tcpdnsconnect_compat(mgr, local, peer, cb, cbarg, timeout, flags) \
++	isc_nm_tcpconnect(mgr, local, peer, cb, cbarg, timeout)
++
++extern void named_resolver_afl_symcc_orchestrator_dispatchmgr_ready(
++	dns_dispatchmgr_t *mgr) __attribute__((weak));
++extern void *_sym_read_memory(uint8_t *addr, size_t length, bool little_endian)
++	__attribute__((weak));
++
++static bool
++dispatch_shadow_probe_enabled(void) {
++	static int cached = -1;
++	if (cached < 0) {
++		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_SHADOW_PROBE");
++		cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0)
++				 ? 1
++				 : 0;
++	}
++	return cached == 1;
++}
++
++static size_t
++dispatch_shadow_probe_count_bytes(const uint8_t *buf, size_t len) {
++	size_t sym_count = 0;
++	size_t idx;
++	if (buf == NULL || len == 0 || _sym_read_memory == NULL) {
++		return 0;
++	}
++	for (idx = 0; idx < len; idx++) {
++		if (_sym_read_memory((uint8_t *)(uintptr_t)(buf + idx), 1,
++				     true) != NULL)
++		{
++			sym_count++;
++		}
++	}
++	return sym_count;
++}
++
+ typedef ISC_LIST(dns_dispentry_t) dns_displist_t;
+ 
++typedef struct dns_qid {
++	unsigned int magic;
++	isc_mutex_t lock;
++	unsigned int qid_nbuckets;  /*%< hash table size */
++	unsigned int qid_increment; /*%< id increment on collision */
++	dns_displist_t *qid_table;  /*%< the table itself */
++} dns_qid_t;
++
+ struct dns_dispatchmgr {
+ 	/* Unlocked. */
+ 	unsigned int magic;
+@@ -55,17 +106,19 @@
+ 	dns_acl_t *blackhole;
+ 	isc_stats_t *stats;
+ 	isc_nm_t *nm;
++	dns_dispatch_udpresphook_t udpresphook;
++	void *udpresphookarg;
+ 
+-	uint32_t nloops;
++	/* Locked by "lock". */
++	isc_mutex_t lock;
++	ISC_LIST(dns_dispatch_t) list;
+ 
+-	struct cds_lfht **tcps;
+-
+-	struct cds_lfht *qids;
++	dns_qid_t *qid;
+ 
+ 	in_port_t *v4ports;    /*%< available ports for IPv4 */
+ 	unsigned int nv4ports; /*%< # of available ports for IPv4 */
+-	in_port_t *v6ports;    /*%< available ports for IPv6 */
+-	unsigned int nv6ports; /*%< # of available ports for IPv6 */
++	in_port_t *v6ports;    /*%< available ports for IPv4 */
++	unsigned int nv6ports; /*%< # of available ports for IPv4 */
+ };
+ 
+ typedef enum {
+@@ -78,13 +131,10 @@
+ struct dns_dispentry {
+ 	unsigned int magic;
+ 	isc_refcount_t references;
+-	isc_mem_t *mctx;
+ 	dns_dispatch_t *disp;
+-	isc_loop_t *loop;
+ 	isc_nmhandle_t *handle; /*%< netmgr handle for UDP connection */
+ 	dns_dispatchstate_t state;
+-	dns_transport_t *transport;
+-	isc_tlsctx_cache_t *tlsctx_cache;
++	unsigned int bucket;
+ 	unsigned int retries;
+ 	unsigned int timeout;
+ 	isc_time_t start;
+@@ -98,52 +148,69 @@
+ 	void *arg;
+ 	bool reading;
+ 	isc_result_t result;
++	ISC_LINK(dns_dispentry_t) link;
+ 	ISC_LINK(dns_dispentry_t) alink;
+ 	ISC_LINK(dns_dispentry_t) plink;
+ 	ISC_LINK(dns_dispentry_t) rlink;
+-
+-	struct cds_lfht_node ht_node;
+-	struct rcu_head rcu_head;
+ };
+ 
+ struct dns_dispatch {
+ 	/* Unlocked. */
+ 	unsigned int magic; /*%< magic */
+-	uint32_t tid;
+-	isc_socktype_t socktype;
+-	isc_refcount_t references;
+-	isc_mem_t *mctx;
+-	dns_dispatchmgr_t *mgr;	    /*%< dispatch manager */
+-	isc_nmhandle_t *handle;	    /*%< netmgr handle for TCP connection */
+-	isc_sockaddr_t local;	    /*%< local address */
+-	isc_sockaddr_t peer;	    /*%< peer address (TCP) */
+-	dns_transport_t *transport; /*%< TCP transport parameters */
++	int tid;
++	dns_dispatchmgr_t *mgr; /*%< dispatch manager */
++	isc_nmhandle_t *handle; /*%< netmgr handle for TCP connection */
++	isc_sockaddr_t local;	/*%< local address */
++	in_port_t localport;	/*%< local UDP port */
++	isc_sockaddr_t peer;	/*%< peer address (TCP) */
++
++	/*% Locked by mgr->lock. */
++	ISC_LINK(dns_dispatch_t) link;
+ 
+-	dns_dispatchopt_t options;
++	/* Locked by "lock". */
++	isc_mutex_t lock; /*%< locks all below */
++	isc_socktype_t socktype;
+ 	dns_dispatchstate_t state;
++	isc_refcount_t references;
+ 
+ 	bool reading;
+ 
+ 	dns_displist_t pending;
+ 	dns_displist_t active;
+ 
+-	uint_fast32_t requests; /*%< how many requests we have */
++	unsigned int requests; /*%< how many requests we have */
+ 
+ 	unsigned int timedout;
+-
+-	struct cds_lfht_node ht_node;
+-	struct rcu_head rcu_head;
+ };
+ 
++#define QID_MAGIC    ISC_MAGIC('Q', 'i', 'd', ' ')
++#define VALID_QID(e) ISC_MAGIC_VALID((e), QID_MAGIC)
++
+ #define RESPONSE_MAGIC	  ISC_MAGIC('D', 'r', 's', 'p')
+ #define VALID_RESPONSE(e) ISC_MAGIC_VALID((e), RESPONSE_MAGIC)
+ 
++#define DISPSOCK_MAGIC	  ISC_MAGIC('D', 's', 'o', 'c')
++#define VALID_DISPSOCK(e) ISC_MAGIC_VALID((e), DISPSOCK_MAGIC)
++
+ #define DISPATCH_MAGIC	  ISC_MAGIC('D', 'i', 's', 'p')
+ #define VALID_DISPATCH(e) ISC_MAGIC_VALID((e), DISPATCH_MAGIC)
+ 
+ #define DNS_DISPATCHMGR_MAGIC ISC_MAGIC('D', 'M', 'g', 'r')
+ #define VALID_DISPATCHMGR(e)  ISC_MAGIC_VALID((e), DNS_DISPATCHMGR_MAGIC)
+ 
++/*%
++ * Number of buckets in the QID hash table, and the value to
++ * increment the QID by when attempting to avoid collisions.
++ * The number of buckets should be prime, and the increment
++ * should be the next higher prime number.
++ */
++#ifndef DNS_QID_BUCKETS
++#define DNS_QID_BUCKETS 16411
++#endif /* ifndef DNS_QID_BUCKETS */
++#ifndef DNS_QID_INCREMENT
++#define DNS_QID_INCREMENT 16433
++#endif /* ifndef DNS_QID_INCREMENT */
++
+ #if DNS_DISPATCH_TRACE
+ #define dns_dispentry_ref(ptr) \
+ 	dns_dispentry__ref(ptr, __func__, __FILE__, __LINE__)
+@@ -159,15 +226,28 @@
+ #endif
+ 
+ /*
+- * The number of attempts to find unique <addr, port, query_id> combination
++ * Resolver AFL/SymCC harness: 确定性 fetch 模式（仅稳定性归因探针使用）。
++ * 默认关闭；NAMED_RESOLVER_AFL_SYMCC_DETERMINISTIC=1 时端口与 message ID
++ * 由 fetch 序列号派生，用于把 BIND9 协议随机性与 harness 逻辑噪声分离。
+  */
+-#define QID_MAX_TRIES 64
++static bool
++resolver_afl_symcc_deterministic(void) {
++	static int cached = -1;
++	if (cached < 0) {
++		cached = (getenv("NAMED_RESOLVER_AFL_SYMCC_DETERMINISTIC") != NULL &&
++			  strcmp(getenv("NAMED_RESOLVER_AFL_SYMCC_DETERMINISTIC"),
++				 "0") != 0)
++				 ? 1
++				 : 0;
++	}
++	return cached == 1;
++}
+ 
+-/*
+- * Initial and minimum QID table sizes.
+- */
+-#define QIDS_INIT_SIZE (1 << 4) /* Must be power of 2 */
+-#define QIDS_MIN_SIZE  (1 << 4) /* Must be power of 2 */
++static uint32_t
++resolver_afl_symcc_fetch_seq(void) {
++	static uint32_t seq = 0;
++	return __sync_fetch_and_add(&seq, 1U);
++}
+ 
+ /*
+  * Statics.
+@@ -175,52 +255,57 @@
+ static void
+ dispatchmgr_destroy(dns_dispatchmgr_t *mgr);
+ 
++static dns_dispentry_t *
++entry_search(dns_qid_t *, const isc_sockaddr_t *, dns_messageid_t, in_port_t,
++	     unsigned int);
+ static void
+ udp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
+ 	 void *arg);
+ static void
++udp_dispatch_response(dns_dispentry_t *resp, isc_result_t eresult,
++		      isc_region_t *region, const isc_sockaddr_t *peer,
++		      const void *source);
++static void
+ tcp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
+ 	 void *arg);
+ static void
++tcp_recv_done(dns_dispentry_t *resp, isc_result_t eresult,
++	      isc_region_t *region);
++static uint32_t
++dns_hash(dns_qid_t *, const isc_sockaddr_t *, dns_messageid_t, in_port_t);
++static void
+ dispentry_cancel(dns_dispentry_t *resp, isc_result_t result);
+ static isc_result_t
+ dispatch_createudp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
+-		   uint32_t tid, dns_dispatch_t **dispp);
++		   dns_dispatch_t **dispp);
++static void
++qid_allocate(dns_dispatchmgr_t *mgr, dns_qid_t **qidp);
++static void
++qid_destroy(isc_mem_t *mctx, dns_qid_t **qidp);
+ static void
+ udp_startrecv(isc_nmhandle_t *handle, dns_dispentry_t *resp);
+ static void
+ udp_dispatch_connect(dns_dispatch_t *disp, dns_dispentry_t *resp);
+ static void
+-tcp_startrecv(dns_dispatch_t *disp, dns_dispentry_t *resp);
++tcp_startrecv(isc_nmhandle_t *handle, dns_dispatch_t *disp,
++	      dns_dispentry_t *resp);
+ static void
+ tcp_dispatch_getnext(dns_dispatch_t *disp, dns_dispentry_t *resp,
+ 		     int32_t timeout);
+ static void
+ udp_dispatch_getnext(dns_dispentry_t *resp, int32_t timeout);
+ 
++#define LVL(x) ISC_LOG_DEBUG(x)
++
+ static const char *
+ socktype2str(dns_dispentry_t *resp) {
+-	dns_transport_type_t transport_type = DNS_TRANSPORT_UDP;
+ 	dns_dispatch_t *disp = resp->disp;
+ 
+-	if (disp->socktype == isc_socktype_tcp) {
+-		if (resp->transport != NULL) {
+-			transport_type =
+-				dns_transport_get_type(resp->transport);
+-		} else {
+-			transport_type = DNS_TRANSPORT_TCP;
+-		}
+-	}
+-
+-	switch (transport_type) {
+-	case DNS_TRANSPORT_UDP:
++	switch (disp->socktype) {
++	case isc_socktype_udp:
+ 		return "UDP";
+-	case DNS_TRANSPORT_TCP:
++	case isc_socktype_tcp:
+ 		return "TCP";
+-	case DNS_TRANSPORT_TLS:
+-		return "TLS";
+-	case DNS_TRANSPORT_HTTP:
+-		return "HTTP";
+ 	default:
+ 		return "<unexpected>";
+ 	}
+@@ -335,8 +420,26 @@
+ 		     socktype2str(resp), resp, msgbuf);
+ }
+ 
++/*
++ * Return a hash of the destination and message id.
++ */
++static uint32_t
++dns_hash(dns_qid_t *qid, const isc_sockaddr_t *dest, dns_messageid_t id,
++	 in_port_t port) {
++	uint32_t ret;
++
++	ret = isc_sockaddr_hash(dest, true);
++	ret ^= ((uint32_t)id << 16) | port;
++	ret %= qid->qid_nbuckets;
++
++	INSIST(ret < qid->qid_nbuckets);
++
++	return ret;
++}
++
+ /*%
+  * Choose a random port number for a dispatch entry.
++ * The caller must hold the disp->lock
+  */
+ static isc_result_t
+ setup_socket(dns_dispatch_t *disp, dns_dispentry_t *resp,
+@@ -365,7 +468,11 @@
+ 	resp->peer = *dest;
+ 
+ 	if (port == 0) {
+-		port = ports[isc_random_uniform(nports)];
++		if (resolver_afl_symcc_deterministic()) {
++			port = ports[resolver_afl_symcc_fetch_seq() % nports];
++		} else {
++			port = ports[isc_random_uniform(nports)];
++		}
+ 		isc_sockaddr_setport(&resp->local, port);
+ 		*portp = port;
+ 	}
+@@ -374,34 +481,31 @@
+ 	return ISC_R_SUCCESS;
+ }
+ 
+-static uint32_t
+-qid_hash(const dns_dispentry_t *dispentry) {
+-	isc_hash32_t hash;
+-
+-	isc_hash32_init(&hash);
+-
+-	isc_sockaddr_hash_ex(&hash, &dispentry->peer, true);
+-	isc_hash32_hash(&hash, &dispentry->id, sizeof(dispentry->id), true);
+-	isc_hash32_hash(&hash, &dispentry->port, sizeof(dispentry->port), true);
+-
+-	return isc_hash32_finalize(&hash);
+-}
+-
+-static int
+-qid_match(struct cds_lfht_node *node, const void *key0) {
+-	const dns_dispentry_t *dispentry =
+-		caa_container_of(node, dns_dispentry_t, ht_node);
+-	const dns_dispentry_t *key = key0;
+-
+-	return dispentry->id == key->id && dispentry->port == key->port &&
+-	       isc_sockaddr_equal(&dispentry->peer, &key->peer);
+-}
++/*
++ * Find an entry for query ID 'id', socket address 'dest', and port number
++ * 'port'.
++ * Return NULL if no such entry exists.
++ */
++static dns_dispentry_t *
++entry_search(dns_qid_t *qid, const isc_sockaddr_t *dest, dns_messageid_t id,
++	     in_port_t port, unsigned int bucket) {
++	dns_dispentry_t *res = NULL;
++
++	REQUIRE(VALID_QID(qid));
++	REQUIRE(bucket < qid->qid_nbuckets);
++
++	res = ISC_LIST_HEAD(qid->qid_table[bucket]);
++
++	while (res != NULL) {
++		if (res->id == id && isc_sockaddr_equal(dest, &res->peer) &&
++		    res->port == port)
++		{
++			return res;
++		}
++		res = ISC_LIST_NEXT(res, link);
++	}
+ 
+-static void
+-dispentry_destroy_rcu(struct rcu_head *rcu_head) {
+-	dns_dispentry_t *resp = caa_container_of(rcu_head, dns_dispentry_t,
+-						 rcu_head);
+-	isc_mem_putanddetach(&resp->mctx, resp, sizeof(*resp));
++	return NULL;
+ }
+ 
+ static void
+@@ -414,35 +518,31 @@
+ 	 */
+ 	dispentry_cancel(resp, ISC_R_CANCELED);
+ 
++	LOCK(&disp->lock);
+ 	INSIST(disp->requests > 0);
+ 	disp->requests--;
++	UNLOCK(&disp->lock);
++
++	isc_refcount_destroy(&resp->references);
+ 
+ 	resp->magic = 0;
+ 
++	INSIST(!ISC_LINK_LINKED(resp, link));
+ 	INSIST(!ISC_LINK_LINKED(resp, plink));
+ 	INSIST(!ISC_LINK_LINKED(resp, alink));
+ 	INSIST(!ISC_LINK_LINKED(resp, rlink));
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "destroying");
++	dispentry_log(resp, LVL(90), "destroying");
+ 
+ 	if (resp->handle != NULL) {
+-		dispentry_log(resp, ISC_LOG_DEBUG(90),
+-			      "detaching handle %p from %p", resp->handle,
+-			      &resp->handle);
++		dispentry_log(resp, LVL(90), "detaching handle %p from %p",
++			      resp->handle, &resp->handle);
+ 		isc_nmhandle_detach(&resp->handle);
+ 	}
+ 
+-	if (resp->tlsctx_cache != NULL) {
+-		isc_tlsctx_cache_detach(&resp->tlsctx_cache);
+-	}
+-
+-	if (resp->transport != NULL) {
+-		dns_transport_detach(&resp->transport);
+-	}
++	isc_mem_put(disp->mgr->mctx, resp, sizeof(*resp));
+ 
+ 	dns_dispatch_detach(&disp); /* DISPATCH001 */
+-
+-	call_rcu(&resp->rcu_head, dispentry_destroy_rcu);
+ }
+ 
+ #if DNS_DISPATCH_TRACE
+@@ -479,41 +579,42 @@
+  *	restart.
+  */
+ static void
+-udp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
+-	 void *arg) {
+-	dns_dispentry_t *resp = (dns_dispentry_t *)arg;
++udp_dispatch_response(dns_dispentry_t *resp, isc_result_t eresult,
++		      isc_region_t *region, const isc_sockaddr_t *peer,
++		      const void *source) {
+ 	dns_dispatch_t *disp = NULL;
+ 	dns_messageid_t id;
+ 	isc_result_t dres;
+-	isc_buffer_t source;
+-	unsigned int flags;
+-	isc_sockaddr_t peer;
++	isc_buffer_t buffer;
++	unsigned int flags = 0;
+ 	isc_netaddr_t netaddr;
+ 	int match, timeout = 0;
+-	bool respond = true;
++	dispatch_cb_t response = NULL;
+ 	isc_time_t now;
++	bool from_udpresphook = false;
+ 
+ 	REQUIRE(VALID_RESPONSE(resp));
+ 	REQUIRE(VALID_DISPATCH(resp->disp));
+ 
+ 	disp = resp->disp;
+ 
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	INSIST(resp->reading);
+ 	resp->reading = false;
+ 
++	response = resp->response;
++
+ 	if (resp->state == DNS_DISPATCHSTATE_CANCELED) {
+ 		/*
+ 		 * Nobody is interested in the callback if the response
+ 		 * has been canceled already.  Detach from the response
+ 		 * and the handle.
+ 		 */
+-		respond = false;
++		response = NULL;
+ 		eresult = ISC_R_CANCELED;
+ 	}
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90),
+-		      "read callback:%s, requests %" PRIuFAST32,
++	dispentry_log(resp, LVL(90), "read callback:%s, requests %d",
+ 		      isc_result_totext(eresult), disp->requests);
+ 
+ 	if (eresult != ISC_R_SUCCESS) {
+@@ -526,8 +627,10 @@
+ 		goto done;
+ 	}
+ 
+-	peer = isc_nmhandle_peeraddr(handle);
+-	isc_netaddr_fromsockaddr(&netaddr, &peer);
++	REQUIRE(peer != NULL);
++	REQUIRE(region != NULL);
++
++	isc_netaddr_fromsockaddr(&netaddr, peer);
+ 
+ 	/*
+ 	 * If this is from a blackholed address, drop it.
+@@ -537,11 +640,11 @@
+ 			  NULL) == ISC_R_SUCCESS &&
+ 	    match > 0)
+ 	{
+-		if (isc_log_wouldlog(dns_lctx, ISC_LOG_DEBUG(10))) {
++		if (isc_log_wouldlog(dns_lctx, LVL(10))) {
+ 			char netaddrstr[ISC_NETADDR_FORMATSIZE];
+ 			isc_netaddr_format(&netaddr, netaddrstr,
+ 					   sizeof(netaddrstr));
+-			dispentry_log(resp, ISC_LOG_DEBUG(10),
++			dispentry_log(resp, LVL(10),
+ 				      "blackholed packet from %s", netaddrstr);
+ 		}
+ 		goto next;
+@@ -551,18 +654,18 @@
+ 	 * Peek into the buffer to see what we can see.
+ 	 */
+ 	id = resp->id;
+-	isc_buffer_init(&source, region->base, region->length);
+-	isc_buffer_add(&source, region->length);
+-	dres = dns_message_peekheader(&source, &id, &flags);
++	isc_buffer_init(&buffer, region->base, region->length);
++	isc_buffer_add(&buffer, region->length);
++	dres = dns_message_peekheader(&buffer, &id, &flags);
+ 	if (dres != ISC_R_SUCCESS) {
+ 		char netaddrstr[ISC_NETADDR_FORMATSIZE];
+ 		isc_netaddr_format(&netaddr, netaddrstr, sizeof(netaddrstr));
+-		dispentry_log(resp, ISC_LOG_DEBUG(10),
+-			      "got garbage packet from %s", netaddrstr);
++		dispentry_log(resp, LVL(10), "got garbage packet from %s",
++			      netaddrstr);
+ 		goto next;
+ 	}
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(92),
++	dispentry_log(resp, LVL(92),
+ 		      "got valid DNS message header, /QR %c, id %u",
+ 		      ((flags & DNS_MESSAGEFLAG_QR) != 0) ? '1' : '0', id);
+ 
+@@ -576,9 +679,8 @@
+ 	/*
+ 	 * The QID and the address must match the expected ones.
+ 	 */
+-	if (resp->id != id || !isc_sockaddr_equal(&peer, &resp->peer)) {
+-		dispentry_log(resp, ISC_LOG_DEBUG(90),
+-			      "response doesn't match");
++	if (resp->id != id || !isc_sockaddr_equal(peer, &resp->peer)) {
++		dispentry_log(resp, LVL(90), "response doesn't match");
+ 		inc_stats(disp->mgr, dns_resstatscounter_mismatch);
+ 		goto next;
+ 	}
+@@ -593,39 +695,62 @@
+ 	 * This is the wrong response.  Check whether there is still enough
+ 	 * time to wait for the correct one to arrive before the timeout fires.
+ 	 */
+-	now = isc_loop_now(resp->loop);
+-	if (resp->timeout > 0) {
+-		timeout = resp->timeout - dispentry_runtime(resp, &now);
+-		if (timeout <= 0) {
+-			/*
+-			 * The time window for receiving the correct response is
+-			 * already closed, libuv has just not processed the
+-			 * socket timer yet.  Invoke the read callback,
+-			 * indicating a timeout.
+-			 */
+-			eresult = ISC_R_TIMEDOUT;
+-			goto done;
+-		}
++	TIME_NOW(&now);
++	timeout = resp->timeout - dispentry_runtime(resp, &now);
++	if (timeout <= 0) {
++		/*
++		 * The time window for receiving the correct response is
++		 * already closed, libuv has just not processed the socket
++		 * timer yet.  Invoke the read callback, indicating a timeout.
++		 */
++		eresult = ISC_R_TIMEDOUT;
++		goto done;
+ 	}
+ 
+ 	/*
+ 	 * Do not invoke the read callback just yet and instead wait for the
+ 	 * proper response to arrive until the original timeout fires.
+ 	 */
+-	respond = false;
++	response = NULL;
+ 	udp_dispatch_getnext(resp, timeout);
+ 
+ done:
+-	if (respond) {
+-		dispentry_log(resp, ISC_LOG_DEBUG(90),
+-			      "UDP read callback on %p: %s", handle,
+-			      isc_result_totext(eresult));
+-		resp->response(eresult, region, resp->arg);
++	from_udpresphook =
++		(disp->mgr->udpresphook != NULL &&
++		 source == disp->mgr->udpresphook);
++	UNLOCK(&disp->lock);
++
++	if (response != NULL) {
++		if (from_udpresphook && eresult == ISC_R_SUCCESS &&
++		    region != NULL && region->base != NULL &&
++		    dispatch_shadow_probe_enabled())
++		{
++			fprintf(stderr,
++				"SHADOW_PROBE hop=dispatch_udpresphook len=%u sym_bytes=%zu\n",
++				region->length,
++				dispatch_shadow_probe_count_bytes(
++					region->base, region->length));
++		}
++		dispentry_log(resp, LVL(90), "UDP read callback on %p: %s",
++			      source, isc_result_totext(eresult));
++		response(eresult, region, resp->arg);
+ 	}
+ 
+ 	dns_dispentry_detach(&resp); /* DISPENTRY003 */
+ }
+ 
++static void
++udp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
++	 void *arg) {
++	isc_sockaddr_t peer;
++
++	REQUIRE(handle != NULL);
++
++	peer = isc_nmhandle_peeraddr(handle);
++	udp_dispatch_response((dns_dispentry_t *)arg, eresult, region, &peer,
++			      handle);
++}
++
+ static isc_result_t
+ tcp_recv_oldest(dns_dispatch_t *disp, dns_dispentry_t **respp) {
+ 	dns_dispentry_t *resp = NULL;
+@@ -640,19 +765,17 @@
+ 	return ISC_R_NOTFOUND;
+ }
+ 
+-/*
+- * NOTE: Must be RCU read locked!
+- */
+ static isc_result_t
+-tcp_recv_success(dns_dispatch_t *disp, isc_region_t *region,
++tcp_recv_success(dns_dispatch_t *disp, isc_region_t *region, dns_qid_t *qid,
+ 		 isc_sockaddr_t *peer, dns_dispentry_t **respp) {
+ 	isc_buffer_t source;
+ 	dns_messageid_t id;
+ 	unsigned int flags;
++	unsigned int bucket;
+ 	isc_result_t result = ISC_R_SUCCESS;
++	dns_dispentry_t *resp = NULL;
+ 
+-	dispatch_log(disp, ISC_LOG_DEBUG(90),
+-		     "TCP read success, length == %d, addr = %p",
++	dispatch_log(disp, LVL(90), "TCP read success, length == %d, addr = %p",
+ 		     region->length, region->base);
+ 
+ 	/*
+@@ -662,11 +785,11 @@
+ 	isc_buffer_add(&source, region->length);
+ 	result = dns_message_peekheader(&source, &id, &flags);
+ 	if (result != ISC_R_SUCCESS) {
+-		dispatch_log(disp, ISC_LOG_DEBUG(10), "got garbage packet");
++		dispatch_log(disp, LVL(10), "got garbage packet");
+ 		return ISC_R_UNEXPECTED;
+ 	}
+ 
+-	dispatch_log(disp, ISC_LOG_DEBUG(92),
++	dispatch_log(disp, LVL(92),
+ 		     "got valid DNS message header, /QR %c, id %u",
+ 		     ((flags & DNS_MESSAGEFLAG_QR) != 0) ? '1' : '0', id);
+ 
+@@ -675,8 +798,7 @@
+ 	 * reading.
+ 	 */
+ 	if ((flags & DNS_MESSAGEFLAG_QR) == 0) {
+-		dispatch_log(disp, ISC_LOG_DEBUG(10),
+-			     "got DNS query instead of answer");
++		dispatch_log(disp, LVL(10), "got DNS query instead of answer");
+ 		return ISC_R_UNEXPECTED;
+ 	}
+ 
+@@ -684,35 +806,23 @@
+ 	 * We have a valid response; find the associated dispentry object
+ 	 * and call the caller back.
+ 	 */
+-	dns_dispentry_t key = {
+-		.id = id,
+-		.peer = *peer,
+-		.port = isc_sockaddr_getport(&disp->local),
+-	};
+-	struct cds_lfht_iter iter;
+-	cds_lfht_lookup(disp->mgr->qids, qid_hash(&key), qid_match, &key,
+-			&iter);
+-
+-	dns_dispentry_t *resp = cds_lfht_entry(cds_lfht_iter_get_node(&iter),
+-					       dns_dispentry_t, ht_node);
+-
+-	/* Skip responses that are not ours */
+-	if (resp != NULL && resp->disp == disp) {
+-		if (!resp->reading) {
+-			/*
+-			 * We already got a message for this QID and weren't
+-			 * expecting any more.
+-			 */
+-			result = ISC_R_UNEXPECTED;
+-		} else {
++	bucket = dns_hash(qid, peer, id, disp->localport);
++	LOCK(&qid->lock);
++	resp = entry_search(qid, peer, id, disp->localport, bucket);
++	if (resp != NULL) {
++		if (resp->reading) {
+ 			*respp = resp;
++		} else {
++			/* We already got our DNS message. */
++			result = ISC_R_UNEXPECTED;
+ 		}
+ 	} else {
++		/* We are not expecting this DNS message */
+ 		result = ISC_R_NOTFOUND;
+ 	}
+-	dispatch_log(disp, ISC_LOG_DEBUG(90),
+-		     "search for response in hashtable: %s",
+-		     isc_result_totext(result));
++	dispatch_log(disp, LVL(90), "search for response in bucket %d: %s",
++		     bucket, isc_result_totext(result));
++	UNLOCK(&qid->lock);
+ 
+ 	return result;
+ }
+@@ -744,17 +854,23 @@
+ }
+ 
+ static void
++tcp_recv_done(dns_dispentry_t *resp, isc_result_t eresult,
++	      isc_region_t *region) {
++	dispentry_log(resp, LVL(90), "read callback: %s",
++		      isc_result_totext(eresult));
++
++	resp->response(eresult, region, resp->arg);
++	dns_dispentry_detach(&resp); /* DISPENTRY009 */
++}
++
++static void
+ tcp_recv_processall(dns_displist_t *resps, isc_region_t *region) {
+ 	dns_dispentry_t *resp = NULL, *next = NULL;
+ 
+ 	for (resp = ISC_LIST_HEAD(*resps); resp != NULL; resp = next) {
+ 		next = ISC_LIST_NEXT(resp, rlink);
+ 		ISC_LIST_UNLINK(*resps, resp, rlink);
+-
+-		dispentry_log(resp, ISC_LOG_DEBUG(90), "read callback: %s",
+-			      isc_result_totext(resp->result));
+-		resp->response(resp->result, region, resp->arg);
+-		dns_dispentry_detach(&resp); /* DISPENTRY009 */
++		tcp_recv_done(resp, resp->result, region);
+ 	}
+ }
+ 
+@@ -776,25 +892,28 @@
+ 	 void *arg) {
+ 	dns_dispatch_t *disp = (dns_dispatch_t *)arg;
+ 	dns_dispentry_t *resp = NULL;
++	dns_qid_t *qid = NULL;
+ 	char buf[ISC_SOCKADDR_FORMATSIZE];
+ 	isc_sockaddr_t peer;
+ 	dns_displist_t resps = ISC_LIST_INITIALIZER;
+ 	isc_time_t now;
+-	int timeout = 0;
++	int timeout;
+ 
+ 	REQUIRE(VALID_DISPATCH(disp));
+ 
+-	REQUIRE(disp->tid == isc_tid());
++	qid = disp->mgr->qid;
++
++	TIME_NOW(&now);
++
++	LOCK(&disp->lock);
+ 	INSIST(disp->reading);
+ 	disp->reading = false;
+ 
+-	dispatch_log(disp, ISC_LOG_DEBUG(90),
+-		     "TCP read:%s:requests %" PRIuFAST32,
++	dispatch_log(disp, LVL(90), "TCP read:%s:requests %u",
+ 		     isc_result_totext(result), disp->requests);
+ 
+ 	peer = isc_nmhandle_peeraddr(handle);
+ 
+-	rcu_read_lock();
+ 	/*
+ 	 * Phase 1: Process timeout and success.
+ 	 */
+@@ -807,7 +926,7 @@
+ 		break;
+ 	case ISC_R_SUCCESS:
+ 		/* We got an answer */
+-		result = tcp_recv_success(disp, region, &peer, &resp);
++		result = tcp_recv_success(disp, region, qid, &peer, &resp);
+ 		break;
+ 
+ 	default:
+@@ -833,24 +952,17 @@
+ 
+ 	/*
+ 	 * Phase 3: Trigger timeouts.  It's possible that the responses would
+-	 * have been timed out out already, but non-matching TCP reads have
++	 * have been timedout out already, but non-matching TCP reads have
+ 	 * prevented this.
+ 	 */
+-	resp = ISC_LIST_HEAD(disp->active);
+-	if (resp != NULL) {
+-		now = isc_loop_now(resp->loop);
+-	}
+-	while (resp != NULL) {
+-		dns_dispentry_t *next = ISC_LIST_NEXT(resp, alink);
++	dns_dispentry_t *next = NULL;
++	for (resp = ISC_LIST_HEAD(disp->active); resp != NULL; resp = next) {
++		next = ISC_LIST_NEXT(resp, alink);
+ 
+-		if (resp->timeout > 0) {
+-			timeout = resp->timeout - dispentry_runtime(resp, &now);
+-			if (timeout <= 0) {
+-				tcp_recv_add(&resps, resp, ISC_R_TIMEDOUT);
+-			}
++		timeout = resp->timeout - dispentry_runtime(resp, &now);
++		if (timeout <= 0) {
++			tcp_recv_add(&resps, resp, ISC_R_TIMEDOUT);
+ 		}
+-
+-		resp = next;
+ 	}
+ 
+ 	/*
+@@ -867,8 +979,7 @@
+ 	case ISC_R_EOF:
+ 	case ISC_R_CONNECTIONRESET:
+ 		isc_sockaddr_format(&peer, buf, sizeof(buf));
+-		dispatch_log(disp, ISC_LOG_DEBUG(90),
+-			     "shutting down TCP: %s: %s", buf,
++		dispatch_log(disp, LVL(90), "shutting down TCP: %s: %s", buf,
+ 			     isc_result_totext(result));
+ 		tcp_recv_shutdown(disp, &resps, result);
+ 		break;
+@@ -887,17 +998,13 @@
+ 	 */
+ 	resp = ISC_LIST_HEAD(disp->active);
+ 	if (resp != NULL) {
+-		if (resp->timeout > 0) {
+-			timeout = resp->timeout - dispentry_runtime(resp, &now);
+-			INSIST(timeout > 0);
+-		}
+-		tcp_startrecv(disp, resp);
+-		if (timeout > 0) {
+-			isc_nmhandle_settimeout(handle, timeout);
+-		}
++		timeout = resp->timeout - dispentry_runtime(resp, &now);
++		INSIST(timeout > 0);
++		tcp_startrecv(NULL, disp, resp);
++		isc_nmhandle_settimeout(handle, timeout);
+ 	}
+ 
+-	rcu_read_unlock();
++	UNLOCK(&disp->lock);
+ 
+ 	/*
+ 	 * Phase 6: Process all scheduled callbacks.
+@@ -917,7 +1024,7 @@
+ create_default_portset(isc_mem_t *mctx, int family, isc_portset_t **portsetp) {
+ 	in_port_t low, high;
+ 
+-	isc_net_getportrange(family, &low, &high);
++	isc_net_getudpportrange(family, &low, &high);
+ 
+ 	isc_portset_create(mctx, portsetp);
+ 	isc_portset_addrange(*portsetp, low, high);
+@@ -934,11 +1041,11 @@
+ 
+ 	v4ports = NULL;
+ 	if (nv4ports != 0) {
+-		v4ports = isc_mem_cget(mgr->mctx, nv4ports, sizeof(in_port_t));
++		v4ports = isc_mem_get(mgr->mctx, sizeof(in_port_t) * nv4ports);
+ 	}
+ 	v6ports = NULL;
+ 	if (nv6ports != 0) {
+-		v6ports = isc_mem_cget(mgr->mctx, nv6ports, sizeof(in_port_t));
++		v6ports = isc_mem_get(mgr->mctx, sizeof(in_port_t) * nv6ports);
+ 	}
+ 
+ 	do {
+@@ -954,15 +1061,15 @@
+ 	INSIST(i4 == nv4ports && i6 == nv6ports);
+ 
+ 	if (mgr->v4ports != NULL) {
+-		isc_mem_cput(mgr->mctx, mgr->v4ports, mgr->nv4ports,
+-			     sizeof(in_port_t));
++		isc_mem_put(mgr->mctx, mgr->v4ports,
++			    mgr->nv4ports * sizeof(in_port_t));
+ 	}
+ 	mgr->v4ports = v4ports;
+ 	mgr->nv4ports = nv4ports;
+ 
+ 	if (mgr->v6ports != NULL) {
+-		isc_mem_cput(mgr->mctx, mgr->v6ports, mgr->nv6ports,
+-			     sizeof(in_port_t));
++		isc_mem_put(mgr->mctx, mgr->v6ports,
++			    mgr->nv6ports * sizeof(in_port_t));
+ 	}
+ 	mgr->v6ports = v6ports;
+ 	mgr->nv6ports = nv6ports;
+@@ -982,13 +1089,10 @@
+ 	isc_portset_t *v6portset = NULL;
+ 
+ 	REQUIRE(mctx != NULL);
++	UNUSED(loopmgr);
+ 	REQUIRE(mgrp != NULL && *mgrp == NULL);
+-
+ 	mgr = isc_mem_get(mctx, sizeof(dns_dispatchmgr_t));
+-	*mgr = (dns_dispatchmgr_t){
+-		.magic = 0,
+-		.nloops = isc_loopmgr_nloops(loopmgr),
+-	};
++	*mgr = (dns_dispatchmgr_t){ .magic = 0 };
+ 
+ #if DNS_DISPATCH_TRACE
+ 	fprintf(stderr, "dns_dispatchmgr__init:%s:%s:%d:%p->references = 1\n",
+@@ -999,28 +1103,25 @@
+ 	isc_mem_attach(mctx, &mgr->mctx);
+ 	isc_nm_attach(nm, &mgr->nm);
+ 
+-	mgr->tcps = isc_mem_cget(mgr->mctx, mgr->nloops, sizeof(mgr->tcps[0]));
+-	for (size_t i = 0; i < mgr->nloops; i++) {
+-		mgr->tcps[i] = cds_lfht_new(
+-			2, 2, 0, CDS_LFHT_AUTO_RESIZE | CDS_LFHT_ACCOUNTING,
+-			NULL);
+-	}
++	isc_mutex_init(&mgr->lock);
+ 
+-	create_default_portset(mgr->mctx, AF_INET, &v4portset);
+-	create_default_portset(mgr->mctx, AF_INET6, &v6portset);
++	ISC_LIST_INIT(mgr->list);
+ 
+-	setavailports(mgr, v4portset, v6portset);
++	create_default_portset(mctx, AF_INET, &v4portset);
++	create_default_portset(mctx, AF_INET6, &v6portset);
+ 
+-	isc_portset_destroy(mgr->mctx, &v4portset);
+-	isc_portset_destroy(mgr->mctx, &v6portset);
++	setavailports(mgr, v4portset, v6portset);
+ 
+-	mgr->qids = cds_lfht_new(QIDS_INIT_SIZE, QIDS_MIN_SIZE, 0,
+-				 CDS_LFHT_AUTO_RESIZE | CDS_LFHT_ACCOUNTING,
+-				 NULL);
++	isc_portset_destroy(mctx, &v4portset);
++	isc_portset_destroy(mctx, &v6portset);
+ 
++	qid_allocate(mgr, &mgr->qid);
+ 	mgr->magic = DNS_DISPATCHMGR_MAGIC;
+ 
+ 	*mgrp = mgr;
++	if (named_resolver_afl_symcc_orchestrator_dispatchmgr_ready != NULL) {
++		named_resolver_afl_symcc_orchestrator_dispatchmgr_ready(mgr);
++	}
+ 	return ISC_R_SUCCESS;
+ }
+ 
+@@ -1059,13 +1160,9 @@
+ 	isc_refcount_destroy(&mgr->references);
+ 
+ 	mgr->magic = 0;
++	isc_mutex_destroy(&mgr->lock);
+ 
+-	RUNTIME_CHECK(!cds_lfht_destroy(mgr->qids, NULL));
+-
+-	for (size_t i = 0; i < mgr->nloops; i++) {
+-		RUNTIME_CHECK(!cds_lfht_destroy(mgr->tcps[i], NULL));
+-	}
+-	isc_mem_cput(mgr->mctx, mgr->tcps, mgr->nloops, sizeof(mgr->tcps[0]));
++	qid_destroy(mgr->mctx, &mgr->qid);
+ 
+ 	if (mgr->blackhole != NULL) {
+ 		dns_acl_detach(&mgr->blackhole);
+@@ -1076,12 +1173,12 @@
+ 	}
+ 
+ 	if (mgr->v4ports != NULL) {
+-		isc_mem_cput(mgr->mctx, mgr->v4ports, mgr->nv4ports,
+-			     sizeof(in_port_t));
++		isc_mem_put(mgr->mctx, mgr->v4ports,
++			    mgr->nv4ports * sizeof(in_port_t));
+ 	}
+ 	if (mgr->v6ports != NULL) {
+-		isc_mem_cput(mgr->mctx, mgr->v6ports, mgr->nv6ports,
+-			     sizeof(in_port_t));
++		isc_mem_put(mgr->mctx, mgr->v6ports,
++			    mgr->nv6ports * sizeof(in_port_t));
+ 	}
+ 
+ 	isc_nm_detach(&mgr->nm);
+@@ -1092,16 +1189,65 @@
+ void
+ dns_dispatchmgr_setstats(dns_dispatchmgr_t *mgr, isc_stats_t *stats) {
+ 	REQUIRE(VALID_DISPATCHMGR(mgr));
++	REQUIRE(ISC_LIST_EMPTY(mgr->list));
+ 	REQUIRE(mgr->stats == NULL);
+ 
+ 	isc_stats_attach(stats, &mgr->stats);
+ }
+ 
++void
++dns_dispatchmgr_setudpresphook(dns_dispatchmgr_t *mgr,
++			       dns_dispatch_udpresphook_t hook, void *hookarg) {
++	REQUIRE(VALID_DISPATCHMGR(mgr));
++
++	mgr->udpresphook = hook;
++	mgr->udpresphookarg = hookarg;
++}
++
++static void
++qid_allocate(dns_dispatchmgr_t *mgr, dns_qid_t **qidp) {
++	dns_qid_t *qid = NULL;
++	unsigned int i;
++
++	REQUIRE(qidp != NULL && *qidp == NULL);
++
++	qid = isc_mem_get(mgr->mctx, sizeof(*qid));
++	*qid = (dns_qid_t){ .qid_nbuckets = DNS_QID_BUCKETS,
++			    .qid_increment = DNS_QID_INCREMENT };
++
++	qid->qid_table = isc_mem_get(mgr->mctx,
++				     DNS_QID_BUCKETS * sizeof(dns_displist_t));
++	for (i = 0; i < qid->qid_nbuckets; i++) {
++		ISC_LIST_INIT(qid->qid_table[i]);
++	}
++
++	isc_mutex_init(&qid->lock);
++	qid->magic = QID_MAGIC;
++	*qidp = qid;
++}
++
++static void
++qid_destroy(isc_mem_t *mctx, dns_qid_t **qidp) {
++	dns_qid_t *qid = NULL;
++
++	REQUIRE(qidp != NULL);
++	qid = *qidp;
++	*qidp = NULL;
++
++	REQUIRE(VALID_QID(qid));
++
++	qid->magic = 0;
++	isc_mem_put(mctx, qid->qid_table,
++		    qid->qid_nbuckets * sizeof(dns_displist_t));
++	isc_mutex_destroy(&qid->lock);
++	isc_mem_put(mctx, qid, sizeof(*qid));
++}
++
+ /*
+  * Allocate and set important limits.
+  */
+ static void
+-dispatch_allocate(dns_dispatchmgr_t *mgr, isc_socktype_t type, uint32_t tid,
++dispatch_allocate(dns_dispatchmgr_t *mgr, isc_socktype_t type,
+ 		  dns_dispatch_t **dispp) {
+ 	dns_dispatch_t *disp = NULL;
+ 
+@@ -1116,78 +1262,41 @@
+ 	disp = isc_mem_get(mgr->mctx, sizeof(*disp));
+ 	*disp = (dns_dispatch_t){
+ 		.socktype = type,
++		.link = ISC_LINK_INITIALIZER,
+ 		.active = ISC_LIST_INITIALIZER,
+ 		.pending = ISC_LIST_INITIALIZER,
+-		.tid = tid,
++		.tid = isc_nm_tid(),
+ 		.magic = DISPATCH_MAGIC,
+ 	};
+ 
+-	isc_mem_attach(mgr->mctx, &disp->mctx);
+-
+ 	dns_dispatchmgr_attach(mgr, &disp->mgr);
+ #if DNS_DISPATCH_TRACE
+ 	fprintf(stderr, "dns_dispatch__init:%s:%s:%d:%p->references = 1\n",
+ 		__func__, __FILE__, __LINE__, disp);
+ #endif
+ 	isc_refcount_init(&disp->references, 1); /* DISPATCH000 */
++	isc_mutex_init(&disp->lock);
+ 
+ 	*dispp = disp;
+ }
+ 
+-struct dispatch_key {
+-	const isc_sockaddr_t *local;
+-	const isc_sockaddr_t *peer;
+-	const dns_transport_t *transport;
+-};
+-
+-static uint32_t
+-dispatch_hash(struct dispatch_key *key) {
+-	uint32_t hashval = isc_sockaddr_hash(key->peer, false);
+-	if (key->local) {
+-		hashval ^= isc_sockaddr_hash(key->local, true);
+-	}
+-
+-	return hashval;
+-}
+-
+-static int
+-dispatch_match(struct cds_lfht_node *node, const void *key0) {
+-	dns_dispatch_t *disp = caa_container_of(node, dns_dispatch_t, ht_node);
+-	const struct dispatch_key *key = key0;
+-	isc_sockaddr_t local;
+-	isc_sockaddr_t peer;
+-
+-	if (disp->handle != NULL) {
+-		local = isc_nmhandle_localaddr(disp->handle);
+-		peer = isc_nmhandle_peeraddr(disp->handle);
+-	} else {
+-		local = disp->local;
+-		peer = disp->peer;
+-	}
+-
+-	return isc_sockaddr_equal(&peer, key->peer) &&
+-	       disp->transport == key->transport &&
+-	       (key->local == NULL || isc_sockaddr_equal(&local, key->local));
+-}
+-
+ isc_result_t
+ dns_dispatch_createtcp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
+ 		       const isc_sockaddr_t *destaddr,
+ 		       dns_transport_t *transport, dns_dispatchopt_t options,
+ 		       dns_dispatch_t **dispp) {
+ 	dns_dispatch_t *disp = NULL;
+-	uint32_t tid = isc_tid();
+ 
+ 	REQUIRE(VALID_DISPATCHMGR(mgr));
+ 	REQUIRE(destaddr != NULL);
++	UNUSED(transport);
++	UNUSED(options);
++
++	LOCK(&mgr->lock);
+ 
+-	dispatch_allocate(mgr, isc_socktype_tcp, tid, &disp);
++	dispatch_allocate(mgr, isc_socktype_tcp, &disp);
+ 
+-	disp->options = options;
+ 	disp->peer = *destaddr;
+-	if (transport != NULL) {
+-		dns_transport_attach(transport, &disp->transport);
+-	}
+ 
+ 	if (localaddr != NULL) {
+ 		disp->local = *localaddr;
+@@ -1201,18 +1310,10 @@
+ 	/*
+ 	 * Append it to the dispatcher list.
+ 	 */
+-	struct dispatch_key key = {
+-		.local = &disp->local,
+-		.peer = &disp->peer,
+-		.transport = transport,
+-	};
+ 
+-	if ((disp->options & DNS_DISPATCHOPT_UNSHARED) == 0) {
+-		rcu_read_lock();
+-		cds_lfht_add(mgr->tcps[tid], dispatch_hash(&key),
+-			     &disp->ht_node);
+-		rcu_read_unlock();
+-	}
++	/* FIXME: There should be a lookup hashtable here */
++	ISC_LIST_APPEND(mgr->list, disp, link);
++	UNLOCK(&mgr->lock);
+ 
+ 	if (isc_log_wouldlog(dns_lctx, 90)) {
+ 		char addrbuf[ISC_SOCKADDR_FORMATSIZE];
+@@ -1220,7 +1321,7 @@
+ 		isc_sockaddr_format(&disp->local, addrbuf,
+ 				    ISC_SOCKADDR_FORMATSIZE);
+ 
+-		mgr_log(mgr, ISC_LOG_DEBUG(90),
++		mgr_log(mgr, LVL(90),
+ 			"dns_dispatch_createtcp: created TCP dispatch %p for "
+ 			"%s",
+ 			disp, addrbuf);
+@@ -1237,26 +1338,49 @@
+ 	dns_dispatch_t *disp_connected = NULL;
+ 	dns_dispatch_t *disp_fallback = NULL;
+ 	isc_result_t result = ISC_R_NOTFOUND;
+-	uint32_t tid = isc_tid();
+ 
+ 	REQUIRE(VALID_DISPATCHMGR(mgr));
+ 	REQUIRE(destaddr != NULL);
+ 	REQUIRE(dispp != NULL && *dispp == NULL);
++	UNUSED(transport);
+ 
+-	struct dispatch_key key = {
+-		.local = localaddr,
+-		.peer = destaddr,
+-		.transport = transport,
+-	};
++	LOCK(&mgr->lock);
+ 
+-	rcu_read_lock();
+-	struct cds_lfht_iter iter;
+-	dns_dispatch_t *disp = NULL;
+-	cds_lfht_for_each_entry_duplicate(mgr->tcps[tid], dispatch_hash(&key),
+-					  dispatch_match, &key, &iter, disp,
+-					  ht_node) {
+-		INSIST(disp->tid == isc_tid());
+-		INSIST(disp->socktype == isc_socktype_tcp);
++	for (dns_dispatch_t *disp = ISC_LIST_HEAD(mgr->list); disp != NULL;
++	     disp = ISC_LIST_NEXT(disp, link))
++	{
++		isc_sockaddr_t sockname;
++		isc_sockaddr_t peeraddr;
++
++		LOCK(&disp->lock);
++
++		if (disp->tid != isc_nm_tid()) {
++			UNLOCK(&disp->lock);
++			continue;
++		}
++
++		if (disp->handle != NULL) {
++			sockname = isc_nmhandle_localaddr(disp->handle);
++			peeraddr = isc_nmhandle_peeraddr(disp->handle);
++		} else {
++			sockname = disp->local;
++			peeraddr = disp->peer;
++		}
++
++		/*
++		 * The conditions match:
++		 * 1. socktype is TCP
++		 * 2. destination address is same
++		 * 3. local address is either NULL or same
++		 */
++		if (disp->socktype != isc_socktype_tcp ||
++		    !isc_sockaddr_equal(destaddr, &peeraddr) ||
++		    (localaddr != NULL &&
++		     !isc_sockaddr_eqaddr(localaddr, &sockname)))
++		{
++			UNLOCK(&disp->lock);
++			continue;
++		}
+ 
+ 		switch (disp->state) {
+ 		case DNS_DISPATCHSTATE_NONE:
+@@ -1287,11 +1411,12 @@
+ 			UNREACHABLE();
+ 		}
+ 
++		UNLOCK(&disp->lock);
++
+ 		if (disp_connected != NULL) {
+ 			break;
+ 		}
+ 	}
+-	rcu_read_unlock();
+ 
+ 	if (disp_connected != NULL) {
+ 		/* We found connected dispatch */
+@@ -1311,6 +1436,8 @@
+ 		result = ISC_R_SUCCESS;
+ 	}
+ 
++	UNLOCK(&mgr->lock);
++
+ 	return result;
+ }
+ 
+@@ -1324,17 +1451,19 @@
+ 	REQUIRE(localaddr != NULL);
+ 	REQUIRE(dispp != NULL && *dispp == NULL);
+ 
+-	result = dispatch_createudp(mgr, localaddr, isc_tid(), &disp);
++	LOCK(&mgr->lock);
++	result = dispatch_createudp(mgr, localaddr, &disp);
+ 	if (result == ISC_R_SUCCESS) {
+ 		*dispp = disp;
+ 	}
++	UNLOCK(&mgr->lock);
+ 
+ 	return result;
+ }
+ 
+ static isc_result_t
+ dispatch_createudp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
+-		   uint32_t tid, dns_dispatch_t **dispp) {
++		   dns_dispatch_t **dispp) {
+ 	isc_result_t result = ISC_R_SUCCESS;
+ 	dns_dispatch_t *disp = NULL;
+ 	isc_sockaddr_t sa_any;
+@@ -1350,14 +1479,14 @@
+ 		}
+ 	}
+ 
+-	dispatch_allocate(mgr, isc_socktype_udp, tid, &disp);
++	dispatch_allocate(mgr, isc_socktype_udp, &disp);
+ 
+ 	if (isc_log_wouldlog(dns_lctx, 90)) {
+ 		char addrbuf[ISC_SOCKADDR_FORMATSIZE];
+ 
+ 		isc_sockaddr_format(localaddr, addrbuf,
+ 				    ISC_SOCKADDR_FORMATSIZE);
+-		mgr_log(mgr, ISC_LOG_DEBUG(90),
++		mgr_log(mgr, LVL(90),
+ 			"dispatch_createudp: created UDP dispatch %p for %s",
+ 			disp, addrbuf);
+ 	}
+@@ -1377,44 +1506,41 @@
+ }
+ 
+ static void
+-dispatch_destroy_rcu(struct rcu_head *rcu_head) {
+-	dns_dispatch_t *disp = caa_container_of(rcu_head, dns_dispatch_t,
+-						rcu_head);
+-
+-	isc_mem_putanddetach(&disp->mctx, disp, sizeof(*disp));
+-}
+-
+-static void
+ dispatch_destroy(dns_dispatch_t *disp) {
+ 	dns_dispatchmgr_t *mgr = disp->mgr;
+-	uint32_t tid = isc_tid();
+ 
++	isc_refcount_destroy(&disp->references);
+ 	disp->magic = 0;
+ 
+-	if (disp->socktype == isc_socktype_tcp &&
+-	    (disp->options & DNS_DISPATCHOPT_UNSHARED) == 0)
+-	{
+-		(void)cds_lfht_del(mgr->tcps[tid], &disp->ht_node);
++	LOCK(&mgr->lock);
++	if (ISC_LINK_LINKED(disp, link)) {
++		ISC_LIST_UNLINK(disp->mgr->list, disp, link);
+ 	}
++	UNLOCK(&mgr->lock);
+ 
+ 	INSIST(disp->requests == 0);
+ 	INSIST(ISC_LIST_EMPTY(disp->pending));
+ 	INSIST(ISC_LIST_EMPTY(disp->active));
+ 
+-	dispatch_log(disp, ISC_LOG_DEBUG(90), "destroying dispatch %p", disp);
++	INSIST(!ISC_LINK_LINKED(disp, link));
++
++	dispatch_log(disp, LVL(90), "destroying dispatch %p", disp);
+ 
+ 	if (disp->handle) {
+-		dispatch_log(disp, ISC_LOG_DEBUG(90),
+-			     "detaching TCP handle %p from %p", disp->handle,
+-			     &disp->handle);
++		dispatch_log(disp, LVL(90), "detaching TCP handle %p from %p",
++			     disp->handle, &disp->handle);
+ 		isc_nmhandle_detach(&disp->handle);
+ 	}
+-	if (disp->transport != NULL) {
+-		dns_transport_detach(&disp->transport);
+-	}
+-	dns_dispatchmgr_detach(&disp->mgr);
+ 
+-	call_rcu(&disp->rcu_head, dispatch_destroy_rcu);
++	isc_mutex_destroy(&disp->lock);
++
++	isc_mem_put(mgr->mctx, disp, sizeof(*disp));
++
++	/*
++	 * Because dispatch uses mgr->mctx, we must detach after freeing
++	 * dispatch, not before.
++	 */
++	dns_dispatchmgr_detach(&mgr);
+ }
+ 
+ #if DNS_DISPATCH_TRACE
+@@ -1430,6 +1556,14 @@
+ 		 isc_tlsctx_cache_t *tlsctx_cache, dispatch_cb_t connected,
+ 		 dispatch_cb_t sent, dispatch_cb_t response, void *arg,
+ 		 dns_messageid_t *idp, dns_dispentry_t **respp) {
++	dns_dispentry_t *resp = NULL;
++	dns_qid_t *qid = NULL;
++	in_port_t localport;
++	dns_messageid_t id;
++	unsigned int bucket;
++	bool ok = false;
++	int i = 0;
++
+ 	REQUIRE(VALID_DISPATCH(disp));
+ 	REQUIRE(dest != NULL);
+ 	REQUIRE(respp != NULL && *respp == NULL);
+@@ -1439,25 +1573,31 @@
+ 	REQUIRE(connected != NULL);
+ 	REQUIRE(response != NULL);
+ 	REQUIRE(sent != NULL);
+-	REQUIRE(loop != NULL);
+-	REQUIRE(disp->tid == isc_tid());
+-	REQUIRE(disp->transport == transport);
++	UNUSED(loop);
++	UNUSED(transport);
++	UNUSED(tlsctx_cache);
++
++	LOCK(&disp->lock);
+ 
+ 	if (disp->state == DNS_DISPATCHSTATE_CANCELED) {
++		UNLOCK(&disp->lock);
+ 		return ISC_R_CANCELED;
+ 	}
+ 
+-	in_port_t localport = isc_sockaddr_getport(&disp->local);
+-	dns_dispentry_t *resp = isc_mem_get(disp->mctx, sizeof(*resp));
++	qid = disp->mgr->qid;
++
++	localport = isc_sockaddr_getport(&disp->local);
++
++	resp = isc_mem_get(disp->mgr->mctx, sizeof(*resp));
+ 	*resp = (dns_dispentry_t){
+-		.timeout = timeout,
+ 		.port = localport,
++		.timeout = timeout,
+ 		.peer = *dest,
+-		.loop = loop,
+ 		.connected = connected,
+ 		.sent = sent,
+ 		.response = response,
+ 		.arg = arg,
++		.link = ISC_LINK_INITIALIZER,
+ 		.alink = ISC_LINK_INITIALIZER,
+ 		.plink = ISC_LINK_INITIALIZER,
+ 		.rlink = ISC_LINK_INITIALIZER,
+@@ -1474,57 +1614,55 @@
+ 		isc_result_t result = setup_socket(disp, resp, dest,
+ 						   &localport);
+ 		if (result != ISC_R_SUCCESS) {
+-			isc_mem_put(disp->mctx, resp, sizeof(*resp));
++			isc_mem_put(disp->mgr->mctx, resp, sizeof(*resp));
++			UNLOCK(&disp->lock);
+ 			inc_stats(disp->mgr, dns_resstatscounter_dispsockfail);
+ 			return result;
+ 		}
+ 	}
+ 
+-	isc_result_t result = ISC_R_NOMORE;
+-	size_t i = 0;
+-	rcu_read_lock();
++	/*
++	 * Try somewhat hard to find a unique ID. Start with
++	 * a random number unless DNS_DISPATCHOPT_FIXEDID is set,
++	 * in which case we start with the ID passed in via *idp.
++	 */
++	if ((options & DNS_DISPATCHOPT_FIXEDID) != 0) {
++		id = *idp;
++	} else if (resolver_afl_symcc_deterministic()) {
++		id = (dns_messageid_t)(0x1000U +
++				       (resolver_afl_symcc_fetch_seq() & 0x0fffU));
++	} else {
++		id = (dns_messageid_t)isc_random16();
++	}
++
++	LOCK(&qid->lock);
+ 	do {
+-		/*
+-		 * Try somewhat hard to find a unique ID. Start with
+-		 * a random number unless DNS_DISPATCHOPT_FIXEDID is set,
+-		 * in which case we start with the ID passed in via *idp.
+-		 */
+-		resp->id = ((options & DNS_DISPATCHOPT_FIXEDID) != 0)
+-				   ? *idp
+-				   : (dns_messageid_t)isc_random16();
+-
+-		struct cds_lfht_node *node =
+-			cds_lfht_add_unique(disp->mgr->qids, qid_hash(resp),
+-					    qid_match, resp, &resp->ht_node);
+-
+-		if (node != &resp->ht_node) {
+-			if ((options & DNS_DISPATCHOPT_FIXEDID) != 0) {
+-				/*
+-				 * When using fixed ID, we either must
+-				 * use it or fail
+-				 */
+-				goto fail;
+-			}
+-		} else {
+-			result = ISC_R_SUCCESS;
++		dns_dispentry_t *entry = NULL;
++		bucket = dns_hash(qid, dest, id, localport);
++		entry = entry_search(qid, dest, id, localport, bucket);
++		if (entry == NULL) {
++			ok = true;
+ 			break;
+ 		}
+-	} while (i++ < QID_MAX_TRIES);
+-fail:
+-	if (result != ISC_R_SUCCESS) {
+-		isc_mem_put(disp->mctx, resp, sizeof(*resp));
+-		rcu_read_unlock();
+-		return result;
+-	}
+-
+-	isc_mem_attach(disp->mctx, &resp->mctx);
+-
+-	if (transport != NULL) {
+-		dns_transport_attach(transport, &resp->transport);
+-	}
+-
+-	if (tlsctx_cache != NULL) {
+-		isc_tlsctx_cache_attach(tlsctx_cache, &resp->tlsctx_cache);
++		if ((options & DNS_DISPATCHOPT_FIXEDID) != 0) {
++			/* When using fixed ID, we either must use it or fail */
++			break;
++		}
++		id += qid->qid_increment;
++		id &= 0x0000ffff;
++	} while (i++ < 64);
++
++	if (ok) {
++		resp->id = id;
++		resp->bucket = bucket;
++		ISC_LIST_APPEND(qid->qid_table[bucket], resp, link);
++	}
++	UNLOCK(&qid->lock);
++
++	if (!ok) {
++		isc_mem_put(disp->mgr->mctx, resp, sizeof(*resp));
++		UNLOCK(&disp->lock);
++		return ISC_R_NOMORE;
+ 	}
+ 
+ 	dns_dispatch_attach(disp, &resp->disp); /* DISPATCH001 */
+@@ -1535,9 +1673,9 @@
+ 				     ? dns_resstatscounter_disprequdp
+ 				     : dns_resstatscounter_dispreqtcp);
+ 
+-	rcu_read_unlock();
++	UNLOCK(&disp->lock);
+ 
+-	*idp = resp->id;
++	*idp = id;
+ 	*respp = resp;
+ 
+ 	return ISC_R_SUCCESS;
+@@ -1545,24 +1683,24 @@
+ 
+ isc_result_t
+ dns_dispatch_getnext(dns_dispentry_t *resp) {
++	isc_time_t now;
++
+ 	REQUIRE(VALID_RESPONSE(resp));
+ 	REQUIRE(VALID_DISPATCH(resp->disp));
+ 
+ 	dns_dispatch_t *disp = resp->disp;
+ 	isc_result_t result = ISC_R_SUCCESS;
+-	int32_t timeout = 0;
++	int32_t timeout = -1;
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "getnext for QID %d", resp->id);
++	dispentry_log(resp, LVL(90), "getnext for QID %d", resp->id);
+ 
+-	if (resp->timeout > 0) {
+-		isc_time_t now = isc_loop_now(resp->loop);
+-		timeout = resp->timeout - dispentry_runtime(resp, &now);
+-		if (timeout <= 0) {
+-			return ISC_R_TIMEDOUT;
+-		}
++	TIME_NOW(&now);
++	timeout = resp->timeout - dispentry_runtime(resp, &now);
++	if (timeout <= 0) {
++		return ISC_R_TIMEDOUT;
+ 	}
+ 
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	switch (disp->socktype) {
+ 	case isc_socktype_udp:
+ 		udp_dispatch_getnext(resp, timeout);
+@@ -1573,13 +1711,11 @@
+ 	default:
+ 		UNREACHABLE();
+ 	}
++	UNLOCK(&disp->lock);
+ 
+ 	return result;
+ }
+ 
+-/*
+- * NOTE: Must be RCU read locked!
+- */
+ static void
+ udp_dispentry_cancel(dns_dispentry_t *resp, isc_result_t result) {
+ 	REQUIRE(VALID_RESPONSE(resp));
+@@ -1587,12 +1723,14 @@
+ 	REQUIRE(VALID_DISPATCHMGR(resp->disp->mgr));
+ 
+ 	dns_dispatch_t *disp = resp->disp;
+-	bool respond = false;
++	dns_dispatchmgr_t *mgr = disp->mgr;
++	dns_qid_t *qid = mgr->qid;
++	dispatch_cb_t response = NULL;
+ 
+-	REQUIRE(disp->tid == isc_tid());
+-	dispentry_log(resp, ISC_LOG_DEBUG(90),
++	LOCK(&disp->lock);
++	dispentry_log(resp, LVL(90),
+ 		      "canceling response: %s, %s/%s (%s/%s), "
+-		      "requests %" PRIuFAST32,
++		      "requests %u",
+ 		      isc_result_totext(result), state2str(resp->state),
+ 		      resp->reading ? "reading" : "not reading",
+ 		      state2str(disp->state),
+@@ -1612,9 +1750,11 @@
+ 
+ 	case DNS_DISPATCHSTATE_CONNECTED:
+ 		if (resp->reading) {
+-			respond = true;
+-			dispentry_log(resp, ISC_LOG_DEBUG(90),
+-				      "canceling read on %p", resp->handle);
++			dns_dispentry_ref(resp); /* DISPENTRY003 */
++			response = resp->response;
++
++			dispentry_log(resp, LVL(90), "canceling read on %p",
++				      resp->handle);
+ 			isc_nm_cancelread(resp->handle);
+ 		}
+ 		break;
+@@ -1628,21 +1768,22 @@
+ 
+ 	dec_stats(disp->mgr, dns_resstatscounter_disprequdp);
+ 
+-	(void)cds_lfht_del(disp->mgr->qids, &resp->ht_node);
+-
++	LOCK(&qid->lock);
++	ISC_LIST_UNLINK(qid->qid_table[resp->bucket], resp, link);
++	UNLOCK(&qid->lock);
+ 	resp->state = DNS_DISPATCHSTATE_CANCELED;
+ 
+ unlock:
+-	if (respond) {
+-		dispentry_log(resp, ISC_LOG_DEBUG(90), "read callback: %s",
++	UNLOCK(&disp->lock);
++
++	if (response) {
++		dispentry_log(resp, LVL(90), "read callback: %s",
+ 			      isc_result_totext(result));
+-		resp->response(result, NULL, resp->arg);
++		response(result, NULL, resp->arg);
++		dns_dispentry_detach(&resp); /* DISPENTRY003 */
+ 	}
+ }
+ 
+-/*
+- * NOTE: Must be RCU read locked!
+- */
+ static void
+ tcp_dispentry_cancel(dns_dispentry_t *resp, isc_result_t result) {
+ 	REQUIRE(VALID_RESPONSE(resp));
+@@ -1650,12 +1791,14 @@
+ 	REQUIRE(VALID_DISPATCHMGR(resp->disp->mgr));
+ 
+ 	dns_dispatch_t *disp = resp->disp;
++	dns_dispatchmgr_t *mgr = disp->mgr;
++	dns_qid_t *qid = mgr->qid;
+ 	dns_displist_t resps = ISC_LIST_INITIALIZER;
+ 
+-	REQUIRE(disp->tid == isc_tid());
+-	dispentry_log(resp, ISC_LOG_DEBUG(90),
++	LOCK(&disp->lock);
++	dispentry_log(resp, LVL(90),
+ 		      "canceling response: %s, %s/%s (%s/%s), "
+-		      "requests %" PRIuFAST32,
++		      "requests %u",
+ 		      isc_result_totext(result), state2str(resp->state),
+ 		      resp->reading ? "reading" : "not reading",
+ 		      state2str(disp->state),
+@@ -1700,14 +1843,14 @@
+ 			isc_nmhandle_settimeout(disp->handle, 1000);
+ 
+ 			if (!disp->reading) {
+-				dispentry_log(resp, ISC_LOG_DEBUG(90),
++				dispentry_log(resp, LVL(90),
+ 					      "final 1 second timeout on %p",
+ 					      disp->handle);
+-				tcp_startrecv(disp, NULL);
++				tcp_startrecv(NULL, disp, NULL);
+ 			}
+ #else
+ 			if (disp->reading) {
+-				dispentry_log(resp, ISC_LOG_DEBUG(90),
++				dispentry_log(resp, LVL(90),
+ 					      "canceling read on %p",
+ 					      disp->handle);
+ 				isc_nm_cancelread(disp->handle);
+@@ -1725,11 +1868,13 @@
+ 
+ 	dec_stats(disp->mgr, dns_resstatscounter_dispreqtcp);
+ 
+-	(void)cds_lfht_del(disp->mgr->qids, &resp->ht_node);
+-
++	LOCK(&qid->lock);
++	ISC_LIST_UNLINK(qid->qid_table[resp->bucket], resp, link);
++	UNLOCK(&qid->lock);
+ 	resp->state = DNS_DISPATCHSTATE_CANCELED;
+ 
+ unlock:
++	UNLOCK(&disp->lock);
+ 
+ 	/*
+ 	 * NOTE: Calling the response callback directly from here should be done
+@@ -1749,7 +1894,6 @@
+ 
+ 	dns_dispatch_t *disp = resp->disp;
+ 
+-	rcu_read_lock();
+ 	switch (disp->socktype) {
+ 	case isc_socktype_udp:
+ 		udp_dispentry_cancel(resp, result);
+@@ -1760,7 +1904,6 @@
+ 	default:
+ 		UNREACHABLE();
+ 	}
+-	rcu_read_unlock();
+ }
+ 
+ void
+@@ -1778,27 +1921,30 @@
+ udp_startrecv(isc_nmhandle_t *handle, dns_dispentry_t *resp) {
+ 	REQUIRE(VALID_RESPONSE(resp));
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "attaching handle %p to %p",
+-		      handle, &resp->handle);
++	dispentry_log(resp, LVL(90), "attaching handle %p to %p", handle,
++		      &resp->handle);
+ 	isc_nmhandle_attach(handle, &resp->handle);
+ 	dns_dispentry_ref(resp); /* DISPENTRY003 */
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "reading");
++	dispentry_log(resp, LVL(90), "reading");
+ 	isc_nm_read(resp->handle, udp_recv, resp);
+ 	resp->reading = true;
+ }
+ 
+ static void
+-tcp_startrecv(dns_dispatch_t *disp, dns_dispentry_t *resp) {
++tcp_startrecv(isc_nmhandle_t *handle, dns_dispatch_t *disp,
++	      dns_dispentry_t *resp) {
+ 	REQUIRE(VALID_DISPATCH(disp));
+ 	REQUIRE(disp->socktype == isc_socktype_tcp);
+ 
++	if (handle != NULL) {
++		isc_nmhandle_attach(handle, &disp->handle);
++	}
+ 	dns_dispatch_ref(disp); /* DISPATCH002 */
+ 	if (resp != NULL) {
+-		dispentry_log(resp, ISC_LOG_DEBUG(90), "reading from %p",
+-			      disp->handle);
++		dispentry_log(resp, LVL(90), "reading from %p", disp->handle);
+ 		INSIST(!isc_time_isepoch(&resp->start));
+ 	} else {
+-		dispatch_log(disp, ISC_LOG_DEBUG(90),
++		dispatch_log(disp, LVL(90),
+ 			     "TCP reading without response from %p",
+ 			     disp->handle);
+ 	}
+@@ -1807,16 +1953,6 @@
+ }
+ 
+ static void
+-resp_connected(void *arg) {
+-	dns_dispentry_t *resp = arg;
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "connect callback: %s",
+-		      isc_result_totext(resp->result));
+-
+-	resp->connected(resp->result, NULL, resp->arg);
+-	dns_dispentry_detach(&resp); /* DISPENTRY005 */
+-}
+-
+-static void
+ tcp_connected(isc_nmhandle_t *handle, isc_result_t eresult, void *arg) {
+ 	dns_dispatch_t *disp = (dns_dispatch_t *)arg;
+ 	dns_dispentry_t *resp = NULL;
+@@ -1841,12 +1977,11 @@
+ 					    ISC_SOCKADDR_FORMATSIZE);
+ 		}
+ 
+-		dispatch_log(disp, ISC_LOG_DEBUG(90),
+-			     "connected from %s to %s: %s", localbuf, peerbuf,
+-			     isc_result_totext(eresult));
++		dispatch_log(disp, LVL(90), "connected from %s to %s: %s",
++			     localbuf, peerbuf, isc_result_totext(eresult));
+ 	}
+ 
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	INSIST(disp->state == DNS_DISPATCHSTATE_CONNECTING);
+ 
+ 	/*
+@@ -1865,7 +2000,7 @@
+ 			resp->state = DNS_DISPATCHSTATE_CONNECTED;
+ 			ISC_LIST_APPEND(disp->active, resp, alink);
+ 			resp->reading = true;
+-			dispentry_log(resp, ISC_LOG_DEBUG(90), "start reading");
++			dispentry_log(resp, LVL(90), "start reading");
+ 		} else {
+ 			resp->state = DNS_DISPATCHSTATE_NONE;
+ 		}
+@@ -1876,17 +2011,21 @@
+ 		disp->state = DNS_DISPATCHSTATE_CANCELED;
+ 	} else if (eresult == ISC_R_SUCCESS) {
+ 		disp->state = DNS_DISPATCHSTATE_CONNECTED;
+-		isc_nmhandle_attach(handle, &disp->handle);
+-		tcp_startrecv(disp, resp);
++		tcp_startrecv(handle, disp, resp);
+ 	} else {
+ 		disp->state = DNS_DISPATCHSTATE_NONE;
+ 	}
+ 
++	UNLOCK(&disp->lock);
++
+ 	for (resp = ISC_LIST_HEAD(resps); resp != NULL; resp = next) {
+ 		next = ISC_LIST_NEXT(resp, rlink);
+ 		ISC_LIST_UNLINK(resps, resp, rlink);
+ 
+-		resp_connected(resp);
++		dispentry_log(resp, LVL(90), "connect callback: %s",
++			      isc_result_totext(resp->result));
++		resp->connected(resp->result, NULL, resp->arg);
++		dns_dispentry_detach(&resp); /* DISPENTRY005 */
+ 	}
+ 
+ 	dns_dispatch_detach(&disp); /* DISPATCH003 */
+@@ -1897,10 +2036,11 @@
+ 	dns_dispentry_t *resp = (dns_dispentry_t *)arg;
+ 	dns_dispatch_t *disp = resp->disp;
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "connected: %s",
++	dispentry_log(resp, LVL(90), "connected: %s",
+ 		      isc_result_totext(eresult));
+ 
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
++
+ 	switch (resp->state) {
+ 	case DNS_DISPATCHSTATE_CANCELED:
+ 		eresult = ISC_R_CANCELED;
+@@ -1928,6 +2068,7 @@
+ 		/* probably a port collision; try a different one */
+ 		result = setup_socket(disp, resp, &resp->peer, &localport);
+ 		if (result == ISC_R_SUCCESS) {
++			UNLOCK(&disp->lock);
+ 			udp_dispatch_connect(disp, resp);
+ 			goto detach;
+ 		}
+@@ -1939,8 +2080,9 @@
+ 		break;
+ 	}
+ unlock:
++	UNLOCK(&disp->lock);
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "connect callback: %s",
++	dispentry_log(resp, LVL(90), "connect callback: %s",
+ 		      isc_result_totext(eresult));
+ 	resp->connected(eresult, NULL, resp->arg);
+ 
+@@ -1950,68 +2092,30 @@
+ 
+ static void
+ udp_dispatch_connect(dns_dispatch_t *disp, dns_dispentry_t *resp) {
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	resp->state = DNS_DISPATCHSTATE_CONNECTING;
+-	resp->start = isc_loop_now(resp->loop);
++	TIME_NOW(&resp->start);
+ 	dns_dispentry_ref(resp); /* DISPENTRY004 */
+ 	ISC_LIST_APPEND(disp->pending, resp, plink);
++	UNLOCK(&disp->lock);
+ 
+-	isc_nm_udpconnect(disp->mgr->nm, &resp->local, &resp->peer,
+-			  udp_connected, resp, resp->timeout);
+-}
+-
+-static inline const char *
+-get_tls_sni_hostname(dns_dispentry_t *resp) {
+-	char *hostname = NULL;
+-
+-	if (resp->transport != NULL) {
+-		hostname = dns_transport_get_remote_hostname(resp->transport);
+-	}
+-
+-	if (hostname == NULL) {
+-		return NULL;
+-	}
+-
+-	if (isc_tls_valid_sni_hostname(hostname)) {
+-		return hostname;
+-	}
+-
+-	return NULL;
++	isc_nm_udpconnect_compat(disp->mgr->nm, &resp->local, &resp->peer,
++				 udp_connected, resp, resp->timeout, 0);
+ }
+ 
+ static isc_result_t
+ tcp_dispatch_connect(dns_dispatch_t *disp, dns_dispentry_t *resp) {
+-	dns_transport_type_t transport_type = DNS_TRANSPORT_TCP;
+-	isc_tlsctx_t *tlsctx = NULL;
+-	isc_tlsctx_client_session_cache_t *sess_cache = NULL;
+-
+-	if (resp->transport != NULL) {
+-		transport_type = dns_transport_get_type(resp->transport);
+-	}
+-
+-	if (transport_type == DNS_TRANSPORT_TLS) {
+-		isc_result_t result;
+-
+-		result = dns_transport_get_tlsctx(
+-			resp->transport, &resp->peer, resp->tlsctx_cache,
+-			resp->mctx, &tlsctx, &sess_cache);
+-
+-		if (result != ISC_R_SUCCESS) {
+-			return result;
+-		}
+-		INSIST(tlsctx != NULL);
+-	}
+-
+ 	/* Check whether the dispatch is already connecting or connected. */
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	switch (disp->state) {
+ 	case DNS_DISPATCHSTATE_NONE:
+ 		/* First connection, continue with connecting */
+ 		disp->state = DNS_DISPATCHSTATE_CONNECTING;
+ 		resp->state = DNS_DISPATCHSTATE_CONNECTING;
+-		resp->start = isc_loop_now(resp->loop);
++		TIME_NOW(&resp->start);
+ 		dns_dispentry_ref(resp); /* DISPENTRY005 */
+ 		ISC_LIST_APPEND(disp->pending, resp, plink);
++		UNLOCK(&disp->lock);
+ 
+ 		char localbuf[ISC_SOCKADDR_FORMATSIZE];
+ 		char peerbuf[ISC_SOCKADDR_FORMATSIZE];
+@@ -2022,44 +2126,43 @@
+ 				    ISC_SOCKADDR_FORMATSIZE);
+ 
+ 		dns_dispatch_ref(disp); /* DISPATCH003 */
+-		dispentry_log(resp, ISC_LOG_DEBUG(90),
++		dispentry_log(resp, LVL(90),
+ 			      "connecting from %s to %s, timeout %u", localbuf,
+ 			      peerbuf, resp->timeout);
+ 
+-		const char *hostname = get_tls_sni_hostname(resp);
+-
+-		isc_nm_streamdnsconnect(disp->mgr->nm, &disp->local,
+-					&disp->peer, tcp_connected, disp,
+-					resp->timeout, tlsctx, hostname,
+-					sess_cache, ISC_NM_PROXY_NONE, NULL);
++		isc_nm_tcpdnsconnect_compat(disp->mgr->nm, &disp->local,
++					    &disp->peer, tcp_connected, disp,
++					    resp->timeout, 0);
+ 		break;
+ 
+ 	case DNS_DISPATCHSTATE_CONNECTING:
+ 		/* Connection pending; add resp to the list */
+ 		resp->state = DNS_DISPATCHSTATE_CONNECTING;
+-		resp->start = isc_loop_now(resp->loop);
++		TIME_NOW(&resp->start);
+ 		dns_dispentry_ref(resp); /* DISPENTRY005 */
+ 		ISC_LIST_APPEND(disp->pending, resp, plink);
++		UNLOCK(&disp->lock);
+ 		break;
+ 
+ 	case DNS_DISPATCHSTATE_CONNECTED:
+ 		resp->state = DNS_DISPATCHSTATE_CONNECTED;
+-		resp->start = isc_loop_now(resp->loop);
++		TIME_NOW(&resp->start);
+ 
+ 		/* Add the resp to the reading list */
+ 		ISC_LIST_APPEND(disp->active, resp, alink);
+-		dispentry_log(resp, ISC_LOG_DEBUG(90),
+-			      "already connected; attaching");
++		dispentry_log(resp, LVL(90), "already connected; attaching");
+ 		resp->reading = true;
+ 
+ 		if (!disp->reading) {
+ 			/* Restart the reading */
+-			tcp_startrecv(disp, resp);
++			tcp_startrecv(NULL, disp, resp);
+ 		}
+ 
+-		/* Already connected; call the connected cb asynchronously */
+-		dns_dispentry_ref(resp); /* DISPENTRY005 */
+-		isc_async_run(resp->loop, resp_connected, resp);
++		UNLOCK(&disp->lock);
++		/* We are already connected; call the connected cb */
++		dispentry_log(resp, LVL(90), "connect callback: %s",
++			      isc_result_totext(ISC_R_SUCCESS));
++		resp->connected(ISC_R_SUCCESS, NULL, resp->arg);
+ 		break;
+ 
+ 	default:
+@@ -2099,8 +2202,7 @@
+ 
+ 	REQUIRE(VALID_DISPATCH(disp));
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "sent: %s",
+-		      isc_result_totext(result));
++	dispentry_log(resp, LVL(90), "sent: %s", isc_result_totext(result));
+ 
+ 	resp->sent(result, NULL, resp->arg);
+ 
+@@ -2117,13 +2219,6 @@
+ 		     int32_t timeout) {
+ 	REQUIRE(timeout <= INT16_MAX);
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "continue reading");
+-
+-	if (!resp->reading) {
+-		ISC_LIST_APPEND(disp->active, resp, alink);
+-		resp->reading = true;
+-	}
+-
+ 	if (disp->reading) {
+ 		return;
+ 	}
+@@ -2132,9 +2227,14 @@
+ 		isc_nmhandle_settimeout(disp->handle, timeout);
+ 	}
+ 
++	dispentry_log(resp, LVL(90), "continue reading");
++
+ 	dns_dispatch_ref(disp); /* DISPATCH002 */
+ 	isc_nm_read(disp->handle, tcp_recv, disp);
+ 	disp->reading = true;
++
++	ISC_LIST_APPEND(disp->active, resp, alink);
++	resp->reading = true;
+ }
+ 
+ static void
+@@ -2149,7 +2249,7 @@
+ 		isc_nmhandle_settimeout(resp->handle, timeout);
+ 	}
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "continue reading");
++	dispentry_log(resp, LVL(90), "continue reading");
+ 
+ 	dns_dispentry_ref(resp); /* DISPENTRY003 */
+ 	isc_nm_read(resp->handle, udp_recv, resp);
+@@ -2163,9 +2263,7 @@
+ 
+ 	dns_dispatch_t *disp = resp->disp;
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "resume");
+-
+-	REQUIRE(disp->tid == isc_tid());
++	LOCK(&disp->lock);
+ 	switch (disp->socktype) {
+ 	case isc_socktype_udp: {
+ 		udp_dispatch_getnext(resp, timeout);
+@@ -2179,6 +2277,8 @@
+ 	default:
+ 		UNREACHABLE();
+ 	}
++
++	UNLOCK(&disp->lock);
+ }
+ 
+ void
+@@ -2188,10 +2288,45 @@
+ 
+ 	dns_dispatch_t *disp = resp->disp;
+ 	isc_nmhandle_t *sendhandle = NULL;
++	unsigned char response_buf[65535];
++	isc_region_t response = { 0 };
++	isc_result_t hookresult = ISC_R_NOTFOUND;
+ 
+-	dispentry_log(resp, ISC_LOG_DEBUG(90), "sending");
++	dispentry_log(resp, LVL(90), "sending");
+ 	switch (disp->socktype) {
+ 	case isc_socktype_udp:
++		if (getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL) {
++			fprintf(stderr,
++				"[resolver-afl-symcc][debug] dns_dispatch_send udp "
++				"hook=%p request_len=%u\n",
++				disp->mgr->udpresphook, r->length);
++		}
++		if (disp->mgr->udpresphook != NULL) {
++			hookresult = disp->mgr->udpresphook(
++				resp, r, response_buf, sizeof(response_buf),
++				&response, disp->mgr->udpresphookarg);
++			if (getenv("NAMED_RESOLVER_AFL_SYMCC_DEBUG") != NULL) {
++				fprintf(stderr,
++					"[resolver-afl-symcc][debug] udp hookresult=%d "
++					"response_len=%u\n",
++					hookresult, response.length);
++			}
++			if (hookresult != ISC_R_NOTFOUND) {
++				dispentry_log(resp, LVL(90),
++					      "synthetic UDP send: %s",
++					      isc_result_totext(hookresult));
++				resp->sent(ISC_R_SUCCESS, NULL, resp->arg);
++				udp_dispatch_response(resp, hookresult,
++						      hookresult == ISC_R_SUCCESS
++							      ? &response
++							      : NULL,
++						      hookresult == ISC_R_SUCCESS
++							      ? &resp->peer
++							      : NULL,
++						      disp->mgr->udpresphook);
++				return;
++			}
++		}
+ 		isc_nmhandle_attach(resp->handle, &sendhandle);
+ 		break;
+ 	case isc_socktype_tcp:
+@@ -2238,25 +2373,31 @@
+ 
+ dns_dispatch_t *
+ dns_dispatchset_get(dns_dispatchset_t *dset) {
+-	uint32_t tid = isc_tid();
++	dns_dispatch_t *disp = NULL;
+ 
+ 	/* check that dispatch set is configured */
+ 	if (dset == NULL || dset->ndisp == 0) {
+ 		return NULL;
+ 	}
+ 
+-	INSIST(tid < dset->ndisp);
++	LOCK(&dset->lock);
++	disp = dset->dispatches[dset->cur];
++	dset->cur++;
++	if (dset->cur == dset->ndisp) {
++		dset->cur = 0;
++	}
++	UNLOCK(&dset->lock);
+ 
+-	return dset->dispatches[tid];
++	return disp;
+ }
+ 
+ isc_result_t
+ dns_dispatchset_create(isc_mem_t *mctx, dns_dispatch_t *source,
+-		       dns_dispatchset_t **dsetp, uint32_t ndisp) {
++		       dns_dispatchset_t **dsetp, int n) {
+ 	isc_result_t result;
+ 	dns_dispatchset_t *dset = NULL;
+ 	dns_dispatchmgr_t *mgr = NULL;
+-	size_t i;
++	int i, j;
+ 
+ 	REQUIRE(VALID_DISPATCH(source));
+ 	REQUIRE(source->socktype == isc_socktype_udp);
+@@ -2265,51 +2406,63 @@
+ 	mgr = source->mgr;
+ 
+ 	dset = isc_mem_get(mctx, sizeof(dns_dispatchset_t));
+-	*dset = (dns_dispatchset_t){ .ndisp = ndisp };
++	*dset = (dns_dispatchset_t){ .ndisp = n };
+ 
+-	isc_mem_attach(mctx, &dset->mctx);
++	isc_mutex_init(&dset->lock);
++
++	dset->dispatches = isc_mem_get(mctx, sizeof(dns_dispatch_t *) * n);
+ 
+-	dset->dispatches = isc_mem_cget(dset->mctx, ndisp,
+-					sizeof(dns_dispatch_t *));
++	isc_mem_attach(mctx, &dset->mctx);
+ 
+ 	dset->dispatches[0] = NULL;
+ 	dns_dispatch_attach(source, &dset->dispatches[0]); /* DISPATCH004 */
+ 
+-	for (i = 1; i < dset->ndisp; i++) {
+-		result = dispatch_createudp(mgr, &source->local, i,
++	LOCK(&mgr->lock);
++	for (i = 1; i < n; i++) {
++		dset->dispatches[i] = NULL;
++		result = dispatch_createudp(mgr, &source->local,
+ 					    &dset->dispatches[i]);
+ 		if (result != ISC_R_SUCCESS) {
+ 			goto fail;
+ 		}
+ 	}
+ 
++	UNLOCK(&mgr->lock);
+ 	*dsetp = dset;
+ 
+ 	return ISC_R_SUCCESS;
+ 
+ fail:
+-	for (size_t j = 0; j < i; j++) {
++	UNLOCK(&mgr->lock);
++
++	for (j = 0; j < i; j++) {
+ 		dns_dispatch_detach(&(dset->dispatches[j])); /* DISPATCH004 */
+ 	}
+-	isc_mem_cput(dset->mctx, dset->dispatches, ndisp,
+-		     sizeof(dns_dispatch_t *));
++	isc_mem_put(mctx, dset->dispatches, sizeof(dns_dispatch_t *) * n);
++	if (dset->mctx == mctx) {
++		isc_mem_detach(&dset->mctx);
++	}
+ 
+-	isc_mem_putanddetach(&dset->mctx, dset, sizeof(dns_dispatchset_t));
++	isc_mutex_destroy(&dset->lock);
++	isc_mem_put(mctx, dset, sizeof(dns_dispatchset_t));
+ 	return result;
+ }
+ 
+ void
+ dns_dispatchset_destroy(dns_dispatchset_t **dsetp) {
++	dns_dispatchset_t *dset = NULL;
++	int i;
++
+ 	REQUIRE(dsetp != NULL && *dsetp != NULL);
+ 
+-	dns_dispatchset_t *dset = *dsetp;
++	dset = *dsetp;
+ 	*dsetp = NULL;
+-
+-	for (size_t i = 0; i < dset->ndisp; i++) {
++	for (i = 0; i < dset->ndisp; i++) {
+ 		dns_dispatch_detach(&(dset->dispatches[i])); /* DISPATCH004 */
+ 	}
+-	isc_mem_cput(dset->mctx, dset->dispatches, dset->ndisp,
+-		     sizeof(dns_dispatch_t *));
++	isc_mem_put(dset->mctx, dset->dispatches,
++		    sizeof(dns_dispatch_t *) * dset->ndisp);
++	isc_mutex_destroy(&dset->lock);
+ 	isc_mem_putanddetach(&dset->mctx, dset, sizeof(dns_dispatchset_t));
+ }
+ 
+diff -ruN bind9_orig/lib/dns/include/dns/dispatch.h bind9_new/lib/dns/include/dns/dispatch.h
+--- a/lib/dns/include/dns/dispatch.h	2026-04-01 00:31:08.000000000 +0800
++++ b/lib/dns/include/dns/dispatch.h	2026-12-09 11:47:16.850139610 +0800
+@@ -51,13 +51,29 @@
+ 
+ #include <isc/buffer.h>
+ #include <isc/lang.h>
++#include <isc/loop.h>
+ #include <isc/mutex.h>
+ #include <isc/netmgr.h>
+ #include <isc/refcount.h>
++#include <isc/tls.h>
+ #include <isc/types.h>
+ 
++#include <dns/transport.h>
+ #include <dns/types.h>
+ 
++typedef isc_result_t (*dns_dispatch_udpresphook_t)(
++	dns_dispentry_t *resp, const isc_region_t *request,
++	unsigned char *response_buf, size_t response_buf_size,
++	isc_region_t *response, void *arg);
++/*%<
++ * Optional hook for synthesizing a UDP response in-process.
++ *
++ * Returning ISC_R_SUCCESS means a synthetic response was produced in
++ * 'response'. Returning ISC_R_TIMEDOUT simulates a timeout. Returning
++ * ISC_R_NOTFOUND means the hook declined to handle the request and the
++ * normal socket path should be used.
++ */
++
+ /* Add -DDNS_DISPATCH_TRACE=1 to CFLAGS for detailed reference tracing */
+ 
+ ISC_LANG_BEGINDECLS
+@@ -69,7 +85,9 @@
+ struct dns_dispatchset {
+ 	isc_mem_t	*mctx;
+ 	dns_dispatch_t **dispatches;
+-	uint32_t	 ndisp;
++	int		 ndisp;
++	int		 cur;
++	isc_mutex_t	 lock;
+ };
+ 
+ typedef enum dns_dispatchopt {
+@@ -165,6 +183,13 @@
+  *	(see dns/stats.h).
+  */
+ 
++void
++dns_dispatchmgr_setudpresphook(dns_dispatchmgr_t *mgr,
++			       dns_dispatch_udpresphook_t hook, void *hookarg);
++/*%<
++ * Installs or clears an optional in-process UDP response hook.
++ */
++
+ isc_result_t
+ dns_dispatch_createudp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
+ 		       dns_dispatch_t **dispp);
+@@ -190,22 +215,11 @@
+ /*%<
+  * Create a new TCP dns_dispatch.
+  *
+- * Note: a NULL transport is different from a non-NULL transport of type
+- *	 DNS_TRANSPORT_TCP, though currently their behavior is the same.
+- *	 This allows for different types of transactions to be seperated
+- *	 in the future if needed.
+- *
+  * Requires:
+  *
+  *\li	mgr is a valid dispatch manager.
+  *
+- *\li	dstaddr to be a valid sockaddr.
+- *
+- *\li	localaddr to be a valid sockaddr.
+- *
+- *\li	transport is NULL or a valid transport.
+- *
+- *\li	dispp to be non NULL and *dispp to be NULL
++ *\li	sock is a valid.
+  *
+  * Returns:
+  *\li	ISC_R_SUCCESS	-- success.
+@@ -270,28 +284,7 @@
+ 		    const isc_sockaddr_t *localaddr, dns_transport_t *transport,
+ 		    dns_dispatch_t **dispp);
+ /*
+- * Attempt to connect to a existing TCP connection that was created with
+- * parameters that match destaddr, localaddr and transport.
+- *
+- * If localaddr is NULL, we ignore the dispatch's localaddr when looking
+- * for a match.  However, if transport is NULL, then the matching dispatch
+- * must also have been created with a NULL transport.
+- *
+- * Requires:
+- *\li	mgr to be valid dispatch manager.
+- *
+- *\li	dstaddr to be a valid sockaddr.
+- *
+- *\li	localaddr to be NULL or a valid sockaddr.
+- *
+- *\li	transport is NULL or a valid transport.
+- *
+- *\li	dispp to be non NULL and *dispp to be NULL
+- *
+- * Returns:
+- *\li	ISC_R_SUCCESS	-- success.
+- *
+- *\li	Anything else	-- failure.
++ * Attempt to connect to a existing TCP connection.
+  */
+ 
+ typedef void (*dispatch_cb_t)(isc_result_t eresult, isc_region_t *region,
+@@ -327,9 +320,6 @@
+  *
+  *\li	"resp" be non-NULL and *resp be NULL
+  *
+- *\li	"transport" to be the same one used with dns_dispatch_createtcp or
+- *	dns_dispatch_gettcp.
+- *
+  * Ensures:
+  *
+  *\li	&lt;id, dest> is a unique tuple.  That means incoming messages
+@@ -396,7 +386,7 @@
+ 
+ isc_result_t
+ dns_dispatchset_create(isc_mem_t *mctx, dns_dispatch_t *source,
+-		       dns_dispatchset_t **dsetp, uint32_t n);
++		       dns_dispatchset_t **dsetp, int n);
+ /*%<
+  * Given a valid dispatch 'source', create a dispatch set containing
+  * 'n' UDP dispatches, with the remainder filled out by clones of the
+@@ -428,12 +418,5 @@
+ 
+ isc_result_t
+ dns_dispatch_checkperm(dns_dispatch_t *disp);
+-/*%<
+- * Check whether it is permitted to do a zone transfer over a dispatch.
+- * See isc_nm_xfr_checkperm().
+- *
+- * Requires:
+- *\li	disp is valid
+- */
+ 
+ ISC_LANG_ENDDECLS
+diff -ruN bind9_orig/lib/dns/qp.c bind9_new/lib/dns/qp.c
+--- a/lib/dns/qp.c	2026-04-01 00:31:08.000000000 +0800
++++ b/lib/dns/qp.c	2026-12-09 11:47:16.876552864 +0800
+@@ -394,15 +394,16 @@
+ }
+ 
+ static void *
+-chunk_get_raw(dns_qp_t *qp) {
++chunk_get_raw(dns_qp_t *qp, size_t bytes) {
+ 	if (qp->write_protect) {
+ 		size_t size = chunk_size_raw();
++		INSIST(bytes <= size);
+ 		void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
+ 				 MAP_ANON | MAP_PRIVATE, -1, 0);
+ 		RUNTIME_CHECK(ptr != MAP_FAILED);
+ 		return ptr;
+ 	} else {
+-		return isc_mem_allocate(qp->mctx, QP_CHUNK_BYTES);
++		return isc_mem_allocate(qp->mctx, bytes);
+ 	}
+ }
+ 
+diff -ruN bind9_orig/lib/isc/managers.c bind9_new/lib/isc/managers.c
+--- a/lib/isc/managers.c	2026-04-01 00:31:08.000000000 +0800
++++ b/lib/isc/managers.c	2026-12-09 11:47:16.757624399 +0800
+@@ -16,13 +16,61 @@
+ #include <isc/util.h>
+ #include <isc/uv.h>
+ 
++typedef struct {
++	isc_mem_t *mctx;
++	bool destroy_mctx;
++} isc_manager_mctx_record_t;
++
++static isc_manager_mctx_record_t isc_manager_mctx_records[32];
++
++static void
++record_manager_mctx(isc_mem_t *mctx, bool destroy_mctx) {
++	size_t free_slot = 0;
++	bool have_free_slot = false;
++
++	for (size_t i = 0; i < ARRAY_SIZE(isc_manager_mctx_records); ++i) {
++		if (isc_manager_mctx_records[i].mctx == mctx) {
++			isc_manager_mctx_records[i].destroy_mctx = destroy_mctx;
++			return;
++		}
++		if (!have_free_slot && isc_manager_mctx_records[i].mctx == NULL) {
++			free_slot = i;
++			have_free_slot = true;
++		}
++	}
++
++	REQUIRE(have_free_slot);
++	isc_manager_mctx_records[free_slot].mctx = mctx;
++	isc_manager_mctx_records[free_slot].destroy_mctx = destroy_mctx;
++}
++
++static bool
++take_manager_mctx_destroy_flag(isc_mem_t *mctx) {
++	for (size_t i = 0; i < ARRAY_SIZE(isc_manager_mctx_records); ++i) {
++		if (isc_manager_mctx_records[i].mctx != mctx) {
++			continue;
++		}
++		const bool destroy_mctx = isc_manager_mctx_records[i].destroy_mctx;
++		isc_manager_mctx_records[i].mctx = NULL;
++		isc_manager_mctx_records[i].destroy_mctx = false;
++		return destroy_mctx;
++	}
++
++	return false;
++}
++
+ void
+ isc_managers_create(isc_mem_t **mctxp, uint32_t workers,
+ 		    isc_loopmgr_t **loopmgrp, isc_nm_t **netmgrp) {
+-	REQUIRE(mctxp != NULL && *mctxp == NULL);
+-	isc_mem_create(mctxp);
+-	INSIST(*mctxp != NULL);
+-	isc_mem_setname(*mctxp, "managers");
++	bool destroy_mctx = false;
++
++	REQUIRE(mctxp != NULL);
++	if (*mctxp == NULL) {
++		isc_mem_create(mctxp);
++		INSIST(*mctxp != NULL);
++		isc_mem_setname(*mctxp, "managers");
++		destroy_mctx = true;
++	}
+ 
+ 	REQUIRE(loopmgrp != NULL && *loopmgrp == NULL);
+ 	isc_loopmgr_create(*mctxp, workers, loopmgrp);
+@@ -32,15 +80,19 @@
+ 	isc_netmgr_create(*mctxp, *loopmgrp, netmgrp);
+ 	INSIST(*netmgrp != NULL);
+ 
++	record_manager_mctx(*mctxp, destroy_mctx);
+ 	isc_rwlock_setworkers(workers);
+ }
+ 
+ void
+ isc_managers_destroy(isc_mem_t **mctxp, isc_loopmgr_t **loopmgrp,
+ 		     isc_nm_t **netmgrp) {
++	bool destroy_mctx = false;
++
+ 	REQUIRE(mctxp != NULL && *mctxp != NULL);
+ 	REQUIRE(loopmgrp != NULL && *loopmgrp != NULL);
+ 	REQUIRE(netmgrp != NULL && *netmgrp != NULL);
++	destroy_mctx = take_manager_mctx_destroy_flag(*mctxp);
+ 
+ 	/*
+ 	 * The sequence of operations here is important:
+@@ -48,5 +100,7 @@
+ 
+ 	isc_netmgr_destroy(netmgrp);
+ 	isc_loopmgr_destroy(loopmgrp);
+-	isc_mem_destroy(mctxp);
++	if (destroy_mctx) {
++		isc_mem_destroy(mctxp);
++	}
+ }
+diff -ruN bind9_orig/lib/ns/client.c bind9_new/lib/ns/client.c
+--- a/lib/ns/client.c	2026-04-01 00:31:08.000000000 +0800
++++ b/lib/ns/client.c	2026-12-09 11:47:16.783889831 +0800
+@@ -2516,6 +2516,15 @@
+ 			.message = client->message,
+ 			.edectx = client->edectx,
+ 			.query = client->query,
++			/*
++			 * resolver-afl-symcc orchestrator 依赖 sendcb 拦截
++			 * 客户端响应（进程内注入路径）。BIND 9.20 的
++			 * ns__client_setup 重置会清零该字段，导致响应走真实
++			 * 网络发送（connected UDP socket 发往自身监听端口），
++			 * orchestrator 永远收不到。此处保留 sendcb，由
++			 * orchestrator 在每次注入时重设。
++			 */
++			.sendcb = client->sendcb,
+ 		};
+ 
+ 		dns_ede_reset(&client->edectx);

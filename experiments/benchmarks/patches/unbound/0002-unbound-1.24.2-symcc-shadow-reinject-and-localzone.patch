@@ -1,0 +1,86 @@
+diff -ruN ub_p1/libunbound/libworker.c ub_p2/libunbound/libworker.c
+--- a/libunbound/libworker.c	2026-12-07 18:12:03.524154712 +0800
++++ b/libunbound/libworker.c	2026-12-09 11:46:49.400526322 +0800
+@@ -81,6 +81,10 @@
+ __attribute__((weak))
+ #endif
+ void unbound_afl_symcc_oracle_note_fetch_started(void);
++#ifdef __GNUC__
++__attribute__((weak))
++#endif
++void unbound_afl_symcc_reinject_shadow_reply(uint8_t *wire_buf, size_t wire_len);
+ 
+ #ifdef HAVE_TARGETCONDITIONALS_H
+ #include <TargetConditionals.h>
+@@ -918,6 +922,9 @@
+ 		mesh_report_reply(lw->env->mesh, e, reply_info, error);
+ 		return 0;
+ 	}
++	if(unbound_afl_symcc_reinject_shadow_reply && c && c->buffer) {
++		unbound_afl_symcc_reinject_shadow_reply(sldns_buffer_begin(c->buffer), sldns_buffer_limit(c->buffer));
++	}
+ 	/* sanity check. */
+ 	if(!LDNS_QR_WIRE(sldns_buffer_begin(c->buffer))
+ 		|| LDNS_OPCODE_WIRE(sldns_buffer_begin(c->buffer)) !=
+diff -ruN ub_p1/smallapp/unbound_afl_symcc_mutator_server.c ub_p2/smallapp/unbound_afl_symcc_mutator_server.c
+--- a/smallapp/unbound_afl_symcc_mutator_server.c	2026-12-07 18:12:03.524485213 +0800
++++ b/smallapp/unbound_afl_symcc_mutator_server.c	2026-12-09 11:46:49.406526328 +0800
+@@ -53,6 +53,8 @@
+ 
+ static pthread_mutex_t g_server_lock = PTHREAD_MUTEX_INITIALIZER;
+ static unbound_afl_symcc_mutator_server_t *g_server = NULL;
++static const uint8_t *g_last_shadow_resp_data = NULL;
++static size_t g_last_shadow_resp_len = 0;
+ 
+ static int
+ parse_dns_header(const uint8_t *buf, size_t len,
+@@ -297,6 +299,8 @@
+ 		}
+ 		memcpy(packet, resp_data, resp_len);
+ 		*packet_len = resp_len;
++		g_last_shadow_resp_data = resp_data;
++		g_last_shadow_resp_len = resp_len;
+ 	} else {
+ 		if (!pick_response_tail_path(server, path, sizeof(path))) {
+ 			return 0;
+@@ -581,3 +585,24 @@
+ 	pthread_mutex_unlock(&g_server_lock);
+ }
+ 
++
++/* In-process symbolic shadow reinjection for SymCC selective DSE benchmarks. */
++void
++unbound_afl_symcc_reinject_shadow_reply(uint8_t *wire_buf, size_t wire_len)
++{
++	const uint8_t *src = NULL;
++	size_t src_len = 0;
++
++	if (wire_buf == NULL || wire_len <= 2U) {
++		return;
++	}
++	pthread_mutex_lock(&g_server_lock);
++	src = g_last_shadow_resp_data;
++	src_len = g_last_shadow_resp_len;
++	pthread_mutex_unlock(&g_server_lock);
++
++	if (src != NULL && src_len == wire_len && src_len > 2U) {
++		/* Preserve concrete 2-byte TXID at [0..1], restore symbolic bytes [2..len). */
++		memcpy(wire_buf + 2U, src + 2U, src_len - 2U);
++	}
++}
+diff -ruN ub_p1/smallapp/unbound_afl_symcc_orchestrator.c ub_p2/smallapp/unbound_afl_symcc_orchestrator.c
+--- a/smallapp/unbound_afl_symcc_orchestrator.c	2026-12-07 18:12:03.524744013 +0800
++++ b/smallapp/unbound_afl_symcc_orchestrator.c	2026-12-09 11:46:49.412526333 +0800
+@@ -187,6 +187,12 @@
+ 	if (ub_ctx_set_fwd(ctx, forwarder) != UB_NOERROR) {
+ 		return 1;
+ 	}
++	/* Allow curated RFC 6761 .test/.example/.invalid seeds and loopback forwarder. */
++	(void)ub_ctx_set_option(ctx, "do-not-query-localhost:", "no");
++	(void)ub_ctx_zone_remove(ctx, "test.");
++	(void)ub_ctx_zone_remove(ctx, "example.");
++	(void)ub_ctx_zone_remove(ctx, "invalid.");
++	(void)ub_ctx_zone_remove(ctx, "localhost.");
+ 	return 0;
+ }
+ 
