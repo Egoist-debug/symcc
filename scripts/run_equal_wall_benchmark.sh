@@ -25,7 +25,7 @@ usage() {
 	cat <<'EOF'
 Usage: scripts/run_equal_wall_benchmark.sh --target <name> --arm <arm> --wall-sec <sec> --output-dir <dir> [options]
   --target <name>           bind9 | unbound | dnsmasq | c-ares | libpcap | libpng | zlib
-  --arm <arm>               afl_pp | afl_cmplog | afl_dst1_mutator | full_symcc_afl | selective_symcc_afl
+  --arm <arm>               afl_pp | afl_cmplog | afl_dst1_mutator | full_symcc_afl | selective_symcc_afl | symqemu_afl
   --wall-sec <sec>          Equal wall-clock budget in seconds (e.g. 60, 180, 86400)
   --output-dir <dir>        Output directory for this run
   --repeat-index <N>        Repeat index (default: 1)
@@ -55,6 +55,18 @@ done
 [ -n "$TARGET" ] || { printf 'ERROR: --target required\n' >&2; exit 2; }
 [ -n "$ARM" ] || { printf 'ERROR: --arm required\n' >&2; exit 2; }
 [ -n "$OUTPUT_DIR" ] || { printf 'ERROR: --output-dir required\n' >&2; exit 2; }
+
+if [ "$ARM" = "symqemu_afl" ]; then
+	exec bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
+		--baseline symqemu \
+		--mode run \
+		--target "$TARGET" \
+		--wall-sec "$WALL_SEC" \
+		--repeat-index "$REPEAT_INDEX" \
+		--seed "$RANDOM_SEED" \
+		--port-base "$PORT_BASE" \
+		--output-dir "$OUTPUT_DIR"
+fi
 
 log() { printf '[eq-bench][%s][%s][r%s] %s\n' "$TARGET" "$ARM" "$REPEAT_INDEX" "$*"; }
 die() { printf '[eq-bench][ERROR] %s\n' "$*" >&2; exit 1; }
