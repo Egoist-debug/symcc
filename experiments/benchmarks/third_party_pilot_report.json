@@ -1,0 +1,900 @@
+{
+  "schema_version": "1.0",
+  "generated_utc": "2026-12-11T05:38:25Z",
+  "branch": "paper/selective-dse",
+  "source_commit_before_record": "917704f1e65c7702f057495bd7b96d13eec41548",
+  "scope_notice": "Controlled local-host pilot comparison (RQ2: 300s, RQ3: 180s + 60s/seed single-corpus, r=1) integrating all three locked third-party container baselines (SymQEMU, ResolverFuzz, ResolFuzz). Does NOT replace multi-core 24h x 3 server campaigns.",
+  "host_environment": {
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "cpus": 8,
+    "docker_server_version": "29.10.2",
+    "podman_version": "podman version 5.7.0",
+    "host_llvm_major": 21,
+    "container_llvm_major": 15
+  },
+  "lockfile_provenance": {
+    "benchmarks_lock_sha256": "eee27349fefc795ee3f6b44392acfd25aa16f7a32e9dbd21924be00856068872",
+    "baselines_lock_sha256": "7d8a871b17670454a59cda7565df7b77f0befab2f36a3c8893ec80c7461ee956"
+  },
+  "third_party_baseline_probes": {
+    "resolverfuzz": {
+      "display_name": "ResolverFuzz",
+      "venue": "USENIX Security 2024",
+      "repo_url": "https://github.com/ResolverFuzz/ResolverFuzz.git",
+      "locked_commit_sha": "cd10c2bdb308d89d72bb7081d3acc10e84c04da2",
+      "actual_commit_sha": "cd10c2bdb308d89d72bb7081d3acc10e84c04da2",
+      "status": "ready_for_container_execution",
+      "reason": "Accessible Docker Engine and Python dependencies detected (/home/egoist/dev/symcc/experiments/runs/third_party_baselines/resolverfuzz_venv/bin/python); ResolverFuzz BIND 9.18.0 / Unbound 1.16.0 containers can execute."
+    },
+    "resolfuzz": {
+      "display_name": "ResolFuzz",
+      "venue": "ESORICS 2023",
+      "repo_url": "https://github.com/dns-differential-fuzzing/dns-differential-fuzzing.git",
+      "locked_commit_sha": "fec59569fd937523cce6a93c3a3f113a44173ec8",
+      "actual_commit_sha": "fec59569fd937523cce6a93c3a3f113a44173ec8",
+      "status": "ready_for_container_execution",
+      "reason": "Accessible Podman runtime and Rust/Cargo toolchain detected; ResolFuzz containers and coordinator can execute."
+    },
+    "symqemu": {
+      "display_name": "SymQEMU",
+      "venue": "NDSS 2021",
+      "repo_url": "https://github.com/eurecom-s3/symqemu.git",
+      "locked_commit_sha": "6e37dd2c3bace02997f358a7fb5d2b23bf4a5b59",
+      "actual_commit_sha": "6e37dd2c3bace02997f358a7fb5d2b23bf4a5b59",
+      "status": "ready_for_container_execution",
+      "reason": "Host provides LLVM 21 (unsupported natively), but accessible Docker Engine can build upstream Ubuntu 22.04 + LLVM 15 SymQEMU container."
+    }
+  },
+  "upstream_reproduction_notes": {
+    "symqemu": {
+      "docker_image": "symqemu-baseline:latest",
+      "base_os": "ubuntu:22.04",
+      "llvm_version": 15,
+      "backend": "qsym",
+      "plain_target_flags": "clang-15 -O2 -g -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0",
+      "zlib_known_upstream_crash": "qemu-x86_64: QEMU internal SIGSEGV {code=MAPERR, addr=0x14} on all 3/3 curated zlib seeds"
+    },
+    "resolverfuzz": {
+      "docker_images": [
+        "bind9:9.18.0",
+        "unbound:1.16.0",
+        "dnstap-listener",
+        "attacker",
+        "auth-srv"
+      ],
+      "mode": "main_cdns.py (unit_size=1, BIND9+Unbound enabled, 300s wall limit)",
+      "adaptations": "Isolated Python venv (scapy/docker/requests/dnspython/dnslib); Python 3.14 mp.set_start_method('fork'); non-sudo docker/file copy; chmod 0777 bind dump dir."
+    },
+    "resolfuzz": {
+      "podman_images": [
+        "localhost/bind9:latest (v9.18.0)",
+        "localhost/unbound:latest (release-1.15.0)"
+      ],
+      "rust_toolchain": "1.68.2 (max GLIBC_2.34, compatible with Fedora 37 GLIBC 2.36)",
+      "llvm_sancov_guards": {
+        "bind9": 74129,
+        "unbound": 23761
+      },
+      "adaptations": "Reconstructed gitignored examples/tools/{cc,cxx,install_debug_tools.sh} using -fsanitize-coverage=trace-pc-guard -fno-sanitize-link-runtime + libcoverage.a; updated BIND9 GitHub tag v9_18_0 -> v9.18.0 via external Dockerfile; ran fuzzer in dedicated PTY to avoid crossterm SIGTTOU."
+    }
+  },
+  "rq3_experiment_1a_single_corpus": {
+    "protocol": "Identical locked curated seeds per target, 60s per-seed cap, 500ms Z3 timeout for SymCC arms, 3-run intersected denoised afl-showmap -e -C on locked AFL_BIN.",
+    "rows": [
+      {
+        "target": "c-ares",
+        "mode": "symqemu",
+        "seed_count": 4,
+        "seeds_timed_out": 4,
+        "wall_sec": 242.753,
+        "raw_candidates": 895,
+        "unique_candidates": 644,
+        "header_prefix_bytes": 12,
+        "header_preserved_count": 352,
+        "header_preserved_pct": 39.33,
+        "baseline_edges": 629,
+        "total_edges": 685,
+        "delta_edges": 56,
+        "delta_edges_per_sec": 0.23
+      },
+      {
+        "target": "c-ares",
+        "mode": "full_symcc",
+        "seed_count": 4,
+        "seeds_timed_out": 0,
+        "wall_sec": 35.151,
+        "raw_candidates": 1344,
+        "unique_candidates": 928,
+        "header_prefix_bytes": 12,
+        "header_preserved_count": 1179,
+        "header_preserved_pct": 87.72,
+        "baseline_edges": 629,
+        "total_edges": 1001,
+        "delta_edges": 372,
+        "delta_edges_per_sec": 10.58
+      },
+      {
+        "target": "c-ares",
+        "mode": "selective_symcc",
+        "seed_count": 4,
+        "seeds_timed_out": 0,
+        "wall_sec": 40.21,
+        "raw_candidates": 1184,
+        "unique_candidates": 820,
+        "header_prefix_bytes": 12,
+        "header_preserved_count": 1184,
+        "header_preserved_pct": 100.0,
+        "baseline_edges": 629,
+        "total_edges": 964,
+        "delta_edges": 335,
+        "delta_edges_per_sec": 8.33
+      },
+      {
+        "target": "libpcap",
+        "mode": "symqemu",
+        "seed_count": 3,
+        "seeds_timed_out": 3,
+        "wall_sec": 181.73,
+        "raw_candidates": 398,
+        "unique_candidates": 177,
+        "header_prefix_bytes": 40,
+        "header_preserved_count": 0,
+        "header_preserved_pct": 0.0,
+        "baseline_edges": 757,
+        "total_edges": 848,
+        "delta_edges": 91,
+        "delta_edges_per_sec": 0.5
+      },
+      {
+        "target": "libpcap",
+        "mode": "full_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 42.696,
+        "raw_candidates": 398,
+        "unique_candidates": 127,
+        "header_prefix_bytes": 40,
+        "header_preserved_count": 48,
+        "header_preserved_pct": 12.06,
+        "baseline_edges": 757,
+        "total_edges": 1149,
+        "delta_edges": 392,
+        "delta_edges_per_sec": 9.18
+      },
+      {
+        "target": "libpcap",
+        "mode": "selective_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 0.46,
+        "raw_candidates": 66,
+        "unique_candidates": 43,
+        "header_prefix_bytes": 40,
+        "header_preserved_count": 66,
+        "header_preserved_pct": 100.0,
+        "baseline_edges": 757,
+        "total_edges": 778,
+        "delta_edges": 21,
+        "delta_edges_per_sec": 45.65
+      },
+      {
+        "target": "libpng",
+        "mode": "symqemu",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 46.238,
+        "raw_candidates": 800,
+        "unique_candidates": 512,
+        "header_prefix_bytes": 33,
+        "header_preserved_count": 316,
+        "header_preserved_pct": 39.5,
+        "baseline_edges": 628,
+        "total_edges": 906,
+        "delta_edges": 278,
+        "delta_edges_per_sec": 6.01
+      },
+      {
+        "target": "libpng",
+        "mode": "full_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 46.906,
+        "raw_candidates": 1660,
+        "unique_candidates": 791,
+        "header_prefix_bytes": 33,
+        "header_preserved_count": 732,
+        "header_preserved_pct": 44.1,
+        "baseline_edges": 628,
+        "total_edges": 1048,
+        "delta_edges": 420,
+        "delta_edges_per_sec": 8.95
+      },
+      {
+        "target": "libpng",
+        "mode": "selective_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 7.102,
+        "raw_candidates": 752,
+        "unique_candidates": 489,
+        "header_prefix_bytes": 33,
+        "header_preserved_count": 752,
+        "header_preserved_pct": 100.0,
+        "baseline_edges": 628,
+        "total_edges": 916,
+        "delta_edges": 288,
+        "delta_edges_per_sec": 40.55
+      },
+      {
+        "target": "zlib",
+        "mode": "symqemu",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 1.289,
+        "raw_candidates": 0,
+        "unique_candidates": 0,
+        "header_prefix_bytes": 2,
+        "header_preserved_count": 0,
+        "header_preserved_pct": 0.0,
+        "baseline_edges": 108,
+        "total_edges": 108,
+        "delta_edges": 0,
+        "delta_edges_per_sec": 0.0
+      },
+      {
+        "target": "zlib",
+        "mode": "full_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 5.76,
+        "raw_candidates": 184,
+        "unique_candidates": 111,
+        "header_prefix_bytes": 2,
+        "header_preserved_count": 154,
+        "header_preserved_pct": 83.7,
+        "baseline_edges": 108,
+        "total_edges": 207,
+        "delta_edges": 99,
+        "delta_edges_per_sec": 17.19
+      },
+      {
+        "target": "zlib",
+        "mode": "selective_symcc",
+        "seed_count": 3,
+        "seeds_timed_out": 0,
+        "wall_sec": 4.876,
+        "raw_candidates": 154,
+        "unique_candidates": 86,
+        "header_prefix_bytes": 2,
+        "header_preserved_count": 154,
+        "header_preserved_pct": 100.0,
+        "baseline_edges": 108,
+        "total_edges": 197,
+        "delta_edges": 89,
+        "delta_edges_per_sec": 18.25
+      }
+    ]
+  },
+  "rq3_experiment_1b_equal_wall_180s": {
+    "protocol": "Strictly 2 cores x 180s equal wall-clock per arm (r=1, seed=1337), 3-run intersected denoised afl-showmap -e -C.",
+    "rows": [
+      {
+        "target": "c-ares",
+        "arm": "afl_pp",
+        "wall_sec": 182,
+        "stable_unique_edges": 1120,
+        "valid_corpus_size": 657,
+        "corpus_imported": 51,
+        "helper_queue_files": 0,
+        "execs_done": 194523,
+        "total_cpu_sec": 331.38
+      },
+      {
+        "target": "c-ares",
+        "arm": "afl_cmplog",
+        "wall_sec": 184,
+        "stable_unique_edges": 1156,
+        "valid_corpus_size": 696,
+        "corpus_imported": 109,
+        "helper_queue_files": 0,
+        "execs_done": 156984,
+        "total_cpu_sec": 261.8
+      },
+      {
+        "target": "c-ares",
+        "arm": "symqemu_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 1070,
+        "valid_corpus_size": 267,
+        "corpus_imported": 0,
+        "helper_queue_files": 20,
+        "execs_done": 74705,
+        "total_cpu_sec": 147.65
+      },
+      {
+        "target": "c-ares",
+        "arm": "full_symcc_afl",
+        "wall_sec": 183,
+        "stable_unique_edges": 1126,
+        "valid_corpus_size": 329,
+        "corpus_imported": 30,
+        "helper_queue_files": 75,
+        "execs_done": 81734,
+        "total_cpu_sec": 167.21
+      },
+      {
+        "target": "c-ares",
+        "arm": "selective_symcc_afl",
+        "wall_sec": 181,
+        "stable_unique_edges": 1115,
+        "valid_corpus_size": 329,
+        "corpus_imported": 50,
+        "helper_queue_files": 96,
+        "execs_done": 95090,
+        "total_cpu_sec": 344.09
+      },
+      {
+        "target": "libpcap",
+        "arm": "afl_pp",
+        "wall_sec": 182,
+        "stable_unique_edges": 1355,
+        "valid_corpus_size": 341,
+        "corpus_imported": 21,
+        "helper_queue_files": 0,
+        "execs_done": 219703,
+        "total_cpu_sec": 333.16
+      },
+      {
+        "target": "libpcap",
+        "arm": "afl_cmplog",
+        "wall_sec": 181,
+        "stable_unique_edges": 1379,
+        "valid_corpus_size": 350,
+        "corpus_imported": 22,
+        "helper_queue_files": 0,
+        "execs_done": 173491,
+        "total_cpu_sec": 255.76
+      },
+      {
+        "target": "libpcap",
+        "arm": "symqemu_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 1239,
+        "valid_corpus_size": 119,
+        "corpus_imported": 11,
+        "helper_queue_files": 47,
+        "execs_done": 62886,
+        "total_cpu_sec": 149.78
+      },
+      {
+        "target": "libpcap",
+        "arm": "full_symcc_afl",
+        "wall_sec": 183,
+        "stable_unique_edges": 1354,
+        "valid_corpus_size": 173,
+        "corpus_imported": 28,
+        "helper_queue_files": 29,
+        "execs_done": 83979,
+        "total_cpu_sec": 278.59
+      },
+      {
+        "target": "libpcap",
+        "arm": "selective_symcc_afl",
+        "wall_sec": 181,
+        "stable_unique_edges": 1348,
+        "valid_corpus_size": 169,
+        "corpus_imported": 15,
+        "helper_queue_files": 27,
+        "execs_done": 103195,
+        "total_cpu_sec": 217.01
+      },
+      {
+        "target": "libpng",
+        "arm": "afl_pp",
+        "wall_sec": 181,
+        "stable_unique_edges": 1166,
+        "valid_corpus_size": 842,
+        "corpus_imported": 84,
+        "helper_queue_files": 0,
+        "execs_done": 312595,
+        "total_cpu_sec": 339.97
+      },
+      {
+        "target": "libpng",
+        "arm": "afl_cmplog",
+        "wall_sec": 182,
+        "stable_unique_edges": 1232,
+        "valid_corpus_size": 804,
+        "corpus_imported": 14,
+        "helper_queue_files": 0,
+        "execs_done": 225470,
+        "total_cpu_sec": 319.35
+      },
+      {
+        "target": "libpng",
+        "arm": "symqemu_afl",
+        "wall_sec": 181,
+        "stable_unique_edges": 1138,
+        "valid_corpus_size": 342,
+        "corpus_imported": 9,
+        "helper_queue_files": 70,
+        "execs_done": 123999,
+        "total_cpu_sec": 157.05
+      },
+      {
+        "target": "libpng",
+        "arm": "full_symcc_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 1155,
+        "valid_corpus_size": 329,
+        "corpus_imported": 22,
+        "helper_queue_files": 34,
+        "execs_done": 121043,
+        "total_cpu_sec": 342.84
+      },
+      {
+        "target": "libpng",
+        "arm": "selective_symcc_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 1255,
+        "valid_corpus_size": 394,
+        "corpus_imported": 54,
+        "helper_queue_files": 81,
+        "execs_done": 144483,
+        "total_cpu_sec": 343.09
+      },
+      {
+        "target": "zlib",
+        "arm": "afl_pp",
+        "wall_sec": 181,
+        "stable_unique_edges": 312,
+        "valid_corpus_size": 340,
+        "corpus_imported": 40,
+        "helper_queue_files": 0,
+        "execs_done": 341436,
+        "total_cpu_sec": 338.95
+      },
+      {
+        "target": "zlib",
+        "arm": "afl_cmplog",
+        "wall_sec": 181,
+        "stable_unique_edges": 311,
+        "valid_corpus_size": 376,
+        "corpus_imported": 11,
+        "helper_queue_files": 0,
+        "execs_done": 333130,
+        "total_cpu_sec": 321.68
+      },
+      {
+        "target": "zlib",
+        "arm": "symqemu_afl",
+        "wall_sec": 181,
+        "stable_unique_edges": 283,
+        "valid_corpus_size": 154,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 158141,
+        "total_cpu_sec": 227.58
+      },
+      {
+        "target": "zlib",
+        "arm": "full_symcc_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 292,
+        "valid_corpus_size": 178,
+        "corpus_imported": 19,
+        "helper_queue_files": 24,
+        "execs_done": 153826,
+        "total_cpu_sec": 293.84
+      },
+      {
+        "target": "zlib",
+        "arm": "selective_symcc_afl",
+        "wall_sec": 182,
+        "stable_unique_edges": 294,
+        "valid_corpus_size": 180,
+        "corpus_imported": 15,
+        "helper_queue_files": 23,
+        "execs_done": 170617,
+        "total_cpu_sec": 326.04
+      }
+    ],
+    "exclusive_edges": {
+      "c-ares": {
+        "selective_total": 1115,
+        "delta_vs_symqemu": 45,
+        "delta_vs_full_symcc": -11,
+        "delta_vs_afl_pp": -5,
+        "delta_vs_afl_cmplog": -41,
+        "selective_minus_symqemu": 53,
+        "selective_minus_greybox_union": 8,
+        "selective_minus_all_other_arms": 3,
+        "symqemu_minus_selective": 8
+      },
+      "libpcap": {
+        "selective_total": 1348,
+        "delta_vs_symqemu": 109,
+        "delta_vs_full_symcc": -6,
+        "delta_vs_afl_pp": -7,
+        "delta_vs_afl_cmplog": -31,
+        "selective_minus_symqemu": 126,
+        "selective_minus_greybox_union": 0,
+        "selective_minus_all_other_arms": 0,
+        "symqemu_minus_selective": 17
+      },
+      "libpng": {
+        "selective_total": 1255,
+        "delta_vs_symqemu": 117,
+        "delta_vs_full_symcc": 100,
+        "delta_vs_afl_pp": 89,
+        "delta_vs_afl_cmplog": 23,
+        "selective_minus_symqemu": 132,
+        "selective_minus_greybox_union": 103,
+        "selective_minus_all_other_arms": 86,
+        "symqemu_minus_selective": 15
+      },
+      "zlib": {
+        "selective_total": 294,
+        "delta_vs_symqemu": 11,
+        "delta_vs_full_symcc": 2,
+        "delta_vs_afl_pp": -18,
+        "delta_vs_afl_cmplog": -17,
+        "selective_minus_symqemu": 12,
+        "selective_minus_greybox_union": 1,
+        "selective_minus_all_other_arms": 1,
+        "symqemu_minus_selective": 1
+      }
+    }
+  },
+  "rq2_equal_wall_300s": {
+    "protocol": "300s wall-clock per arm on locked BIND9 v9.20.22 and Unbound 1.24.2 (r=1, seed=1337), 3-run intersected denoised afl-showmap -e -C; ResolverFuzz & ResolFuzz native runs exported to DST1 and replayed through identical locked binaries.",
+    "rows": [
+      {
+        "target": "bind9",
+        "arm": "afl_pp",
+        "category": "in_process_2core_300s",
+        "wall_sec": 303,
+        "stable_unique_edges": 4474,
+        "valid_corpus_size": 1150,
+        "corpus_imported": 23,
+        "helper_queue_files": 0,
+        "execs_done": 358647,
+        "total_cpu_sec": 20.4
+      },
+      {
+        "target": "bind9",
+        "arm": "afl_cmplog",
+        "category": "in_process_2core_300s",
+        "wall_sec": 306,
+        "stable_unique_edges": 4241,
+        "valid_corpus_size": 1058,
+        "corpus_imported": 45,
+        "helper_queue_files": 0,
+        "execs_done": 260702,
+        "total_cpu_sec": 193.42
+      },
+      {
+        "target": "bind9",
+        "arm": "afl_dst1_mutator",
+        "category": "in_process_2core_300s",
+        "wall_sec": 304,
+        "stable_unique_edges": 4254,
+        "valid_corpus_size": 728,
+        "corpus_imported": 12,
+        "helper_queue_files": 0,
+        "execs_done": 172378,
+        "total_cpu_sec": 321.41
+      },
+      {
+        "target": "bind9",
+        "arm": "full_symcc_afl",
+        "category": "in_process_2core_300s",
+        "wall_sec": 302,
+        "stable_unique_edges": 4335,
+        "valid_corpus_size": 535,
+        "corpus_imported": 3,
+        "helper_queue_files": 29,
+        "execs_done": 82039,
+        "total_cpu_sec": 224.9
+      },
+      {
+        "target": "bind9",
+        "arm": "selective_symcc_afl",
+        "category": "in_process_2core_300s",
+        "wall_sec": 304,
+        "stable_unique_edges": 4192,
+        "valid_corpus_size": 475,
+        "corpus_imported": 10,
+        "helper_queue_files": 78,
+        "execs_done": 69566,
+        "total_cpu_sec": 232.99
+      },
+      {
+        "target": "bind9",
+        "arm": "resolverfuzz_e2e_300s",
+        "category": "third_party_docker_300s",
+        "wall_sec": 329,
+        "stable_unique_edges": 3175,
+        "valid_corpus_size": 79,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 79,
+        "total_cpu_sec": null
+      },
+      {
+        "target": "bind9",
+        "arm": "resolverfuzz_gen500_upper",
+        "category": "third_party_grammar_upper_bound",
+        "wall_sec": null,
+        "stable_unique_edges": 3410,
+        "valid_corpus_size": 500,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 500,
+        "total_cpu_sec": null
+      },
+      {
+        "target": "bind9",
+        "arm": "resolfuzz_300s",
+        "category": "third_party_podman_300s_active",
+        "wall_sec": 390.57,
+        "stable_unique_edges": 3484,
+        "valid_corpus_size": 835,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 2010,
+        "total_cpu_sec": null
+      },
+      {
+        "target": "unbound",
+        "arm": "afl_pp",
+        "category": "in_process_2core_300s",
+        "wall_sec": 311,
+        "stable_unique_edges": 2871,
+        "valid_corpus_size": 151,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 3386,
+        "total_cpu_sec": 39.12
+      },
+      {
+        "target": "unbound",
+        "arm": "afl_cmplog",
+        "category": "in_process_2core_300s",
+        "wall_sec": 311,
+        "stable_unique_edges": 2898,
+        "valid_corpus_size": 159,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 3043,
+        "total_cpu_sec": 49.96
+      },
+      {
+        "target": "unbound",
+        "arm": "afl_dst1_mutator",
+        "category": "in_process_2core_300s",
+        "wall_sec": 311,
+        "stable_unique_edges": 2754,
+        "valid_corpus_size": 66,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 2713,
+        "total_cpu_sec": 58.65
+      },
+      {
+        "target": "unbound",
+        "arm": "full_symcc_afl",
+        "category": "in_process_2core_300s",
+        "wall_sec": 318,
+        "stable_unique_edges": 2910,
+        "valid_corpus_size": 100,
+        "corpus_imported": 23,
+        "helper_queue_files": 28,
+        "execs_done": 1411,
+        "total_cpu_sec": 171.04
+      },
+      {
+        "target": "unbound",
+        "arm": "selective_symcc_afl",
+        "category": "in_process_2core_300s",
+        "wall_sec": 316,
+        "stable_unique_edges": 2907,
+        "valid_corpus_size": 84,
+        "corpus_imported": 11,
+        "helper_queue_files": 23,
+        "execs_done": 1401,
+        "total_cpu_sec": 181.74
+      },
+      {
+        "target": "unbound",
+        "arm": "resolverfuzz_e2e_300s",
+        "category": "third_party_docker_300s",
+        "wall_sec": 329,
+        "stable_unique_edges": 2835,
+        "valid_corpus_size": 79,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 79,
+        "total_cpu_sec": null
+      },
+      {
+        "target": "unbound",
+        "arm": "resolverfuzz_gen500_upper",
+        "category": "third_party_grammar_upper_bound",
+        "wall_sec": null,
+        "stable_unique_edges": 2981,
+        "valid_corpus_size": 500,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 500,
+        "total_cpu_sec": null
+      },
+      {
+        "target": "unbound",
+        "arm": "resolfuzz_300s",
+        "category": "third_party_podman_300s_active",
+        "wall_sec": 390.57,
+        "stable_unique_edges": 2862,
+        "valid_corpus_size": 835,
+        "corpus_imported": 0,
+        "helper_queue_files": 0,
+        "execs_done": 2010,
+        "total_cpu_sec": null
+      }
+    ],
+    "exclusive_edges": {
+      "bind9": {
+        "selective_total": 4192,
+        "selective_minus_greybox_union": 6,
+        "selective_minus_third_party_300s_union": 775,
+        "selective_minus_all_other_arms": 6,
+        "selective_minus_full_symcc": 29,
+        "full_symcc_minus_selective": 172
+      },
+      "unbound": {
+        "selective_total": 2907,
+        "selective_minus_greybox_union": 34,
+        "selective_minus_third_party_300s_union": 77,
+        "selective_minus_all_other_arms": 1,
+        "selective_minus_full_symcc": 5,
+        "full_symcc_minus_selective": 8
+      }
+    },
+    "resolverfuzz_native": {
+      "wall_sec": 329,
+      "completed_rounds": 79,
+      "e2e_dst1_exported": 79,
+      "bind9_responses": 79,
+      "unbound_responses": 79,
+      "bind9_crashes": 0,
+      "unbound_crashes": 0,
+      "response_diffs_bind9_vs_unbound": 73,
+      "cache_hits_bind9_9_18_0": 25,
+      "cache_hits_unbound_1_16_0": 12,
+      "gen_upper_bound_requested": 500,
+      "gen_upper_bound_exported": 500,
+      "replayed_denoised_edges": {
+        "bind9_v9_20_22_e2e_300s": 3175,
+        "unbound_1_24_2_e2e_300s": 2835,
+        "bind9_v9_20_22_gen500_upper_bound": 3410,
+        "unbound_1_24_2_gen500_upper_bound": 2981
+      }
+    },
+    "resolfuzz_native": {
+      "timing": {
+        "returncode": -9,
+        "total_wall_sec": 571.18,
+        "calibration_sec": 180.62,
+        "active_fuzzing_sec": 390.57
+      },
+      "fuzz_case_count": 2010,
+      "population_size": 1980,
+      "fingerprints": 141,
+      "native_llvm_coverage": {
+        "bind9": {
+          "edges": 74129,
+          "explored_edges": 3334,
+          "progress_fuzz_case_count": 111
+        },
+        "unbound": {
+          "edges": 23761,
+          "explored_edges": 1906,
+          "progress_fuzz_case_count": 71
+        }
+      },
+      "executor_stats": {
+        "bind9": {
+          "queue_capacity": 3,
+          "queue_len": 0,
+          "total_spawned": 342,
+          "total_errors": 0,
+          "curr_errors": 0,
+          "min_timeout": {
+            "secs": 10,
+            "nanos": 0
+          },
+          "spawn_timeout": {
+            "secs": 0,
+            "nanos": 989848280
+          }
+        },
+        "unbound": {
+          "queue_capacity": 3,
+          "queue_len": 1,
+          "total_spawned": 348,
+          "total_errors": 0,
+          "curr_errors": 0,
+          "min_timeout": {
+            "secs": 10,
+            "nanos": 0
+          },
+          "spawn_timeout": {
+            "secs": 0,
+            "nanos": 425141753
+          }
+        }
+      },
+      "oracles": {
+        "bind9": {
+          "crashed_resolver_count": 0,
+          "excessive_queries_count": 0,
+          "excessive_answer_records_count": 0,
+          "duplicate_records_count": 0,
+          "fake_data_count": 0,
+          "responds_to_response_count": 0
+        },
+        "unbound": {
+          "crashed_resolver_count": 0,
+          "excessive_queries_count": 0,
+          "excessive_answer_records_count": 0,
+          "duplicate_records_count": 0,
+          "fake_data_count": 0,
+          "responds_to_response_count": 0
+        }
+      },
+      "differences_summary": {
+        "total": 2010,
+        "no_diff": 0,
+        "insignificant": 756,
+        "significant": 1254,
+        "repro_no_diff": 0,
+        "repro_insignificant": 3,
+        "repro_significant_other": 19,
+        "repro_significant": 1207,
+        "per_diff_kind": {
+          "ResolverName": 756,
+          "DnsId": 717,
+          "IncomparableCounters": 756,
+          "MetaDiff": 37,
+          "NonINRecursion": 35,
+          "CookiesUnsupported": 648,
+          "TodoCacheIgnoredForNow": 5,
+          "ServFailOnWrongAuthnsAnswerType": 423,
+          "ServFailOnWrongAuthnsAnswerClass": 28,
+          "FormErrOnTruncatedQuery": 4,
+          "ClientQueryWithoutRdBit": 17,
+          "ExtendedErrorsUnsupported": 24,
+          "TrailingRetransmissions": 31,
+          "Bind9NotImpMissingQuerySection": 6,
+          "UnboundFormErrCopiesAdAndAa": 3,
+          "QnameMinimalization": 10,
+          "BindErrorsHaveHardcodedValues": 8
+        },
+        "per_diff_category": {
+          "Incomparable": 756,
+          "MissingFeatures": 672,
+          "Metadata": 756,
+          "ErrorHandling": 439,
+          "Configuration": 52,
+          "UpstreamQueries": 41
+        }
+      },
+      "exported_unique_dst1": 835,
+      "replayed_denoised_edges": {
+        "bind9_v9_20_22": 3484,
+        "unbound_1_24_2": 2862
+      }
+    }
+  }
+}

@@ -30,6 +30,7 @@
 - `benchmarks/harnesses/`：独立 C harness（`stdin_driver_main.c`、`dnsmasq_fuzz.c`、`libpcap_fuzz.c`、`libpng_fuzz.c`、`zlib_fuzz.c`、`generate_benchmark_seeds.c`）
 - `benchmarks/seeds/<target>/`：全部 7 目标的锁定最小多样化种子集
 - `benchmarks/smoke_pregate_report.json`：Pre-Gate B 7/7 目标端到端冒烟验证固化报告
+- `benchmarks/third_party_pilot_report.json`：三套第三方容器基线（`SymQEMU`、`ResolverFuzz`、`ResolFuzz`）与 5 套内部实验臂完整受控对照试点结果固化 JSON（完整分析报告见 [`docs/ThirdPartyControlledComparisonReport.md`](../docs/ThirdPartyControlledComparisonReport.md)）
 - `resolvers.lock.json`：兼容 `named_experiment/` 与 `dnslab_core` 单元测试的解析器锁定清单
 - `subjects/`、`runs/`、`results/`（本地生成，不入库）：拉取的源码/构建树、临时运行目录与 RQ1/RQ2/RQ3 统计结果
 
@@ -42,6 +43,6 @@
 | `scripts/build_structured_benchmarks.sh` | 拉取锁定源码、校验 `.patch` & 种子 SHA-256、构建或校验 21 个二进制 | `bash scripts/build_structured_benchmarks.sh --verify-only` |
 | `scripts/run_smoke_pregate.sh` | Pre-Gate B 7 目标端到端冒烟（选择性污点 + 0 头部篡改 + 实时 `-F` 导入） | `bash scripts/run_smoke_pregate.sh --reuse-passed` |
 | `scripts/run_rq1_solver_timeout_sensitivity.sh` | RQ1 BIND9 求解器超时敏感性扫描（`{100,250,500,1000,10000}` ms）与 4 档粒度对照 | `bash scripts/run_rq1_solver_timeout_sensitivity.sh --reuse-completed` |
-| `scripts/run_equal_wall_benchmark.sh` | 单次 2 核等墙钟公平基准（5 臂、`AFL_OLD_CHILD_SYNC=1`、3 次交集去噪） | `bash scripts/run_equal_wall_benchmark.sh --target libpng --arm selective_symcc_afl --wall-sec 600 --output-dir ...` |
-| `scripts/run_server_24h_campaigns.sh` | 多核服务器 RQ2 / RQ3 24h × 3 批量并行编排与自动 `equal-wall-aggregate` 统计汇总 | `bash scripts/run_server_24h_campaigns.sh --suite rq2 --parallel-slots 8 --reuse-completed` |
-| `scripts/run_third_party_baseline.sh` | 第三方基线宿主机前置条件 fail-closed 探测 | `bash scripts/run_third_party_baseline.sh --baseline all --output-dir ... --probe-only` |
+| `scripts/run_equal_wall_benchmark.sh` | 单次 2 核等墙钟公平基准（5 套内部臂 + `--arm symqemu_afl`、`AFL_OLD_CHILD_SYNC=1`、3 次交集去噪） | `bash scripts/run_equal_wall_benchmark.sh --target libpng --arm selective_symcc_afl --wall-sec 600 --output-dir ...` |
+| `scripts/run_server_24h_campaigns.sh` | 多核服务器 RQ2 / RQ3 24h × 3 批量并行编排与自动 `equal-wall-aggregate` 统计汇总（支持 `--include-third-party` 纳入已就绪容器基线） | `bash scripts/run_server_24h_campaigns.sh --suite rq2 --parallel-slots 8 --include-third-party --reuse-completed` |
+| `scripts/run_third_party_baseline.sh` | 第三方基线（`SymQEMU` / `ResolverFuzz` / `ResolFuzz`）探测、容器/目标镜像构建、受控等墙钟运行与单语料对照，输出 `equal-wall-aggregate` 兼容产物 | `bash scripts/run_third_party_baseline.sh --baseline all --mode probe --output-dir ...` |

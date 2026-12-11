@@ -224,7 +224,7 @@ bash scripts/run_equal_wall_benchmark.sh \
   --output-dir experiments/runs/demo_bind9_full
 ```
 
-可选 `--arm`：`afl_pp` | `afl_cmplog` | `afl_dst1_mutator`（DNS 目标）| `full_symcc_afl` | `selective_symcc_afl`。
+可选 `--arm`：`afl_pp` | `afl_cmplog` | `afl_dst1_mutator`（DNS 目标）| `full_symcc_afl` | `selective_symcc_afl` | `symqemu_afl`（RQ3 第三方容器对照，自动委托至 `scripts/run_third_party_baseline.sh`）。
 
 ### 4.6 多核服务器正式 24h × 3 批量实验（RQ2 & RQ3）
 
@@ -232,43 +232,75 @@ bash scripts/run_equal_wall_benchmark.sh \
 
 ```bash
 # RQ2：bind9, unbound × 5 arms × 3 repeats × 24h（例如 32 核服务器可设 --parallel-slots 12）
+# 若宿主机已构建 ResolverFuzz / ResolFuzz 镜像，追加 --include-third-party 即可一并运行并汇总
 bash scripts/run_server_24h_campaigns.sh \
   --suite rq2 \
   --wall-sec 86400 \
   --repeats 3 \
   --sample-interval-sec 1800 \
   --parallel-slots 8 \
+  --include-third-party \
   --reuse-completed
 
 # RQ3：c-ares, libpcap, libpng, zlib × 4 arms × 3 repeats × 24h
+# 追加 --include-third-party 将自动纳入 symqemu_afl（若宿主机 Docker 与 SymQEMU 镜像就绪）
 bash scripts/run_server_24h_campaigns.sh \
   --suite rq3 \
   --wall-sec 86400 \
   --repeats 3 \
   --sample-interval-sec 1800 \
   --parallel-slots 8 \
+  --include-third-party \
   --reuse-completed
 ```
 
 脚本结束时自动调用 `dnslabctl equal-wall-aggregate` 生成统计汇总（中位数、IQR、Mann-Whitney U $p$ 值、Vargha-Delaney $\hat{A}_{12}$、独占边差集与时间序列均值）。
 
-### 4.7 独立调用 `dnslabctl equal-wall-aggregate` 与第三方基线探测
+### 4.7 独立调用 `dnslabctl equal-wall-aggregate` 与第三方容器基线（SymQEMU / ResolverFuzz / ResolFuzz）
 
 ```bash
-# 对任意一批 run_result.json 执行非参数统计汇总
+# 对任意一批 runs_manifest.json 执行非参数统计汇总
 ./build/linux/x86_64/release/dnslabctl equal-wall-aggregate \
-  --run-json experiments/results/rq2/runs/bind9/afl_pp/r1/run_result.json \
-  --run-json experiments/results/rq2/runs/bind9/selective_symcc_afl/r1/run_result.json \
-  --output-dir experiments/results/rq2/summary \
-  --baseline-arm afl_pp \
-  --treatment-arm selective_symcc_afl
+  --input experiments/results/rq2/runs_manifest.json \
+  --output-dir experiments/results/rq2
 
-# 探测锁定第三方基线（ResolverFuzz / ResolFuzz / SymQEMU）的宿主机前置条件（fail-closed）
+# 1) 探测锁定第三方基线（ResolverFuzz / ResolFuzz / SymQEMU）的宿主机前置条件（fail-closed，--probe-only 兼容）
 bash scripts/run_third_party_baseline.sh \
   --baseline all \
-  --output-dir experiments/runs/baseline_probe \
-  --probe-only
+  --mode probe \
+  --output-dir experiments/runs/baseline_probe
+
+# 2) 构建三套第三方基线的容器镜像与目标（SymQEMU Docker + 4 个 plain ELF；ResolverFuzz 5 镜像 + venv；ResolFuzz Rust + Podman 镜像）
+bash scripts/run_third_party_baseline.sh \
+  --baseline all \
+  --mode build \
+  --output-dir experiments/runs/baseline_build
+
+# 3) 运行 RQ3 SymQEMU 单语料对照（60s/seed 上限，输出 3 次交集去噪边增益与头部保留率）
+bash scripts/run_third_party_baseline.sh \
+  --baseline symqemu \
+  --mode single-corpus \
+  --target libpng \
+  --per-seed-timeout 60 \
+  --output-dir experiments/runs/tp_symqemu_single_libpng
+
+# 4) 运行 RQ3 2 核等墙钟 SymQEMU + AFL++ 对照（直接产出 run_result.json + denoised_edges.txt + timeseries.tsv）
+bash scripts/run_equal_wall_benchmark.sh \
+  --target libpng \
+  --arm symqemu_afl \
+  --wall-sec 180 \
+  --output-dir experiments/runs/tp_symqemu_afl_libpng
+
+# 5) 运行 RQ2 ResolverFuzz / ResolFuzz 端到端容器对照并重放至本地锁定 BIND9/Unbound 评分
+bash scripts/run_third_party_baseline.sh \
+  --baseline resolverfuzz --mode run --wall-sec 300 \
+  --output-dir experiments/runs/tp_resolverfuzz_300s
+bash scripts/run_third_party_baseline.sh \
+  --baseline resolfuzz --mode run --wall-sec 300 \
+  --output-dir experiments/runs/tp_resolfuzz_300s
 ```
+
+> **试点对照实证记录**：在本地 Docker + Podman 上完成的全部三套第三方基线对照结果已固化至 [`experiments/benchmarks/third_party_pilot_report.json`](../experiments/benchmarks/third_party_pilot_report.json)，完整分析与服务器 24h×3 扩展命令见 [`docs/ThirdPartyControlledComparisonReport.md`](ThirdPartyControlledComparisonReport.md)。
 
 ---
 
@@ -365,4 +397,4 @@ bash scripts/run_third_party_baseline.sh \
 | `AFL_OLD_CHILD_SYNC=1` | `afl-fuzz` | 绕过 AFL++ 5.03c futex `AFL_FINAL_SYNC` 竞态，保障 `-F` 外部队列稳定导入 |
 | `SYMCC_NO_SYMBOLIC_INPUT=1` | `runtime/` | 关闭符号化（构建期自举或纯具体执行时使用） |
 
-更多底层 SymCC 编译与运行时选项见 [`docs/Configuration.txt`](Configuration.txt)；相关文献定位见 [`docs/SelectiveDSELiteratureNotes.md`](SelectiveDSELiteratureNotes.md)；阶段 2 实证报告见 [`docs/Phase2GoNoGoReport.md`](Phase2GoNoGoReport.md)。
+更多底层 SymCC 编译与运行时选项见 [`docs/Configuration.txt`](Configuration.txt)；相关文献定位见 [`docs/SelectiveDSELiteratureNotes.md`](SelectiveDSELiteratureNotes.md)；阶段 2 实证报告见 [`docs/Phase2GoNoGoReport.md`](Phase2GoNoGoReport.md)；第三方容器基线受控对照试点报告见 [`docs/ThirdPartyControlledComparisonReport.md`](ThirdPartyControlledComparisonReport.md)。
