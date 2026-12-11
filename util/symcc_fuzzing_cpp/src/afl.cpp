@@ -66,12 +66,16 @@ static std::size_t parse_map_size_from_fuzzer_stats(const std::filesystem::path&
 bool AflMap::merge(const std::vector<std::uint8_t>& other_raw) {
   std::vector<std::uint8_t> other = other_raw;
   normalize_in_place(other);
+  return merge_normalized(other);
+}
 
+bool AflMap::merge_normalized(const std::vector<std::uint8_t>& normalized) {
   if (!data_.has_value()) {
-    data_ = std::move(other);
+    data_ = normalized;
     return true;
   }
 
+  std::vector<std::uint8_t> other = normalized;
   // If AFL++ map size changes (e.g. AFL_MAP_SIZE), be resilient.
   if (data_->size() != other.size()) {
     const auto old_size = data_->size();
@@ -91,6 +95,70 @@ bool AflMap::merge(const std::vector<std::uint8_t>& other_raw) {
     }
   }
   return interesting;
+}
+
+bool AflMap::has_new_bits(const std::vector<std::uint8_t>& other_raw) const {
+  if (!data_.has_value()) {
+    for (const auto v : other_raw) {
+      if (v != 0) return true;
+    }
+    return false;
+  }
+  const std::size_t known_size = data_->size();
+  for (std::size_t i = 0; i < other_raw.size(); ++i) {
+    const auto nw = classify_hitcount(other_raw[i]);
+    if (nw == 0) continue;
+    const std::uint8_t known = (i < known_size) ? (*data_)[i] : 0;
+    if ((known | nw) != known) return true;
+  }
+  return false;
+}
+
+bool AflMap::has_new_edges(const std::vector<std::uint8_t>& other_raw) const {
+  if (!data_.has_value()) {
+    for (const auto v : other_raw) {
+      if (v != 0) return true;
+    }
+    return false;
+  }
+  const std::size_t known_size = data_->size();
+  for (std::size_t i = 0; i < other_raw.size(); ++i) {
+    if (other_raw[i] == 0) continue;
+    const std::uint8_t known = (i < known_size) ? (*data_)[i] : 0;
+    if (known == 0) return true;
+  }
+  return false;
+}
+
+bool AflMap::merge_edges_only(const std::vector<std::uint8_t>& other_raw) {
+  std::vector<std::uint8_t> other = other_raw;
+  normalize_in_place(other);
+  if (!data_.has_value()) {
+    bool any = false;
+    for (const auto v : other) {
+      if (v != 0) {
+        any = true;
+        break;
+      }
+    }
+    data_ = std::move(other);
+    return any;
+  }
+  if (data_->size() != other.size()) {
+    const auto sz = std::max(data_->size(), other.size());
+    data_->resize(sz, 0);
+    other.resize(sz, 0);
+  }
+  bool new_edge = false;
+  for (std::size_t i = 0; i < data_->size(); ++i) {
+    auto& known = (*data_)[i];
+    const auto nw = other[i];
+    if (nw != 0 && known == 0) {
+      new_edge = true;
+    }
+    known = static_cast<std::uint8_t>(known | nw);
+  }
+  return new_edge;
 }
 
 std::uint8_t AflMap::classify_hitcount(std::uint8_t v) {
@@ -330,6 +398,78 @@ AflShowmapResult AflConfig::run_showmap(
     return {AflShowmapResult::Kind::Crash, std::nullopt};
   }
   throw std::runtime_error("Unexpected return code from afl-showmap: " + std::to_string(pr.exit_code));
+}
+
+std::optional<std::vector<std::uint8_t>> AflConfig::read_afl_fuzz_bitmap() const {
+  const auto bitmap_path = fuzzer_output_dir / "fuzz_bitmap";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(bitmap_path, ec) || ec) {
+    return std::nullopt;
+  }
+  std::ifstream in(bitmap_path, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+  if (buf.empty()) return std::nullopt;
+  // AFL++ fuzz_bitmap stores virgin_bits (0xFF = untouched, cleared bits = seen buckets).
+  for (auto& b : buf) {
+    b = static_cast<std::uint8_t>(~b);
+  }
+  return buf;
+}
+
+AflShowmapResult AflConfig::run_showmap_batch(
+    const std::filesystem::path& text_map_out,
+    const std::filesystem::path& corpus_dir,
+    bool edge_only) const {
+  std::vector<std::string> argv;
+  argv.push_back(showmap_path.string());
+  if (use_qemu_mode) argv.push_back("-Q");
+  argv.push_back("-q");
+  if (edge_only) argv.push_back("-e");
+  argv.insert(argv.end(), {"-t", "5000", "-m", "none", "-C",
+                           "-i", corpus_dir.string(), "-o", text_map_out.string(), "--"});
+  argv.insert(argv.end(), target_command.begin(), target_command.end());
+
+  std::map<std::string, std::string> env;
+  env["AFL_MAP_SIZE"] = std::to_string(map_size);
+  env["AFL_MAPSIZE"] = std::to_string(map_size);
+
+  auto working_dir = fuzzer_output_dir.parent_path();
+  auto pr = run_process(argv, env, std::nullopt, false, working_dir);
+  if (pr.exit_code == 1) {
+    return {AflShowmapResult::Kind::Hang, std::nullopt};
+  }
+  if (pr.exit_code == 2) {
+    return {AflShowmapResult::Kind::Crash, std::nullopt};
+  }
+  if (pr.exit_code != 0) {
+    return {AflShowmapResult::Kind::Hang, std::nullopt};
+  }
+
+  std::ifstream in(text_map_out);
+  if (!in) {
+    return {AflShowmapResult::Kind::Hang, std::nullopt};
+  }
+  std::vector<std::uint8_t> bmp(map_size, 0);
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto sep = line.find(':');
+    if (sep == std::string::npos) continue;
+    try {
+      const auto edge = static_cast<std::size_t>(std::stoul(line.substr(0, sep)));
+      const auto count = static_cast<unsigned long>(std::stoul(line.substr(sep + 1)));
+      if (edge >= bmp.size()) {
+        if (edge >= (1u << 29)) continue;
+        bmp.resize(edge + 1, 0);
+      }
+      const std::uint8_t val = (count > 255ul) ? 255u : static_cast<std::uint8_t>(count);
+      if (val > bmp[edge]) bmp[edge] = val;
+    } catch (...) {
+      continue;
+    }
+  }
+  return {AflShowmapResult::Kind::Success, std::move(bmp)};
 }
 
 bool AflConfig::copy_to_afl_queue(const std::filesystem::path& testcase,

@@ -88,9 +88,12 @@ wait_for_slot() {
 				wait "$p"
 			fi
 		done
-		ACTIVE_PIDS=("${next_pids[@]}")
-		[ "${#ACTIVE_PIDS[@]}" -ge "$PARALLEL_SLOTS" ] && sleep 2
+		ACTIVE_PIDS=("${next_pids[@]+"${next_pids[@]}"}")
+		if [ "${#ACTIVE_PIDS[@]}" -ge "$PARALLEL_SLOTS" ]; then
+			sleep 2
+		fi
 	done
+	return 0
 }
 
 RUN_JSONS=()
@@ -140,10 +143,14 @@ for target in "${TARGETS[@]}"; do
 		other_union="$OUT_ROOT/exclusive/${target}_other_than_${arm}.edges"
 		: >"$other_union"
 		for oarm in "${ARMS[@]}"; do
-			[ "$oarm" = "$arm" ] && continue
+			if [ "$oarm" = "$arm" ]; then
+				continue
+			fi
 			for orep in $(seq 1 "$REPEATS"); do
 				oef="$OUT_ROOT/runs/${target}/${oarm}/r${orep}/denoised_edges.txt"
-				[ -f "$oef" ] && cat "$oef" >>"$other_union"
+				if [ -f "$oef" ]; then
+					cat "$oef" >>"$other_union"
+				fi
 			done
 		done
 		sort -u "$other_union" -o "$other_union"
@@ -154,7 +161,9 @@ for target in "${TARGETS[@]}"; do
 			: >"$sel_union"
 			for srep in $(seq 1 "$REPEATS"); do
 				sef="$OUT_ROOT/runs/${target}/${arm}/r${srep}/denoised_edges.txt"
-				[ -f "$sef" ] && cat "$sef" >>"$sel_union"
+				if [ -f "$sef" ]; then
+					cat "$sef" >>"$sel_union"
+				fi
 			done
 			sort -u "$sel_union" -o "$sel_union"
 
@@ -163,7 +172,9 @@ for target in "${TARGETS[@]}"; do
 			for garm in afl_pp afl_cmplog afl_dst1_mutator; do
 				for grep_i in $(seq 1 "$REPEATS"); do
 					gef="$OUT_ROOT/runs/${target}/${garm}/r${grep_i}/denoised_edges.txt"
-					[ -f "$gef" ] && cat "$gef" >>"$non_sel_greybox"
+					if [ -f "$gef" ]; then
+						cat "$gef" >>"$non_sel_greybox"
+					fi
 				done
 			done
 			sort -u "$non_sel_greybox" -o "$non_sel_greybox"

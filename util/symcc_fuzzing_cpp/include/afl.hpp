@@ -32,6 +32,18 @@ class AflMap {
   // new information (as defined by AFL++ hitcount bucketing).
   bool merge(const std::vector<std::uint8_t>& other);
 
+  // Merge an already hitcount-bucketed bitmap (e.g., inverted AFL++ fuzz_bitmap).
+  bool merge_normalized(const std::vector<std::uint8_t>& normalized);
+
+  // Non-mutating check whether a raw bitmap contains any new bucket bits.
+  bool has_new_bits(const std::vector<std::uint8_t>& other_raw) const;
+
+  // Non-mutating check whether a raw bitmap hits any previously-unseen edge (0 -> non-zero).
+  bool has_new_edges(const std::vector<std::uint8_t>& other_raw) const;
+
+  // Merge raw bitmap, returning true only if at least one previously-unseen edge was hit.
+  bool merge_edges_only(const std::vector<std::uint8_t>& other_raw);
+
   const std::optional<std::vector<std::uint8_t>>& data() const { return data_; }
 
  private:
@@ -70,6 +82,14 @@ struct AflConfig {
                               const std::filesystem::path& testcase,
                               const std::optional<std::filesystem::path>& response_tail_sample =
                                   std::nullopt) const;
+
+  // Read AFL++ live fuzz_bitmap (virgin_bits) and invert into normalized seen-bits mask.
+  std::optional<std::vector<std::uint8_t>> read_afl_fuzz_bitmap() const;
+
+  // Batch afl-showmap -C over a directory of testcases (parses edge:count text map).
+  AflShowmapResult run_showmap_batch(const std::filesystem::path& text_map_out,
+                                     const std::filesystem::path& corpus_dir,
+                                     bool edge_only = false) const;
   
   // 将新测试用例复制到 AFL 队列中，让 AFL 也能使用；失败时返回 false 并填充 error_out
   bool copy_to_afl_queue(const std::filesystem::path& testcase,
