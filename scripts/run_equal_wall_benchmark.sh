@@ -349,8 +349,9 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 		helper_t_args=(-t "$HELPER_SHOWMAP_TARGET_CSV")
 	fi
 	if [ "$TARGET" = "bind9" ] || [ "$TARGET" = "unbound" ]; then
-		helper_t_args+=(--require-poison-eligible)
+		helper_t_args+=(--require-dst1-wire)
 	fi
+	helper_t_args+=(--fast-afl-bitmap --batch-filter-outputs --edge-only-filter --expand-symcc-queue)
 	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
 		-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_SELECTIVE_RESPONSE_INDEX \
 		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \

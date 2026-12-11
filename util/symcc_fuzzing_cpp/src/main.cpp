@@ -453,6 +453,12 @@ struct CLI {
   std::string response_tail_placeholder = "@@RESP_TAIL@@";
   std::optional<std::string> response_tail_env;
   bool require_poison_eligible = false;
+  bool require_dst1_wire = false;
+  bool fast_afl_bitmap = false;
+  bool batch_filter_outputs = false;
+  bool edge_only_filter = false;
+  bool expand_symcc_queue = false;
+  int max_expand_depth = 3;
   bool foreign_sync_only = false;
   std::optional<std::filesystem::path> symcc_dir_override;
 };
@@ -472,6 +478,18 @@ static void usage() {
       << "  -e <name>    Optional env var name to pass response-tail sample path\n"
       << "  --require-poison-eligible\n"
       << "               Reject non-DST1 or poison-ineligible inputs and outputs\n"
+      << "  --require-dst1-wire\n"
+      << "               Require valid DST1 wire framing on inputs (do not drop coverage-increasing outputs)\n"
+      << "  --fast-afl-bitmap\n"
+      << "               Sync AFL coverage baseline from AFL++ live fuzz_bitmap instead of per-file afl-showmap\n"
+      << "  --batch-filter-outputs\n"
+      << "               Deduplicate and batch-filter SymCC outputs via divide-and-conquer afl-showmap -C\n"
+      << "  --edge-only-filter\n"
+      << "               Ignore hitcount-only fluctuations during output filtering (stage only brand-new edges)\n"
+      << "  --expand-symcc-queue\n"
+      << "               When AFL queue has no new eligible seeds, expand staged SymCC queue seeds\n"
+      << "  --max-expand-depth <N>\n"
+      << "               Maximum multi-hop expansion depth from SymCC queue (default: 3)\n"
       << "  --foreign-sync-only\n"
       << "               Write validated candidates only to the SymCC queue (for AFL++ -F sync); do not write to AFL master/queue\n"
       << "  --symcc-dir <dir>\n"
@@ -516,6 +534,18 @@ static CLI parse_args(int argc, char** argv) {
       }
     } else if (a == "--require-poison-eligible") {
       o.require_poison_eligible = true;
+    } else if (a == "--require-dst1-wire") {
+      o.require_dst1_wire = true;
+    } else if (a == "--fast-afl-bitmap") {
+      o.fast_afl_bitmap = true;
+    } else if (a == "--batch-filter-outputs") {
+      o.batch_filter_outputs = true;
+    } else if (a == "--edge-only-filter") {
+      o.edge_only_filter = true;
+    } else if (a == "--expand-symcc-queue") {
+      o.expand_symcc_queue = true;
+    } else if (a == "--max-expand-depth" && i + 1 < argc) {
+      o.max_expand_depth = std::max(1, std::stoi(argv[++i]));
     } else if (a == "--foreign-sync-only") {
       o.foreign_sync_only = true;
     } else if (a == "--symcc-dir" && i + 1 < argc) {
@@ -555,6 +585,9 @@ struct Stats {
   std::uint64_t high_value_new_interesting = 0;
   std::uint64_t poison_ineligible_inputs = 0;
   std::uint64_t poison_ineligible_outputs = 0;
+  std::uint64_t dst1_wire_ineligible_inputs = 0;
+  std::uint64_t symcc_queue_expansions = 0;
+  std::uint64_t dedup_skipped_outputs = 0;
 
   void add(const SymCCResult& r) {
     if (r.killed) {
@@ -590,6 +623,9 @@ struct Stats {
     out << "high_value_new_interesting: " << high_value_new_interesting << "\n";
     out << "poison_ineligible_inputs: " << poison_ineligible_inputs << "\n";
     out << "poison_ineligible_outputs: " << poison_ineligible_outputs << "\n";
+    out << "dst1_wire_ineligible_inputs: " << dst1_wire_ineligible_inputs << "\n";
+    out << "symcc_queue_expansions: " << symcc_queue_expansions << "\n";
+    out << "dedup_skipped_outputs: " << dedup_skipped_outputs << "\n";
     out << "--------------------------------------------------------------------------------\n";
   }
 };
@@ -614,6 +650,8 @@ struct State {
   std::ofstream stats_file;
   std::uint64_t response_tail_pick_count = 0;
   std::uint64_t afl_bitmap_sequence = 0;
+  std::unordered_set<std::uint64_t> seen_output_hashes;
+  std::unordered_map<std::string, int> symcc_queue_depth;
 };
 
 static State init_state(const std::filesystem::path& symcc_dir) {
@@ -633,7 +671,9 @@ static State init_state(const std::filesystem::path& symcc_dir) {
       now_ms(),
       std::ofstream(symcc_dir / "stats"),
       0,
-      0};
+      0,
+      {},
+      {}};
   if (!s.stats_file) throw std::runtime_error("Failed to open stats file");
   return s;
 }
@@ -1021,12 +1061,141 @@ static geninput::DST1Mutator::ValidationResult validate_poison_eligible_file(
   return geninput::DST1Mutator::validatePoisonEligible(bytes);
 }
 
+static bool validate_dst1_wire_file(const std::filesystem::path& testcase,
+                                    std::string* reason_out = nullptr) {
+  std::ifstream in(testcase, std::ios::binary);
+  if (!in) {
+    if (reason_out) *reason_out = "unreadable";
+    return false;
+  }
+  const std::vector<std::uint8_t> bytes{
+      std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  const auto wire = geninput::DST1Mutator::validateWire(bytes);
+  if (!wire.ok()) {
+    if (reason_out) *reason_out = geninput::DST1Mutator::validationErrorName(wire.Error);
+    return false;
+  }
+  const auto parsed = geninput::DST1Mutator::parse(bytes);
+  if (!parsed.has_value() || parsed->Responses.empty()) {
+    if (reason_out) *reason_out = "missing_response";
+    return false;
+  }
+  for (const auto& resp : parsed->Responses) {
+    if (resp.size() < 12U) {
+      if (reason_out) *reason_out = "response_shorter_than_dns_header";
+      return false;
+    }
+  }
+  return true;
+}
+
+static std::optional<std::uint64_t> hash_file_fnv1a(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::uint64_t h = 14695981039346656037ULL;
+  char buf[4096];
+  while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+    const auto n = static_cast<std::size_t>(in.gcount());
+    for (std::size_t i = 0; i < n; ++i) {
+      h ^= static_cast<std::uint8_t>(buf[i]);
+      h *= 1099511628211ULL;
+    }
+  }
+  return h;
+}
+
+static std::optional<std::filesystem::path> best_expandable_symcc_testcase(
+    const std::filesystem::path& symcc_queue_dir,
+    const std::unordered_set<std::string>& seen,
+    const std::unordered_map<std::string, int>& depth_map,
+    int max_expand_depth,
+    int* picked_depth_out) {
+  std::optional<std::filesystem::path> best;
+  std::optional<TestcaseScore> best_score;
+  int best_depth = 1;
+
+  std::error_code ec;
+  for (auto it = std::filesystem::directory_iterator(symcc_queue_dir, ec);
+       !ec && it != std::filesystem::directory_iterator();
+       it.increment(ec)) {
+    std::error_code type_ec;
+    if (!it->is_regular_file(type_ec) || type_ec) continue;
+    const auto p = it->path();
+    const auto name = p.filename().string();
+    if (name.rfind("id:", 0) != 0 || name.size() < 9) continue;
+    const auto key = canonicalize_testcase_path(p);
+    if (seen.find(key) != seen.end()) continue;
+
+    int depth = 1;
+    if (const auto dit = depth_map.find(key); dit != depth_map.end()) {
+      depth = dit->second;
+    }
+    if (depth >= max_expand_depth) continue;
+
+    // Prefer shallower depth first (encoded via negative depth in semantic_tier slot).
+    auto sc = score_testcase(p, max_expand_depth - depth);
+    if (!best.has_value() || sc > *best_score) {
+      best = p;
+      best_score = sc;
+      best_depth = depth;
+    }
+  }
+
+  if (best.has_value() && picked_depth_out != nullptr) {
+    *picked_depth_out = best_depth;
+  }
+  return best;
+}
+
 static void sync_afl_queue_coverage(
     const AflConfig& afl,
     const std::filesystem::path& bitmap_dir,
     const std::optional<std::filesystem::path>& response_tail_sample,
     State& state,
-    const Logger& log) {
+    const Logger& log,
+    bool fast_afl_bitmap = false) {
+  if (fast_afl_bitmap && !response_tail_sample.has_value()) {
+    if (auto afl_fb = afl.read_afl_fuzz_bitmap(); afl_fb.has_value()) {
+      state.afl_bitmap.merge_normalized(*afl_fb);
+      state.current_bitmap.merge_normalized(*afl_fb);
+      return;
+    }
+    // Before AFL++ writes fuzz_bitmap (first ~1-2 min), batch-scan the queue once if > 16 files.
+    const auto qfiles = afl.queue_testcases();
+    if (qfiles.size() > 16) {
+      const auto batch_dir = bitmap_dir / (".afl_qbatch_" + std::to_string(state.afl_bitmap_sequence++));
+      const auto batch_map = bitmap_dir / (".afl_qbatch_map_" + std::to_string(state.afl_bitmap_sequence++));
+      std::error_code ec;
+      std::filesystem::create_directories(batch_dir, ec);
+      std::size_t copied = 0;
+      for (const auto& tc : qfiles) {
+        const auto key = canonicalize_testcase_path(tc) + "\n<no-response-tail>";
+        if (state.afl_coverage_inputs.find(key) != state.afl_coverage_inputs.end()) continue;
+        const auto dst = batch_dir / (std::to_string(copied++) + "_" + tc.filename().string());
+        std::filesystem::create_hard_link(tc, dst, ec);
+        if (ec) {
+          ec.clear();
+          std::filesystem::copy_file(tc, dst, std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        state.afl_coverage_inputs.insert(key);
+      }
+      if (copied > 0) {
+        try {
+          const auto br = afl.run_showmap_batch(batch_map, batch_dir);
+          if (br.kind == AflShowmapResult::Kind::Success && br.bitmap.has_value()) {
+            state.afl_bitmap.merge(*br.bitmap);
+            state.current_bitmap.merge(*br.bitmap);
+          }
+        } catch (const std::exception& e) {
+          log.warn("Batch AFL queue baseline failed: " + std::string(e.what()));
+        }
+      }
+      std::filesystem::remove_all(batch_dir, ec);
+      std::filesystem::remove(batch_map, ec);
+      return;
+    }
+  }
+
   std::uint64_t scanned = 0;
   std::uint64_t coverage_updates = 0;
   const auto response_tail_key = response_tail_sample.has_value()
@@ -1085,7 +1254,9 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
                                            const Logger& log,
                                            bool require_poison_eligible,
                                            bool foreign_sync_only,
-                                           bool& copied_to_afl) {
+                                           bool& copied_to_afl,
+                                           int parent_depth = 0,
+                                           bool edge_only_filter = false) {
   copied_to_afl = false;
   // log.debug("Processing test case " + testcase.string());
   if (require_poison_eligible) {
@@ -1110,13 +1281,16 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
 
   if (r.kind == AflShowmapResult::Kind::Success && r.bitmap.has_value()) {
     AflMap candidate_bitmap = state.current_bitmap;
-    const bool interesting = candidate_bitmap.merge(*r.bitmap);
+    const bool interesting = edge_only_filter
+                                 ? candidate_bitmap.merge_edges_only(*r.bitmap)
+                                 : candidate_bitmap.merge(*r.bitmap);
     if (interesting) {
       // log.debug("Test case provides new coverage!");
       // 复制到 SymCC 队列
       std::filesystem::path symcc_dst;
       try {
         symcc_dst = copy_testcase(testcase, state.queue, parent);
+        state.symcc_queue_depth[canonicalize_testcase_path(symcc_dst)] = parent_depth + 1;
       } catch (const std::exception& e) {
         log.warn("Failed to copy to SymCC queue: " + std::string(e.what()));
         return TestcaseResult::Uninteresting;
@@ -1156,7 +1330,8 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
   }
   if (foreign_sync_only) {
     try {
-      copy_testcase(testcase, state.queue, parent);
+      const auto symcc_dst = copy_testcase(testcase, state.queue, parent);
+      state.symcc_queue_depth[canonicalize_testcase_path(symcc_dst)] = parent_depth + 1;
       copied_to_afl = true;
     } catch (const std::exception& e) {
       log.warn("Failed to stage crash in SymCC foreign-sync queue: " + std::string(e.what()));
@@ -1173,6 +1348,91 @@ static TestcaseResult process_new_testcase(const std::filesystem::path& testcase
   return TestcaseResult::Crash;
 }
 
+static void filter_batch_outputs(
+    const std::vector<std::filesystem::path>& cases,
+    std::size_t begin,
+    std::size_t end,
+    const std::filesystem::path& parent,
+    const std::filesystem::path& tmp_dir,
+    const std::optional<std::filesystem::path>& response_tail_sample,
+    const AflConfig& afl,
+    State& state,
+    const Logger& log,
+    bool require_poison_eligible,
+    bool foreign_sync_only,
+    int parent_depth,
+    bool edge_only_filter,
+    std::uint64_t& batch_seq,
+    std::uint64_t& num_new_coverage,
+    std::uint64_t& num_interesting) {
+  const std::size_t count = end - begin;
+  if (count == 0) return;
+
+  if (count <= 4) {
+    for (std::size_t i = begin; i < end; ++i) {
+      bool copied_to_afl = false;
+      const auto tr = process_new_testcase(cases[i], parent, tmp_dir, response_tail_sample,
+                                           afl, state, log, require_poison_eligible,
+                                           foreign_sync_only, copied_to_afl, parent_depth,
+                                           edge_only_filter);
+      if (tr == TestcaseResult::New) num_new_coverage += 1;
+      if (copied_to_afl) num_interesting += 1;
+    }
+    return;
+  }
+
+  const auto seq = batch_seq++;
+  const auto batch_dir = tmp_dir / ("batch_" + std::to_string(seq));
+  const auto batch_map = tmp_dir / ("batch_map_" + std::to_string(seq));
+  std::error_code ec;
+  std::filesystem::create_directories(batch_dir, ec);
+  for (std::size_t i = begin; i < end; ++i) {
+    const auto dst = batch_dir / (std::to_string(i - begin) + "_" + cases[i].filename().string());
+    std::filesystem::create_hard_link(cases[i], dst, ec);
+    if (ec) {
+      ec.clear();
+      std::filesystem::copy_file(cases[i], dst, std::filesystem::copy_options::overwrite_existing, ec);
+    }
+  }
+
+  AflShowmapResult br{AflShowmapResult::Kind::Hang, std::nullopt};
+  try {
+    br = afl.run_showmap_batch(batch_map, batch_dir, edge_only_filter);
+  } catch (const std::exception& e) {
+    log.warn("Batch afl-showmap failed, falling back to single-file: " + std::string(e.what()));
+  }
+  std::filesystem::remove_all(batch_dir, ec);
+  std::filesystem::remove(batch_map, ec);
+
+  if (br.kind == AflShowmapResult::Kind::Success && br.bitmap.has_value()) {
+    const bool has_new = edge_only_filter
+                             ? state.current_bitmap.has_new_edges(*br.bitmap)
+                             : state.current_bitmap.has_new_bits(*br.bitmap);
+    if (!has_new) {
+      return;
+    }
+    const std::size_t mid = begin + count / 2;
+    filter_batch_outputs(cases, begin, mid, parent, tmp_dir, response_tail_sample, afl, state,
+                         log, require_poison_eligible, foreign_sync_only, parent_depth,
+                         edge_only_filter, batch_seq, num_new_coverage, num_interesting);
+    filter_batch_outputs(cases, mid, end, parent, tmp_dir, response_tail_sample, afl, state,
+                         log, require_poison_eligible, foreign_sync_only, parent_depth,
+                         edge_only_filter, batch_seq, num_new_coverage, num_interesting);
+    return;
+  }
+
+  // Fallback to single-file evaluation so crashes/hangs are still archived accurately.
+  for (std::size_t i = begin; i < end; ++i) {
+    bool copied_to_afl = false;
+    const auto tr = process_new_testcase(cases[i], parent, tmp_dir, response_tail_sample,
+                                         afl, state, log, require_poison_eligible,
+                                         foreign_sync_only, copied_to_afl, parent_depth,
+                                         edge_only_filter);
+    if (tr == TestcaseResult::New) num_new_coverage += 1;
+    if (copied_to_afl) num_interesting += 1;
+  }
+}
+
 static void test_input(const SymCCInput& input,
                        const SymCC& symcc,
                        const AflConfig& afl,
@@ -1182,7 +1442,11 @@ static void test_input(const SymCCInput& input,
                        int consumed_semantic_tier,
                        bool consumed_retry_budget,
                        bool require_poison_eligible,
-                       bool foreign_sync_only) {
+                       bool foreign_sync_only,
+                       bool fast_afl_bitmap = false,
+                       bool batch_filter_outputs = false,
+                       int parent_depth = 0,
+                       bool edge_only_filter = false) {
   log.info("Running SymCC on request sample " + input.request_sample.string());
   if (input.response_tail_sample.has_value()) {
     log.info("Using response-tail sample " + input.response_tail_sample->string());
@@ -1196,7 +1460,7 @@ static void test_input(const SymCCInput& input,
   std::uint64_t num_new_coverage = 0;
 
   // 覆盖依赖 request 与 response-tail 组合，执行前先合并该组合的 AFL 基线。
-  sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log);
+  sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log, fast_afl_bitmap);
 
   SymCCResult res;
   try {
@@ -1212,20 +1476,40 @@ static void test_input(const SymCCInput& input,
   }
 
   // SymCC 运行期间 AFL 仍可能扩展 queue，判定回流前先更新基线。
-  sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log);
+  sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log, fast_afl_bitmap);
 
-  for (const auto& new_test : res.test_cases) {
-    bool copied_to_afl = false;
-    const auto tr = process_new_testcase(new_test, input.request_sample, tmp_dir,
-                                         input.response_tail_sample, afl, state, log,
-                                         require_poison_eligible, foreign_sync_only,
-                                         copied_to_afl);
-    num_total += 1;
-    if (tr == TestcaseResult::New) {
-      num_new_coverage += 1;
+  if (batch_filter_outputs && !input.response_tail_sample.has_value() && !require_poison_eligible) {
+    std::vector<std::filesystem::path> unique_cases;
+    unique_cases.reserve(res.test_cases.size());
+    for (const auto& new_test : res.test_cases) {
+      num_total += 1;
+      if (const auto h = hash_file_fnv1a(new_test); h.has_value()) {
+        if (!state.seen_output_hashes.insert(*h).second) {
+          state.stats.dedup_skipped_outputs += 1;
+          continue;
+        }
+      }
+      unique_cases.push_back(new_test);
     }
-    if (copied_to_afl) {
-      num_interesting += 1;
+    std::uint64_t batch_seq = 0;
+    filter_batch_outputs(unique_cases, 0, unique_cases.size(), input.request_sample, tmp_dir,
+                         input.response_tail_sample, afl, state, log, require_poison_eligible,
+                         foreign_sync_only, parent_depth, edge_only_filter, batch_seq,
+                         num_new_coverage, num_interesting);
+  } else {
+    for (const auto& new_test : res.test_cases) {
+      bool copied_to_afl = false;
+      const auto tr = process_new_testcase(new_test, input.request_sample, tmp_dir,
+                                           input.response_tail_sample, afl, state, log,
+                                           require_poison_eligible, foreign_sync_only,
+                                           copied_to_afl, parent_depth, edge_only_filter);
+      num_total += 1;
+      if (tr == TestcaseResult::New) {
+        num_new_coverage += 1;
+      }
+      if (copied_to_afl) {
+        num_interesting += 1;
+      }
     }
   }
   if (foreign_sync_only) {
@@ -1361,7 +1645,7 @@ int main(int argc, char** argv) {
     log.info("SymCC directory created: " + symcc_dir.string());
 
     if (!options.response_tail_dir.has_value()) {
-      sync_afl_queue_coverage(afl, symcc_dir, std::nullopt, state, log);
+      sync_afl_queue_coverage(afl, symcc_dir, std::nullopt, state, log, options.fast_afl_bitmap);
     }
 
     SemanticFrontierManager frontier;
@@ -1402,6 +1686,20 @@ int main(int argc, char** argv) {
                                         &high_value_candidates,
                                         &picked_semantic_tier);
       state.stats.high_value_candidates += high_value_candidates;
+      int current_input_depth = 0;
+      bool from_symcc_expansion = false;
+      if (!next.has_value() && options.expand_symcc_queue) {
+        next = best_expandable_symcc_testcase(state.queue.path, effective_seen,
+                                              state.symcc_queue_depth,
+                                              options.max_expand_depth,
+                                              &current_input_depth);
+        if (next.has_value()) {
+          from_symcc_expansion = true;
+          state.stats.symcc_queue_expansions += 1;
+          log.info("Expanding staged SymCC queue seed (depth=" +
+                   std::to_string(current_input_depth) + "): " + next->string());
+        }
+      }
       if (!next.has_value()) {
         // log.debug("Waiting for new test cases...");
         std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -1422,20 +1720,29 @@ int main(int argc, char** argv) {
             record_processed_testcase(state, *next, picked_semantic_tier, false);
             continue;
           }
+        } else if (options.require_dst1_wire) {
+          std::string wire_reason;
+          if (!validate_dst1_wire_file(*next, &wire_reason)) {
+            state.stats.dst1_wire_ineligible_inputs += 1;
+            record_processed_testcase(state, *next, picked_semantic_tier, false);
+            continue;
+          }
         }
         bool consumed_retry_budget = false;
-        if (const auto it = state.processed_files.find(canonical_path_key);
-            it != state.processed_files.end()) {
-          const auto& metadata = it->second;
-          consumed_retry_budget =
-              should_allow_semantic_revisit(metadata, picked_semantic_tier, frontier.retry_limit);
-          if (consumed_retry_budget) {
-            log.info("Allowing semantic frontier revisit for request sample " + next->string() +
-                     " after strict tier promotion (" +
-                     std::to_string(metadata.highest_consumed_tier) + " -> " +
-                     std::to_string(picked_semantic_tier) + ", retry " +
-                     std::to_string(metadata.retry_count + 1) + "/" +
-                     std::to_string(frontier.retry_limit) + ")");
+        if (!from_symcc_expansion) {
+          if (const auto it = state.processed_files.find(canonical_path_key);
+              it != state.processed_files.end()) {
+            const auto& metadata = it->second;
+            consumed_retry_budget =
+                should_allow_semantic_revisit(metadata, picked_semantic_tier, frontier.retry_limit);
+            if (consumed_retry_budget) {
+              log.info("Allowing semantic frontier revisit for request sample " + next->string() +
+                       " after strict tier promotion (" +
+                       std::to_string(metadata.highest_consumed_tier) + " -> " +
+                       std::to_string(picked_semantic_tier) + ", retry " +
+                       std::to_string(metadata.retry_count + 1) + "/" +
+                       std::to_string(frontier.retry_limit) + ")");
+            }
           }
         }
         SymCCInput symcc_input;
@@ -1447,7 +1754,9 @@ int main(int argc, char** argv) {
         }
         test_input(symcc_input, symcc, afl, state, log, picked_high_value,
                    picked_semantic_tier, consumed_retry_budget,
-                   options.require_poison_eligible, options.foreign_sync_only);
+                   options.require_poison_eligible, options.foreign_sync_only,
+                   options.fast_afl_bitmap, options.batch_filter_outputs,
+                   current_input_depth, options.edge_only_filter);
       }
 
       const auto now = now_ms();

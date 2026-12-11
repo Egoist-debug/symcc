@@ -4,11 +4,50 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace symcc_fuzzing {
+
+static void ensure_subreaper() {
+  static bool initialized = false;
+  if (!initialized) {
+    ::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    initialized = true;
+  }
+}
+
+static void reap_orphan_children() {
+  const pid_t self = ::getpid();
+  const pid_t tid = static_cast<pid_t>(::syscall(SYS_gettid));
+  const std::string children_path =
+      "/proc/" + std::to_string(self) + "/task/" + std::to_string(tid) + "/children";
+  for (int round = 0; round < 8; ++round) {
+    int st = 0;
+    while (::waitpid(-1, &st, WNOHANG) > 0) {}
+
+    std::ifstream in(children_path);
+    if (!in) break;
+    std::vector<pid_t> kids;
+    pid_t cpid = 0;
+    while (in >> cpid) {
+      if (cpid > 0) kids.push_back(cpid);
+    }
+    if (kids.empty()) break;
+
+    for (pid_t c : kids) {
+      ::kill(c, SIGKILL);
+    }
+    for (pid_t c : kids) {
+      ::waitpid(c, &st, 0);
+    }
+  }
+}
 
 static void set_env(const std::map<std::string, std::string>& extra_env) {
   for (const auto& [k, v] : extra_env) {
@@ -29,6 +68,8 @@ ProcessResult run_process(const std::vector<std::string>& argv,
       throw std::runtime_error("pipe() failed: " + std::string(std::strerror(errno)));
     }
   }
+
+  ensure_subreaper();
 
   pid_t pid = ::fork();
   if (pid < 0) {
@@ -100,8 +141,10 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
   int status = 0;
   if (::waitpid(pid, &status, 0) < 0) {
+    reap_orphan_children();
     throw std::runtime_error("waitpid() failed: " + std::string(std::strerror(errno)));
   }
+  reap_orphan_children();
 
   if (WIFEXITED(status)) {
     out.exit_code = WEXITSTATUS(status);
