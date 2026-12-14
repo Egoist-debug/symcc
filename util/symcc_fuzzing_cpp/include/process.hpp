@@ -24,4 +24,8 @@ ProcessResult run_process(const std::vector<std::string>& argv,
                           bool capture_stderr,
                           const std::optional<std::filesystem::path>& working_dir = std::nullopt);
 
+// Stop the currently running child process group. Safe to call from a signal
+// handler so a worker can finish its metrics before exiting.
+void interruptActiveProcess();
+
 }  // namespace symcc_fuzzing

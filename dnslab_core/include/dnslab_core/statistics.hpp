@@ -42,6 +42,14 @@ struct TwoSampleTestResult {
   std::string A12Magnitude = "NA";
 };
 
+struct PairedRandomizationTestResult {
+  std::string Status = "insufficient_pairs";
+  std::string Method = "none";
+  size_t PairCount = 0;
+  std::optional<double> MeanDifference;
+  std::optional<double> PValueTwoSided;
+};
+
 inline constexpr const char *kMetricNames[] = {
     "total_samples",
     "included_samples",
@@ -72,7 +80,10 @@ computeMannWhitneyUAndA12(const std::vector<double> &Sample1,
 TwoSampleTestResult computeMannWhitneyUAndA12Optional(
     const std::vector<std::optional<double>> &Sample1,
     const std::vector<std::optional<double>> &Sample2);
+PairedRandomizationTestResult
+computePairedRandomizationTest(const std::vector<double> &Differences);
 json::Value toJson(const TwoSampleTestResult &Input);
+json::Value toJson(const PairedRandomizationTestResult &Input);
 
 std::optional<double> parseStrictCountMetric(const json::Value *Item);
 std::optional<double> parseStrictRateMetric(const json::Value *Item);

@@ -15,15 +15,44 @@
 #include "Symbolizer.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/ADT/Twine.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 #include "Runtime.h"
 
 using namespace llvm;
+
+namespace {
+
+bool strictIRModeEnabled() {
+  const char *Value = std::getenv("SYMCC_STRICT_IR");
+  return Value != nullptr &&
+         (StringRef(Value) == "1" || StringRef(Value).equals_insensitive("true") ||
+          StringRef(Value).equals_insensitive("yes"));
+}
+
+std::string valueAsString(const Value &Input) {
+  std::string Text;
+  raw_string_ostream Stream(Text);
+  Input.print(Stream);
+  Stream.flush();
+  return Text;
+}
+
+void warnOrRejectUnsupportedIR(const Twine &Message, bool InputRelevant) {
+  if (strictIRModeEnabled() && InputRelevant) {
+    report_fatal_error(Twine("SymCC strict IR: ") + Message, false);
+  }
+  errs() << "Warning: " << Message << '\n';
+}
+
+} // namespace
 
 void Symbolizer::symbolizeFunctionArguments(Function &F) {
   // The main function doesn't receive symbolic arguments.
@@ -338,24 +367,94 @@ void Symbolizer::handleIntrinsicCall(CallBase &I) {
     break;
   }
 #endif
+#if LLVM_VERSION_MAJOR >= 17
+  case Intrinsic::umin:
+    handleIntegerMinMax(I, CmpInst::ICMP_ULT);
+    break;
+  case Intrinsic::umax:
+    handleIntegerMinMax(I, CmpInst::ICMP_UGT);
+    break;
+  case Intrinsic::smin:
+    handleIntegerMinMax(I, CmpInst::ICMP_SLT);
+    break;
+  case Intrinsic::smax:
+    handleIntegerMinMax(I, CmpInst::ICMP_SGT);
+    break;
+#endif
   case Intrinsic::eh_typeid_for:
     // This intrinsic returns a constant for our purposes.
     break;
   default:
-    errs() << "Warning: unhandled LLVM intrinsic " << callee->getName()
-           << "; the result will be concretized\n";
+    {
+      bool InputRelevant = false;
+      for (const Use &Argument : I.args()) {
+        InputRelevant =
+            InputRelevant || getSymbolicExpression(Argument.get()) != nullptr;
+      }
+    warnOrRejectUnsupportedIR(
+        Twine("unhandled LLVM intrinsic ") + callee->getName() +
+        " in function " + I.getFunction()->getName() +
+        "; the result would be concretized",
+        InputRelevant);
+    }
     break;
   }
 }
 
-void Symbolizer::handleInlineAssembly(CallInst &I) {
-  if (I.getType()->isVoidTy()) {
-    errs() << "Warning: skipping over inline assembly " << I << '\n';
+void Symbolizer::handleIntegerMinMax(CallBase &I,
+                                     CmpInst::Predicate Predicate) {
+  Value *Left = I.getArgOperand(0);
+  Value *Right = I.getArgOperand(1);
+  IRBuilder<> IRB(&I);
+  auto *Condition = IRB.CreateICmp(Predicate, Left, Right);
+
+  const bool HasSymbolicInput =
+      getSymbolicExpression(Left) != nullptr ||
+      getSymbolicExpression(Right) != nullptr;
+  if (!HasSymbolicInput) {
     return;
   }
 
-  errs() << "Warning: losing track of symbolic expressions at inline assembly "
-         << I << '\n';
+  const auto Comparison = forceBuildRuntimeCall(
+      IRB, runtime.comparisonHandlers[Predicate],
+      {{Left, true}, {Right, true}});
+  auto *PathConstraint =
+      IRB.CreateCall(runtime.pushPathConstraint,
+                     {Comparison.lastInstruction, Condition,
+                      getTargetPreferredInt(&I)});
+  registerSymbolicComputation(SymbolicComputation(
+      Comparison.firstInstruction, PathConstraint, Comparison.inputs));
+
+  Value *LeftExpression = getSymbolicExpression(Left);
+  if (LeftExpression == nullptr) {
+    LeftExpression = createValueExpression(Left, IRB);
+  }
+  Value *RightExpression = getSymbolicExpression(Right);
+  if (RightExpression == nullptr) {
+    RightExpression = createValueExpression(Right, IRB);
+  }
+  symbolicExpressions[&I] =
+      IRB.CreateSelect(Condition, LeftExpression, RightExpression);
+}
+
+void Symbolizer::handleInlineAssembly(CallInst &I) {
+  bool InputRelevant = false;
+  for (const Use &Argument : I.args()) {
+    InputRelevant =
+        InputRelevant || getSymbolicExpression(Argument.get()) != nullptr;
+  }
+  if (I.getType()->isVoidTy()) {
+    warnOrRejectUnsupportedIR(Twine("skipping inline assembly in function ") +
+                              I.getFunction()->getName() + ": " +
+                              valueAsString(I),
+                              InputRelevant);
+    return;
+  }
+
+  warnOrRejectUnsupportedIR(
+      Twine("losing track of symbolic expressions at inline assembly in function ") +
+      I.getFunction()->getName() + ": " + valueAsString(I),
+      InputRelevant);
 }
 
 void Symbolizer::handleFunctionCall(CallBase &I, Instruction *returnPoint) {
@@ -764,6 +863,12 @@ void Symbolizer::visitFPTruncInst(FPTruncInst &I) {
   registerSymbolicComputation(conversion, &I);
 }
 
+void Symbolizer::visitFreezeInst(FreezeInst &I) {
+  if (auto *Expression = getSymbolicExpression(I.getOperand(0))) {
+    symbolicExpressions[&I] = Expression;
+  }
+}
+
 void Symbolizer::visitFPToSI(FPToSIInst &I) {
   IRBuilder<> IRB(&I);
   auto conversion = buildRuntimeCall(
@@ -785,7 +890,10 @@ void Symbolizer::visitFPToUI(FPToUIInst &I) {
 void Symbolizer::visitCastInst(CastInst &I) {
   auto opcode = I.getOpcode();
   if (opcode != Instruction::SExt && opcode != Instruction::ZExt) {
-    errs() << "Warning: unhandled cast instruction " << I << '\n';
+    warnOrRejectUnsupportedIR(Twine("unhandled cast instruction in function ") +
+                              I.getFunction()->getName() + ": " +
+                              valueAsString(I),
+                              getSymbolicExpression(I.getOperand(0)) != nullptr);
     return;
   }
 
@@ -950,8 +1058,16 @@ void Symbolizer::visitInstruction(Instruction &I) {
   if (isa<LandingPadInst>(I) || isa<ResumeInst>(I))
     return;
 
-  errs() << "Warning: unknown instruction " << I
-         << "; the result will be concretized\n";
+  bool InputRelevant = false;
+  for (const Use &Operand : I.operands()) {
+    InputRelevant =
+        InputRelevant || getSymbolicExpression(Operand.get()) != nullptr;
+  }
+  warnOrRejectUnsupportedIR(
+      Twine("unknown LLVM instruction in function ") +
+      I.getFunction()->getName() + ": " + valueAsString(I) +
+      "; the result would be concretized",
+      InputRelevant);
 }
 
 Instruction *Symbolizer::createValueExpression(Value *V, IRBuilder<> &IRB) {

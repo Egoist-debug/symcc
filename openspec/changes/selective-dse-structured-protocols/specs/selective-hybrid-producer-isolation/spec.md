@@ -34,3 +34,14 @@ Isolate concurrent AFL++ and SymCC worker ports and reply timeouts in `named_exp
 #### Scenario: Producer execution manifest records complete two-core worker telemetry
 - **WHEN** any two-core equal-wall greybox or hybrid producer run completes
 - **THEN** `producer_execution_manifest.json` SHALL record wall duration, per-component CPU times, `total_measured_cpu_sec`, and exact selective/mutator switch values without launching an online differential frontier watcher
+
+### Requirement: Reproducible producer optimization profiles
+The equal-wall harness SHALL expose `legacy` and `optimized` producer profiles. The legacy profile SHALL disable fast AFL bitmap synchronization, batch output filtering, edge-only filtering, and SymCC queue expansion. The optimized profile SHALL enable those four existing options. Each run manifest SHALL record the resolved profile and every individual switch so a Full/Selective × profile ablation can be executed and audited.
+
+#### Scenario: Producer profile controls all four helper optimizations
+- **WHEN** an equal-wall Full or Selective SymCC arm is run with either profile
+- **THEN** the helper command line and run manifest SHALL contain the profile's exact fast-bitmap, batch-filter, edge-only-filter, and queue-expansion values
+
+#### Scenario: Campaign includes the producer profile ablation
+- **WHEN** the campaign is started with the producer-ablation option
+- **THEN** it SHALL execute Full and Selective SymCC under both profiles with the same repeat seed, wall budget, target, and solver timeout

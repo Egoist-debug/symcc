@@ -776,27 +776,27 @@ void testQueueDigestAndProducerManifestAndMatrix() {
         "  \"cores_per_arm\": 2,\n"
         "  \"baseline_arm\": \"afl_pp\",\n"
         "  \"runs\": [\n"
-        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"random_seed\":1438,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":900,\"exclusive_edges\":10,\"valid_corpus_size\":100,\"corpus_imported\":0,\"execs_done\":10000,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":0},"
         "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":700,\"corpus_imported\":0,\"valid_corpus_size\":40},{\"elapsed_sec\":180,\"stable_unique_edges\":820,\"corpus_imported\":0,\"valid_corpus_size\":75},{\"elapsed_sec\":300,\"stable_unique_edges\":900,\"corpus_imported\":0,\"valid_corpus_size\":100}]},"
-        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":2,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":2,\"random_seed\":1539,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":920,\"exclusive_edges\":12,\"valid_corpus_size\":110,\"corpus_imported\":0,\"execs_done\":10200,\"wall_sec\":300,\"total_cpu_sec\":592,\"solver_time_sec\":0},"
         "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":710,\"corpus_imported\":0,\"valid_corpus_size\":42},{\"elapsed_sec\":180,\"stable_unique_edges\":830,\"corpus_imported\":0,\"valid_corpus_size\":78},{\"elapsed_sec\":300,\"stable_unique_edges\":920,\"corpus_imported\":0,\"valid_corpus_size\":110}]},"
-        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":3,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"afl_pp\",\"repeat_index\":3,\"random_seed\":1640,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":940,\"exclusive_edges\":14,\"valid_corpus_size\":120,\"corpus_imported\":0,\"execs_done\":10400,\"wall_sec\":300,\"total_cpu_sec\":594,\"solver_time_sec\":0},"
         "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":720,\"corpus_imported\":0,\"valid_corpus_size\":44},{\"elapsed_sec\":180,\"stable_unique_edges\":840,\"corpus_imported\":0,\"valid_corpus_size\":81},{\"elapsed_sec\":300,\"stable_unique_edges\":940,\"corpus_imported\":0,\"valid_corpus_size\":120}]},"
-        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"random_seed\":1438,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":1210,\"exclusive_edges\":200,\"valid_corpus_size\":160,\"corpus_imported\":24,\"execs_done\":5000,\"wall_sec\":300,\"total_cpu_sec\":588,\"solver_time_sec\":120},"
         "\"timeseries_file\":\"bind9_sel_r1.tsv\"},"
-        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":2,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":2,\"random_seed\":1539,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":1230,\"exclusive_edges\":210,\"valid_corpus_size\":170,\"corpus_imported\":26,\"execs_done\":5100,\"wall_sec\":300,\"total_cpu_sec\":589,\"solver_time_sec\":122},"
         "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":810,\"corpus_imported\":6,\"valid_corpus_size\":48},{\"elapsed_sec\":180,\"stable_unique_edges\":1060,\"corpus_imported\":16,\"valid_corpus_size\":115},{\"elapsed_sec\":300,\"stable_unique_edges\":1230,\"corpus_imported\":26,\"valid_corpus_size\":170}]},"
-        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":3,\"status\":\"ok\","
+        "    {\"target\":\"bind9\",\"arm\":\"selective_symcc\",\"repeat_index\":3,\"random_seed\":1640,\"status\":\"ok\","
         "\"metrics\":{\"stable_unique_edges\":1250,\"exclusive_edges\":220,\"valid_corpus_size\":180,\"corpus_imported\":28,\"execs_done\":5200,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":124},"
         "\"timeseries\":[{\"elapsed_sec\":60,\"stable_unique_edges\":820,\"corpus_imported\":7,\"valid_corpus_size\":51},{\"elapsed_sec\":180,\"stable_unique_edges\":1070,\"corpus_imported\":17,\"valid_corpus_size\":120},{\"elapsed_sec\":300,\"stable_unique_edges\":1250,\"corpus_imported\":28,\"valid_corpus_size\":180}]},"
         "    {\"target\":\"bind9\",\"arm\":\"resolverfuzz\",\"repeat_index\":1,\"status\":\"unavailable_upstream_artifact\",\"diagnostic\":\"requires docker\"},"
-        "    {\"target\":\"c-ares\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":300,\"exclusive_edges\":0,\"valid_corpus_size\":50,\"corpus_imported\":0,\"execs_done\":40000,\"wall_sec\":300,\"total_cpu_sec\":595,\"solver_time_sec\":0}},"
-        "    {\"target\":\"c-ares\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":360,\"exclusive_edges\":60,\"valid_corpus_size\":70,\"corpus_imported\":12,\"execs_done\":20000,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":90}}\n"
+        "    {\"target\":\"c-ares\",\"arm\":\"afl_pp\",\"repeat_index\":1,\"random_seed\":1438,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":300,\"exclusive_edges\":0,\"valid_corpus_size\":50,\"corpus_imported\":0,\"execs_done\":40000,\"wall_sec\":300,\"total_cpu_sec\":595,\"solver_time_sec\":0}},"
+        "    {\"target\":\"c-ares\",\"arm\":\"selective_symcc\",\"repeat_index\":1,\"random_seed\":1438,\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":360,\"exclusive_edges\":60,\"valid_corpus_size\":70,\"corpus_imported\":12,\"execs_done\":20000,\"wall_sec\":300,\"total_cpu_sec\":590,\"solver_time_sec\":90}}\n"
         "  ]\n"
         "}\n");
 
@@ -836,6 +836,11 @@ void testQueueDigestAndProducerManifestAndMatrix() {
         assert(Row.at("mann_whitney_p_two_sided") == "0.100000");
         assert(Row.at("vargha_delaney_a12") == "1.000000");
         assert(Row.at("a12_magnitude") == "large");
+        assert(Row.at("paired_n") == "3");
+        assert(Row.at("paired_mean_difference") == "310.000000");
+        assert(Row.at("paired_randomization_p_two_sided") == "0.250000");
+        assert(Row.at("paired_test_status") == "ok");
+        assert(Row.at("paired_test_method") == "exact_sign_flip");
       } else if (Row.at("target") == "c-ares" &&
                  Row.at("baseline_arm") == "afl_pp" &&
                  Row.at("candidate_arm") == "selective_symcc" &&
@@ -844,6 +849,7 @@ void testQueueDigestAndProducerManifestAndMatrix() {
         assert(Row.at("stat_test_status") == "insufficient_runs");
         assert(Row.at("mann_whitney_p_two_sided") == "NA");
         assert(Row.at("vargha_delaney_a12") == "NA");
+        assert(Row.at("paired_test_status") == "insufficient_pairs");
       }
     }
     assert(CheckedBind9ExactP && CheckedCaresInsuff);
@@ -873,6 +879,53 @@ void testQueueDigestAndProducerManifestAndMatrix() {
       }
     }
     assert(AggRowCount == 6U);
+
+    std::ostringstream AblationManifest;
+    AblationManifest
+        << "{\"campaign_name\":\"producer_ablation\",\"wall_budget_sec\":300,"
+           "\"cores_per_arm\":2,\"baseline_arm\":\"afl_pp\",\"runs\":[";
+    bool FirstRun = true;
+    for (const auto &Arm : {std::string("full_symcc_afl_legacy"),
+                            std::string("full_symcc_afl")}) {
+      for (int Repeat = 1; Repeat <= 3; ++Repeat) {
+        if (!FirstRun) {
+          AblationManifest << ',';
+        }
+        FirstRun = false;
+        const int Seed = 1337 + Repeat * 101;
+        const int Edges =
+            (Arm == "full_symcc_afl_legacy" ? 100 : 100 + Repeat * 10);
+        AblationManifest
+            << "{\"target\":\"c-ares\",\"arm\":\"" << Arm
+            << "\",\"repeat_index\":" << Repeat << ",\"random_seed\":"
+            << Seed
+            << ",\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":"
+            << Edges << ",\"exclusive_edges\":0,\"valid_corpus_size\":10,"
+               "\"corpus_imported\":0,\"execs_done\":100,\"wall_sec\":300,"
+               "\"total_cpu_sec\":590,\"solver_time_sec\":1}}";
+      }
+    }
+    AblationManifest << "]}";
+    const auto AblationManifestPath = EqRoot / "producer_ablation.json";
+    writeText(AblationManifestPath, AblationManifest.str());
+    const auto AblationOut = EqRoot / "producer_ablation_out";
+    assert(dnslab::runEqualWallAggregate(AblationManifestPath, AblationOut) ==
+           0);
+    const auto AblationDelta =
+        dnslab::parseTsvFile(AblationOut / "delta_vs_baseline.tsv");
+    bool CheckedProfilePair = false;
+    for (const auto &Row : AblationDelta.Rows) {
+      if (Row.at("baseline_arm") == "full_symcc_afl_legacy" &&
+          Row.at("candidate_arm") == "full_symcc_afl" &&
+          Row.at("metric") == "stable_unique_edges") {
+        CheckedProfilePair = true;
+        assert(Row.at("paired_n") == "3");
+        assert(Row.at("paired_mean_difference") == "20.000000");
+        assert(Row.at("paired_randomization_p_two_sided") == "0.250000");
+        assert(Row.at("paired_test_method") == "exact_sign_flip");
+      }
+    }
+    assert(CheckedProfilePair);
   }
 }
 

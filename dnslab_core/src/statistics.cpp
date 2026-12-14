@@ -6,7 +6,9 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <fstream>
+#include <random>
 #include <sstream>
 
 namespace dnslab {
@@ -45,6 +47,8 @@ json::Value::Object nonParametricStatisticsContract() {
   Obj["asymptotic_method"] = "normal_approx_tie_continuity_corrected";
   Obj["effect_size"] = "vargha_delaney_a12";
   Obj["minimum_runs_per_group"] = static_cast<std::int64_t>(3);
+  Obj["paired_test"] = "two_sided_sign_flip_randomization";
+  Obj["paired_exact_max_n"] = static_cast<std::int64_t>(20);
   Obj["a12_thresholds"] = "negligible<0.06,small<0.14,medium<0.21,large>=0.21";
   return Obj;
 }
@@ -322,6 +326,69 @@ TwoSampleTestResult computeMannWhitneyUAndA12Optional(
   return computeMannWhitneyUAndA12(Clean1, Clean2);
 }
 
+PairedRandomizationTestResult
+computePairedRandomizationTest(const std::vector<double> &Differences) {
+  PairedRandomizationTestResult Result;
+  Result.PairCount = Differences.size();
+  for (const double Difference : Differences) {
+    if (!std::isfinite(Difference)) {
+      throw StatisticsError("配对差值必须全部为有限数值");
+    }
+  }
+  if (Differences.size() < 3U) {
+    return Result;
+  }
+
+  double ObservedSum = 0.0;
+  for (const double Difference : Differences) {
+    ObservedSum += Difference;
+  }
+  Result.MeanDifference =
+      ObservedSum / static_cast<double>(Differences.size());
+  const double ObservedMagnitude = std::fabs(ObservedSum);
+  const double Tolerance = std::max(1.0, ObservedMagnitude) * 1e-12;
+
+  std::uint64_t ExtremeCount = 0;
+  std::uint64_t AssignmentCount = 0;
+  if (Differences.size() <= 20U) {
+    Result.Method = "exact_sign_flip";
+    AssignmentCount = std::uint64_t{1} << Differences.size();
+    for (std::uint64_t Assignment = 0; Assignment < AssignmentCount;
+         ++Assignment) {
+      double PermutedSum = 0.0;
+      for (size_t Index = 0; Index < Differences.size(); ++Index) {
+        const bool Positive =
+            (Assignment & (std::uint64_t{1} << Index)) != 0U;
+        PermutedSum += Positive ? Differences[Index] : -Differences[Index];
+      }
+      if (std::fabs(PermutedSum) + Tolerance >= ObservedMagnitude) {
+        ++ExtremeCount;
+      }
+    }
+    Result.PValueTwoSided =
+        static_cast<double>(ExtremeCount) /
+        static_cast<double>(AssignmentCount);
+  } else {
+    Result.Method = "monte_carlo_sign_flip";
+    constexpr std::uint64_t kDrawCount = 100000U;
+    std::mt19937_64 Random(0x5eedULL);
+    for (std::uint64_t Draw = 0; Draw < kDrawCount; ++Draw) {
+      double PermutedSum = 0.0;
+      for (const double Difference : Differences) {
+        PermutedSum += ((Random() & 1U) != 0U) ? Difference : -Difference;
+      }
+      if (std::fabs(PermutedSum) + Tolerance >= ObservedMagnitude) {
+        ++ExtremeCount;
+      }
+    }
+    Result.PValueTwoSided =
+        static_cast<double>(ExtremeCount + 1U) /
+        static_cast<double>(kDrawCount + 1U);
+  }
+  Result.Status = "ok";
+  return Result;
+}
+
 json::Value toJson(const TwoSampleTestResult &Input) {
   json::Value::Object Obj;
   Obj["status"] = Input.Status;
@@ -336,6 +403,16 @@ json::Value toJson(const TwoSampleTestResult &Input) {
   Obj["a12_magnitude"] =
       Input.VarghaDelaneyA12.has_value() ? json::Value(Input.A12Magnitude)
                                          : json::Value(nullptr);
+  return json::Value(Obj);
+}
+
+json::Value toJson(const PairedRandomizationTestResult &Input) {
+  json::Value::Object Obj;
+  Obj["status"] = Input.Status;
+  Obj["method"] = Input.Method;
+  Obj["pair_count"] = static_cast<std::int64_t>(Input.PairCount);
+  Obj["mean_difference"] = optionalDoubleJson(Input.MeanDifference);
+  Obj["p_value_two_sided"] = optionalDoubleJson(Input.PValueTwoSided);
   return json::Value(Obj);
 }
 

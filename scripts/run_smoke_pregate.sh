@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
 BASELINES_LOCK_FILE="${BASELINES_LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/baselines.lock.json}"
 REPORT_JSON="${REPORT_JSON:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
+STRICT_IR_BUILD_REPORT="${STRICT_IR_BUILD_REPORT:-$ROOT_DIR/experiments/results/strict_ir_build_report.json}"
 WORK_ROOT="${WORK_ROOT:-$ROOT_DIR/experiments/runs/smoke_pregate}"
 TARGETS_CSV="${TARGETS_CSV:-bind9,unbound,dnsmasq,c-ares,libpcap,libpng,zlib}"
 SOLVER_TIMEOUT_MS="${SOLVER_TIMEOUT_MS:-500}"
@@ -26,6 +27,11 @@ log() { printf '[smoke-pregate] %s\n' "$*"; }
 die() { printf '[smoke-pregate][ERROR] %s\n' "$*" >&2; exit 1; }
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
+if [ ! -s "$STRICT_IR_BUILD_REPORT" ] ||
+	[ "$(jq -r '.strict_ir_mode // false' "$STRICT_IR_BUILD_REPORT")" != "true" ] ||
+	[ "$(jq -r '.unsupported_ir_count // -1' "$STRICT_IR_BUILD_REPORT")" != "0" ]; then
+	die "missing successful strict-IR build attestation: $STRICT_IR_BUILD_REPORT"
+fi
 [ -f "$LOCK_FILE" ] || die "missing $LOCK_FILE"
 [ -f "$BASELINES_LOCK_FILE" ] || die "missing $BASELINES_LOCK_FILE"
 
@@ -107,6 +113,12 @@ for target in "${TARGETS[@]}"; do
 	fi
 	rm -rf "$WORK_ROOT/taint/$target" "$WORK_ROOT/live/$target"
 	sym_bin="$ROOT_DIR/$(jq -er --arg t "$target" '.targets[$t].build_recipes.symcc.binary_relpath' "$LOCK_FILE")"
+	sym_sha="$(sha256sum "$sym_bin" | awk '{print $1}')"
+	target_ir_count="$(jq -r --arg t "$target" --arg sha "$sym_sha" \
+		'.targets[] | select(.target == $t and .binary_sha256 == $sha) | .unsupported_ir_count' \
+		"$STRICT_IR_BUILD_REPORT")"
+	[ "$target_ir_count" = "0" ] ||
+		die "[$target] strict-IR attestation is missing or does not match the SymCC binary"
 	sym_ld="$(lock_ld_paths "$target" symcc)"
 	seed_dir="$ROOT_DIR/$(jq -er --arg t "$target" '.targets[$t].seed_dir' "$LOCK_FILE")"
 	sel_mode="$(jq -r --arg t "$target" '.targets[$t].selective_config.symcc_selective_mode // ""' "$LOCK_FILE")"
@@ -249,6 +261,7 @@ for target in "${TARGETS[@]}"; do
 	   [ "$total_sym_bytes" -le 0 ] || \
 	   [ "$total_candidates" -le 0 ] || \
 	   [ "$total_unselected_mismatches" -ne 0 ] || \
+	   [ "$target_ir_count" -ne 0 ] || \
 	   [ "$live_edges" -le 0 ] || \
 	   [ "$live_imp" -le 0 ] || \
 	   [ "$live_fsync" -le 0 ]; then
@@ -259,6 +272,7 @@ for target in "${TARGETS[@]}"; do
 	t_report="$WORK_ROOT/${target}_report.json"
 	jq -n \
 		--arg target "$target" \
+		--argjson unsupported_ir_count "$target_ir_count" \
 		--arg tag "$(jq -er --arg t "$target" '.targets[$t].tag' "$LOCK_FILE")" \
 		--arg commit_sha "$(jq -er --arg t "$target" '.targets[$t].commit_sha' "$LOCK_FILE")" \
 		--arg seed_corpus_sha256 "$(jq -er --arg t "$target" '.targets[$t].seed_corpus_sha256' "$LOCK_FILE")" \
@@ -287,7 +301,12 @@ for target in "${TARGETS[@]}"; do
 				per_seed: $seed_audits
 			},
 			live_afl_foreign_sync_smoke: $live_run[0],
+			strict_ir_gate: {
+				enabled: true,
+				unsupported_ir_count: $unsupported_ir_count
+			},
 			checks: {
+				strict_ir_gate_passed: ($unsupported_ir_count == 0),
 				nonzero_symbolic_bytes_in_configured_range: ($seeds_with_nonzero_sym == $seed_count and $total_symbolic_bytes > 0),
 				unselected_header_bytes_preserved_100pct: ($total_unselected_mismatches == 0 and $total_emitted_candidates > 0),
 				afl_foreign_sync_imported: ($live_run[0].metrics.corpus_imported > 0 and $live_run[0].foreign_sync_files > 0),
@@ -354,6 +373,7 @@ cat "${TARGET_REPORT_FILES[@]}" >"$WORK_ROOT/all_targets.ndjson"
 
 jq -n \
 	--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	--arg strict_ir_build_report_sha256 "$(sha256sum "$STRICT_IR_BUILD_REPORT" | awk '{print $1}')" \
 	--arg host_kernel "$(uname -r)" \
 	--argjson host_cpus "$(nproc)" \
 	--argjson total_wall_sec "$SUITE_WALL_S" \
@@ -368,6 +388,9 @@ jq -n \
 	'{
 		schema_version: "1.0",
 		generated_utc: $generated_utc,
+		strict_ir_build_report_sha256: $strict_ir_build_report_sha256,
+		strict_ir_mode: true,
+		unsupported_ir_count: 0,
 		host: {
 			kernel: $host_kernel,
 			cpus: $host_cpus

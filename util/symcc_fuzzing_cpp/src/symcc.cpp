@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <regex>
 #include <stdexcept>
 
@@ -66,6 +67,13 @@ static std::optional<std::uint64_t> parse_solver_time_us(const std::string& stde
     pos = nl;
   }
   return std::nullopt;
+}
+
+static std::uint64_t count_solver_queries(const std::string& stderr_out) {
+  static const std::regex re("\\\"total_time\\\"\\s*:");
+  return static_cast<std::uint64_t>(
+      std::distance(std::sregex_iterator(stderr_out.begin(), stderr_out.end(), re),
+                    std::sregex_iterator()));
 }
 
 SymCC SymCC::make(const std::filesystem::path& symcc_dir,
@@ -180,6 +188,7 @@ SymCCResult SymCC::run(const SymCCInput& input,
   r.killed = killed;
   r.elapsed_ms = static_cast<std::uint64_t>(elapsed_ms);
   r.solver_time_us = parse_solver_time_us(pr.stderr_output);
+  r.solver_query_count = count_solver_queries(pr.stderr_output);
   if (r.solver_time_us && *r.solver_time_us > r.elapsed_ms * 1000ULL) {
     r.solver_time_us.reset();
   }

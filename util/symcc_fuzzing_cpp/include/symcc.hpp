@@ -13,6 +13,8 @@ struct SymCCResult {
   bool killed = false;
   std::uint64_t elapsed_ms = 0;
   std::optional<std::uint64_t> solver_time_us;
+  std::uint64_t solver_query_count = 0;
+  bool interrupted = false;
 };
 
 struct SymCCInput {

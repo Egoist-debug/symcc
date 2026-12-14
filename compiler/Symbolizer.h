@@ -96,6 +96,8 @@ public:
   void shortCircuitExpressionUses();
 
   void handleIntrinsicCall(llvm::CallBase &I);
+  void handleIntegerMinMax(llvm::CallBase &I,
+                           llvm::CmpInst::Predicate Predicate);
   void handleInlineAssembly(llvm::CallInst &I);
   void handleFunctionCall(llvm::CallBase &I, llvm::Instruction *returnPoint);
 
@@ -123,6 +125,7 @@ public:
   void visitUIToFPInst(llvm::UIToFPInst &I);
   void visitFPExtInst(llvm::FPExtInst &I);
   void visitFPTruncInst(llvm::FPTruncInst &I);
+  void visitFreezeInst(llvm::FreezeInst &I);
   void visitFPToSI(llvm::FPToSIInst &I);
   void visitFPToUI(llvm::FPToUIInst &I);
   void visitCastInst(llvm::CastInst &I);
