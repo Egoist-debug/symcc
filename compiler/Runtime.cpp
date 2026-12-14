@@ -53,6 +53,9 @@ Runtime::Runtime(Module &M) {
   buildSExt = import(M, "_sym_build_sext", ptrT, ptrT, int8T);
   buildZExt = import(M, "_sym_build_zext", ptrT, ptrT, int8T);
   buildTrunc = import(M, "_sym_build_trunc", ptrT, ptrT, int8T);
+  buildThreeWayCompare =
+      import(M, "_sym_build_three_way_compare", ptrT, ptrT, int8T, ptrT,
+             int8T, IRB.getInt32Ty());
   buildBswap = import(M, "_sym_build_bswap", ptrT, ptrT);
   buildIntToFloat =
       import(M, "_sym_build_int_to_float", ptrT, ptrT, int1T, int1T);

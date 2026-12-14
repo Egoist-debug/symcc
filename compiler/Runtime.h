@@ -38,6 +38,7 @@ struct Runtime {
   SymFnT buildSExt{};
   SymFnT buildZExt{};
   SymFnT buildTrunc{};
+  SymFnT buildThreeWayCompare{};
   SymFnT buildBswap{};
   SymFnT buildIntToFloat{};
   SymFnT buildFloatToFloat{};

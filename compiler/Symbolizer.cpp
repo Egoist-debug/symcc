@@ -381,6 +381,14 @@ void Symbolizer::handleIntrinsicCall(CallBase &I) {
     handleIntegerMinMax(I, CmpInst::ICMP_SGT);
     break;
 #endif
+#if LLVM_VERSION_MAJOR >= 19
+  case Intrinsic::scmp:
+    handleThreeWayComparison(I, true);
+    break;
+  case Intrinsic::ucmp:
+    handleThreeWayComparison(I, false);
+    break;
+#endif
   case Intrinsic::eh_typeid_for:
     // This intrinsic returns a constant for our purposes.
     break;
@@ -435,6 +443,38 @@ void Symbolizer::handleIntegerMinMax(CallBase &I,
   }
   symbolicExpressions[&I] =
       IRB.CreateSelect(Condition, LeftExpression, RightExpression);
+}
+
+void Symbolizer::handleThreeWayComparison(CallBase &I, bool IsSigned) {
+  Value *Left = I.getArgOperand(0);
+  Value *Right = I.getArgOperand(1);
+  auto *OperandType = dyn_cast<IntegerType>(Left->getType());
+  auto *RightType = dyn_cast<IntegerType>(Right->getType());
+  auto *ResultType = dyn_cast<IntegerType>(I.getType());
+  const bool HasSymbolicInput =
+      getSymbolicExpression(Left) != nullptr ||
+      getSymbolicExpression(Right) != nullptr;
+
+  if (OperandType == nullptr || RightType == nullptr || ResultType == nullptr ||
+      OperandType != RightType || OperandType->getBitWidth() > 64 ||
+      ResultType->getBitWidth() < 2 || ResultType->getBitWidth() > 64) {
+    warnOrRejectUnsupportedIR(
+        Twine("unsupported llvm.") + (IsSigned ? "scmp" : "ucmp") +
+            " operand or result type in function " +
+            I.getFunction()->getName() + ": " + valueAsString(I),
+        HasSymbolicInput);
+    return;
+  }
+
+  IRBuilder<> IRB(&I);
+  auto Comparison = buildRuntimeCall(
+      IRB, runtime.buildThreeWayCompare,
+      {{Left, true},
+       {IRB.getInt8(OperandType->getBitWidth()), false},
+       {Right, true},
+       {IRB.getInt8(ResultType->getBitWidth()), false},
+       {IRB.getInt32(IsSigned), false}});
+  registerSymbolicComputation(Comparison, &I);
 }
 
 void Symbolizer::handleInlineAssembly(CallInst &I) {
