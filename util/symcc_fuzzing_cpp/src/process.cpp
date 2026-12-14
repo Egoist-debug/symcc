@@ -14,6 +14,15 @@
 
 namespace symcc_fuzzing {
 
+static volatile sig_atomic_t active_process_group = 0;
+
+void interruptActiveProcess() {
+  const pid_t process_group = static_cast<pid_t>(active_process_group);
+  if (process_group > 0) {
+    ::kill(-process_group, SIGTERM);
+  }
+}
+
 static void ensure_subreaper() {
   static bool initialized = false;
   if (!initialized) {
@@ -78,6 +87,7 @@ ProcessResult run_process(const std::vector<std::string>& argv,
 
   if (pid == 0) {
     // Child
+    ::setpgid(0, 0);
     // 设置工作目录
     if (working_dir.has_value()) {
       if (::chdir(working_dir->c_str()) != 0) {
@@ -129,6 +139,8 @@ ProcessResult run_process(const std::vector<std::string>& argv,
   }
 
   // Parent
+  ::setpgid(pid, pid);
+  active_process_group = static_cast<sig_atomic_t>(pid);
   if (capture_stderr) {
     ::close(stderr_pipe[1]);
     char buf[4096];
@@ -140,10 +152,16 @@ ProcessResult run_process(const std::vector<std::string>& argv,
   }
 
   int status = 0;
-  if (::waitpid(pid, &status, 0) < 0) {
+  pid_t waited = -1;
+  do {
+    waited = ::waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0) {
+    active_process_group = 0;
     reap_orphan_children();
     throw std::runtime_error("waitpid() failed: " + std::string(std::strerror(errno)));
   }
+  active_process_group = 0;
   reap_orphan_children();
 
   if (WIFEXITED(status)) {

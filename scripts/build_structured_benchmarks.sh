@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
 RELEASE_DIR="$ROOT_DIR/build/linux/x86_64/release"
 SYMCC_BIN="$RELEASE_DIR/symcc"
@@ -197,9 +198,24 @@ run_in_mode_env() {
 	case "$mode" in
 		afl) env -u AFL_LLVM_CMPLOG -u SYMCC_NO_SYMBOLIC_INPUT "$@" ;;
 		cmplog) env -u SYMCC_NO_SYMBOLIC_INPUT AFL_LLVM_CMPLOG=1 "$@" ;;
-		symcc) env -u AFL_LLVM_CMPLOG SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_OUTPUT_DIR=/tmp "$@" ;;
+		symcc) env -u AFL_LLVM_CMPLOG SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_STRICT_IR=1 SYMCC_OUTPUT_DIR=/tmp "$@" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
+}
+
+strict_ir_binary_current() {
+	local binary="$1"
+	local target="$2"
+	local stamp="${binary}.strict-ir"
+	[ -x "$binary" ] && [ -s "$stamp" ] || return 1
+	[ "$(cat "$stamp")" = \
+		"$STRICT_IR_SIGNATURE:$(experiment_locked_binary_digest "$binary" "$target")" ]
+}
+
+write_strict_ir_stamp() {
+	local binary="$1" target="$2"
+	printf '%s:%s\n' "$STRICT_IR_SIGNATURE" \
+		"$(experiment_locked_binary_digest "$binary" "$target")" >"${binary}.strict-ir"
 }
 
 prepare_patched_source_if_needed() {
@@ -224,7 +240,8 @@ build_zlib() {
 	for mode in afl cmplog symcc; do
 		local bin="$out_root/zlib-$mode"
 		local work="$out_root/$mode"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && [ -f "$work/libz.a" ]; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && [ -f "$work/libz.a" ] &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" zlib; }; then
 			log "[zlib][$mode] up to date: $bin"
 			continue
 		fi
@@ -245,6 +262,7 @@ build_zlib() {
 				"$work/libz.a" $ldflags -o "$bin"
 		)
 		[ -x "$bin" ] || die "[zlib][$mode] build failed"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" zlib
 	done
 }
 
@@ -258,7 +276,8 @@ build_libpng() {
 		local work="$out_root/$mode"
 		local zlib_work="$zlib_root/$mode"
 		[ -f "$zlib_work/libz.a" ] || build_zlib
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" libpng; }; then
 			log "[libpng][$mode] up to date: $bin"
 			continue
 		fi
@@ -290,6 +309,7 @@ build_libpng() {
 			"$ROOT_DIR/experiments/benchmarks/harnesses/stdin_driver_main.c" \
 			"$libpng_a" "$zlib_work/libz.a" -lm $ldflags -o "$bin"
 		[ -x "$bin" ] || die "[libpng][$mode] build failed"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" libpng
 	done
 }
 
@@ -300,7 +320,8 @@ build_c_ares() {
 	for mode in afl cmplog symcc; do
 		local bin="$out_root/c-ares-$mode"
 		local work="$out_root/$mode"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" c-ares; }; then
 			log "[c-ares][$mode] up to date: $bin"
 			continue
 		fi
@@ -331,6 +352,7 @@ build_c_ares() {
 			"$ROOT_DIR/experiments/benchmarks/harnesses/stdin_driver_main.c" \
 			"$libcares_a" $ldflags -o "$bin"
 		[ -x "$bin" ] || die "[c-ares][$mode] build failed"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" c-ares
 	done
 }
 
@@ -341,7 +363,8 @@ build_libpcap() {
 	for mode in afl cmplog symcc; do
 		local bin="$out_root/libpcap-$mode"
 		local work="$out_root/$mode"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" libpcap; }; then
 			log "[libpcap][$mode] up to date: $bin"
 			continue
 		fi
@@ -376,6 +399,7 @@ build_libpcap() {
 			"$ROOT_DIR/experiments/benchmarks/harnesses/libpcap_fuzz.c" \
 			"$libpcap_a" $ldflags -o "$bin"
 		[ -x "$bin" ] || die "[libpcap][$mode] build failed"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" libpcap
 	done
 }
 
@@ -395,7 +419,8 @@ build_dnsmasq() {
 	for mode in afl cmplog symcc; do
 		local bin="$out_root/dnsmasq-$mode"
 		local work="$out_root/$mode"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" dnsmasq; }; then
 			log "[dnsmasq][$mode] up to date: $bin"
 			continue
 		fi
@@ -427,6 +452,7 @@ build_dnsmasq() {
 			-o "$harness_obj"
 		run_in_mode_env "$mode" "$cc" $cflags "${objs[@]}" "$harness_obj" $ldflags -o "$bin"
 		[ -x "$bin" ] || die "[dnsmasq][$mode] build failed"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" dnsmasq
 	done
 }
 
@@ -435,7 +461,8 @@ build_unbound() {
 	for mode in afl cmplog symcc; do
 		local tree="$ROOT_DIR/experiments/subjects/unbound/release-1.24.2-$mode"
 		local bin="$tree/unbound-fuzzme"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" unbound; }; then
 			log "[unbound][$mode] up to date: $bin"
 			continue
 		fi
@@ -460,6 +487,7 @@ build_unbound() {
 			cp -f "$tree/.libs/unbound-fuzzme" "$bin"
 		fi
 		file "$bin" | grep -F 'ELF' >/dev/null || die "[unbound][$mode] $bin is not an ELF binary"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" unbound
 	done
 }
 
@@ -468,7 +496,8 @@ build_bind9() {
 	for mode in afl cmplog symcc; do
 		local tree="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-$mode"
 		local bin="$tree/bin/named/.libs/named"
-		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null; then
+		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null &&
+			{ [ "$mode" != "symcc" ] || strict_ir_binary_current "$bin" bind9; }; then
 			log "[bind9][$mode] up to date: $bin"
 			continue
 		fi
@@ -493,6 +522,7 @@ build_bind9() {
 			run_in_mode_env "$mode" make -C bin/named -j"$JOBS" named >/dev/null
 		)
 		[ -x "$bin" ] || die "[bind9][$mode] build failed: missing $bin"
+		[ "$mode" != "symcc" ] || write_strict_ir_stamp "$bin" bind9
 	done
 }
 
@@ -503,6 +533,10 @@ verify_target_binaries() {
 		bin_rel="$(lock_get "$target" ".build_recipes.$mode.binary_relpath")"
 		bin="$ROOT_DIR/$bin_rel"
 		[ -x "$bin" ] || die "[$target][$mode] missing binary: $bin"
+		if [ "$mode" = "symcc" ]; then
+			strict_ir_binary_current "$bin" "$target" ||
+				die "[$target][symcc] binary lacks a current strict-IR build attestation: $bin"
+		fi
 		if ! file "$bin" | grep -F 'ELF' >/dev/null; then
 			die "[$target][$mode] not an ELF binary: $bin"
 		fi
@@ -552,6 +586,36 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
 	ensure_core_tools
 fi
 
+[ -x "$SYMCC_BIN" ] || die "symcc not found at $SYMCC_BIN"
+[ -f "$RELEASE_DIR/libsymcc.so" ] || die "libsymcc.so is missing"
+STRICT_IR_SOURCE_SHA256="$(
+	find "$ROOT_DIR/compiler" -type f -print0 |
+		LC_ALL=C sort -z |
+		xargs -0 sha256sum |
+		sha256sum |
+		awk '{print $1}'
+)"
+llvm_runtime_library="$(ldd "$RELEASE_DIR/libsymcc.so" |
+	awk '$1 ~ /^libLLVM/ && $2 == "=>" {print $3; exit}')"
+[ -n "$llvm_runtime_library" ] && [ -f "$llvm_runtime_library" ] ||
+	die "cannot resolve the LLVM runtime library linked by libsymcc.so"
+STRICT_IR_TOOLCHAIN_SHA256="$(
+	sha256sum "$SYMCC_BIN" "$SYMCXX_BIN" "$RELEASE_DIR/libsymcc.so" \
+		"$RELEASE_DIR/libsymcc-rt.so" "$llvm_runtime_library" |
+		sha256sum | awk '{print $1}'
+)"
+STRICT_IR_LOCK_SHA256="$(sha256sum "$LOCK_FILE" | awk '{print $1}')"
+STRICT_IR_BUILD_SCRIPT_SHA256="$(sha256sum "$ROOT_DIR/scripts/build_structured_benchmarks.sh" | awk '{print $1}')"
+STRICT_IR_SIGNATURE="$(
+	printf '%s\n' \
+		"$(git -C "$ROOT_DIR" rev-parse HEAD)" \
+		"$STRICT_IR_SOURCE_SHA256" \
+		"$STRICT_IR_TOOLCHAIN_SHA256" \
+		"$STRICT_IR_LOCK_SHA256" \
+		"$STRICT_IR_BUILD_SCRIPT_SHA256" |
+		sha256sum | awk '{print $1}'
+)"
+
 for target in "${TARGETS[@]}"; do
 	ensure_source_checkout "$target"
 	verify_target_patches "$target"
@@ -570,5 +634,47 @@ for target in "${TARGETS[@]}"; do
 	fi
 	verify_target_binaries "$target"
 done
+
+if [ "$VERIFY_ONLY" -eq 0 ]; then
+	STRICT_IR_TARGETS_NDJSON="$RELEASE_DIR/strict-ir-targets.ndjson"
+	: >"$STRICT_IR_TARGETS_NDJSON"
+	for target in "${TARGETS[@]}"; do
+		bin_rel="$(lock_get "$target" '.build_recipes.symcc.binary_relpath')"
+		bin="$ROOT_DIR/$bin_rel"
+		jq -cn \
+			--arg target "$target" \
+			--arg binary_relpath "$bin_rel" \
+			--arg binary_sha256 "$(sha256sum "$bin" | awk '{print $1}')" \
+			--arg artifact_sha256 "$(experiment_locked_binary_digest "$bin" "$target")" \
+			--argjson unsupported_ir_count 0 \
+			'{target:$target, binary_relpath:$binary_relpath,
+			  binary_sha256:$binary_sha256, artifact_sha256:$artifact_sha256,
+			  unsupported_ir_count:$unsupported_ir_count}' \
+			>>"$STRICT_IR_TARGETS_NDJSON"
+	done
+	mkdir -p "$ROOT_DIR/experiments/results"
+	jq -n \
+		--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+		--arg source_revision "$(git -C "$ROOT_DIR" rev-parse HEAD)" \
+		--arg source_sha256 "$STRICT_IR_SOURCE_SHA256" \
+		--arg toolchain_sha256 "$STRICT_IR_TOOLCHAIN_SHA256" \
+		--arg benchmark_lock_sha256 "$STRICT_IR_LOCK_SHA256" \
+		--arg build_script_sha256 "$STRICT_IR_BUILD_SCRIPT_SHA256" \
+		--argjson unsupported_ir_count 0 \
+		--slurpfile target_binaries "$STRICT_IR_TARGETS_NDJSON" \
+		'{
+			schema_version:1,
+			generated_utc:$generated_utc,
+			source_revision:$source_revision,
+			compiler_source_sha256:$source_sha256,
+			toolchain_sha256:$toolchain_sha256,
+			benchmark_lock_sha256:$benchmark_lock_sha256,
+			build_script_sha256:$build_script_sha256,
+			strict_ir_mode:true,
+			unsupported_ir_count:$unsupported_ir_count,
+			targets:$target_binaries
+		}' >"$ROOT_DIR/experiments/results/strict_ir_build_report.json"
+	rm -f "$STRICT_IR_TARGETS_NDJSON"
+fi
 
 log "ALL SELECTED TARGETS VERIFIED SUCCESSFULLY: $TARGETS_CSV"

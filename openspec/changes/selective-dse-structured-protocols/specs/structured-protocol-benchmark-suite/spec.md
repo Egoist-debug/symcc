@@ -23,3 +23,14 @@ Each benchmark comparison arm (`AFL++`, `AFL++ CmpLog`, `AFL++ + DST1 Mutator`, 
 #### Scenario: Unavailable third-party baseline records explicit fail-closed boundary
 - **WHEN** an optional external baseline cannot build or run cleanly on the host kernel or against locked resolver versions
 - **THEN** the harness SHALL record `status="unavailable_upstream_artifact"` with diagnostic provenance in `benchmark_comparison.json` rather than fabricating proxy numbers
+
+### Requirement: LLVM IR semantic support gate
+SymCC instrumented benchmark builds SHALL either preserve symbolic expressions through LLVM `freeze` and signed/unsigned min/max operations or fail the build when an input-relevant unsupported instruction or intrinsic would concretize a value. Smoke reports SHALL include the unsupported-IR diagnostic count and rejected build logs.
+
+#### Scenario: Supported freeze and min/max operations preserve taint to a branch
+- **WHEN** a symbolic input flows through `freeze`, `llvm.umin`, `llvm.umax`, `llvm.smin`, or `llvm.smax` into a branch condition
+- **THEN** SymCC SHALL retain the symbolic expression and a regression test SHALL observe a constraint influenced by the symbolic input
+
+#### Scenario: Unsupported input-relevant IR fails closed
+- **WHEN** SymCC encounters an unsupported instruction or intrinsic in strict benchmark mode
+- **THEN** compilation SHALL fail with the IR operation and module context rather than silently emitting a concrete result

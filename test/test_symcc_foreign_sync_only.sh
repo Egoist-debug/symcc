@@ -178,6 +178,14 @@ EOF
 	kill "$HELPER_PID_LIVE" 2>/dev/null || true
 	wait "$HELPER_PID_LIVE" 2>/dev/null || true
 	HELPER_PID_LIVE=""
+	if [ ! -s "$LIVE_DIR/symcc_sync/metrics.json" ] ||
+		[ "$(jq -r '.status' "$LIVE_DIR/symcc_sync/metrics.json")" != "stopped" ] ||
+		[ "$(jq -r '.execution_count > 0' "$LIVE_DIR/symcc_sync/metrics.json")" != "true" ] ||
+		[ "$(jq -r '.solver_query_count > 0' "$LIVE_DIR/symcc_sync/metrics.json")" != "true" ]; then
+		printf 'ASSERT FAIL: helper did not publish complete machine-readable metrics\n' >&2
+		cat "$LIVE_DIR/helper.log" >&2 || true
+		exit 1
+	fi
 	kill -INT "$AFL_PID" 2>/dev/null || true
 	wait "$AFL_PID" 2>/dev/null || true
 	AFL_PID=""

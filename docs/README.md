@@ -12,6 +12,7 @@
 | [`SelectiveDSELiteratureNotes.md`](SelectiveDSELiteratureNotes.md) | 选择性 DSE / 混合模糊测试 / DNS 解析器相关文献定位（Pre-Gate A） | 论文 Related Work 与设计动机溯源 |
 | [`Phase2GoNoGoReport.md`](Phase2GoNoGoReport.md) | 阶段 2（`symcc-selective-dns-closure`）实证裁决报告（`GO_PHASE3_DIRECTION_A`）及 [`phase2_go_no_go.json`](phase2_go_no_go.json) | 阶段 2 冻结证据与 RQ1 粒度基线 |
 | [`ThirdPartyControlledComparisonReport.md`](ThirdPartyControlledComparisonReport.md) | 三套第三方容器基线（`SymQEMU` / `ResolverFuzz` / `ResolFuzz`）与 5 套内部臂完整受控对照试点实证报告及 [`third_party_pilot_report.json`](../experiments/benchmarks/third_party_pilot_report.json) | RQ2/RQ3 外部基线对照数据与服务器 24h×3 复现入口 |
+| [`ExperimentDesignAndImplementationAudit.md`](ExperimentDesignAndImplementationAudit.md) | 已完成 Release 实验的设计改进建议、统计口径核查，以及会影响结果的脚本与指标问题 | 修复实验计量、恢复一致性与 Producer 消融前的依据 |
 | [`Testing.md`](Testing.md) | `xmake` 构建、17 项 C++ 单测、运行时/Producer/BIND9 回归与 CI 清单 | 开发自测与合入验证 |
 | [`DNSPoisonEvidenceContract.md`](DNSPoisonEvidenceContract.md) | 跨解析器缓存语义比较与 `publication-audit` 审计契约 | `dnslab_core` 审计与语义契约参考 |
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -1851,7 +1852,17 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
       "execs_done",
       "wall_sec",
       "total_cpu_sec",
+      "worker_cpu_sec",
+      "sampling_cpu_sec",
+      "total_measured_cpu_sec",
       "solver_time_sec",
+      "solver_query_count",
+  };
+
+  struct RunBlock {
+    std::optional<std::int64_t> RandomSeed;
+    bool IsComplete = false;
+    std::map<std::string, std::optional<double>> Metrics;
   };
 
   struct ArmGroup {
@@ -1862,6 +1873,7 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
     std::string Status = "ok";
     std::string Diagnostic;
     std::map<std::string, std::vector<std::optional<double>>> MetricSamples;
+    std::map<int, RunBlock> RunsByRepeat;
   };
 
   std::map<std::pair<std::string, std::string>, ArmGroup> Groups;
@@ -1895,6 +1907,15 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
     Grp.Target = Target;
     Grp.Arm = Arm;
     Grp.TotalRuns += 1U;
+    RunBlock Block;
+    Block.RandomSeed =
+        json::getStrictInt64(json::findField(*RunObj, "random_seed"));
+    Block.IsComplete = RunStatus == "ok";
+    if (!Grp.RunsByRepeat.emplace(RepeatIndex, std::move(Block)).second) {
+      throw AggregationError("equal-wall manifest 中 target/arm/repeat 重复: " +
+                             Target + "/" + Arm + "/" +
+                             std::to_string(RepeatIndex));
+    }
     if (RunStatus != "ok") {
       if (Grp.OkRuns == 0U) {
         Grp.Status = RunStatus;
@@ -1904,6 +1925,7 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
       }
       for (const char *M : kEqualWallMetrics) {
         Grp.MetricSamples[M].push_back(std::nullopt);
+        Grp.RunsByRepeat.at(RepeatIndex).Metrics[M] = std::nullopt;
       }
       continue;
     }
@@ -1917,6 +1939,7 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         Val = json::getStrictDouble(json::findField(*MetricsObj, M));
       }
       Grp.MetricSamples[M].push_back(Val);
+      Grp.RunsByRepeat.at(RepeatIndex).Metrics[M] = Val;
     }
 
     // Inline timeseries array
@@ -2102,6 +2125,11 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
       "mann_whitney_p_two_sided",
       "vargha_delaney_a12",
       "a12_magnitude",
+      "paired_n",
+      "paired_mean_difference",
+      "paired_randomization_p_two_sided",
+      "paired_test_status",
+      "paired_test_method",
   };
   std::vector<std::map<std::string, std::string>> DeltaRows;
   json::Value::Array StatComparisons;
@@ -2126,6 +2154,15 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         if (Arm != "selective_symcc") {
           Pairs.insert({Arm, "selective_symcc"});
         }
+      }
+    }
+    for (const auto &[LegacyArm, OptimizedArm] :
+         {std::pair<std::string, std::string>{"full_symcc_afl_legacy",
+                                              "full_symcc_afl"},
+          {"selective_symcc_afl_legacy", "selective_symcc_afl"}}) {
+      if (Groups.count({Target, LegacyArm}) != 0U &&
+          Groups.count({Target, OptimizedArm}) != 0U) {
+        Pairs.insert({LegacyArm, OptimizedArm});
       }
     }
 
@@ -2160,6 +2197,57 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
           TestRes.A12Magnitude = "NA";
         }
 
+        bool HasPairingMetadata = true;
+        for (const auto &[Repeat, Run] : BaseGrp.RunsByRepeat) {
+          (void)Repeat;
+          HasPairingMetadata = HasPairingMetadata && Run.RandomSeed.has_value();
+        }
+        for (const auto &[Repeat, Run] : CandGrp.RunsByRepeat) {
+          (void)Repeat;
+          HasPairingMetadata = HasPairingMetadata && Run.RandomSeed.has_value();
+        }
+
+        std::vector<double> PairedDifferences;
+        json::Value::Array PairedBlocks;
+        for (const auto &[Repeat, BaseRun] : BaseGrp.RunsByRepeat) {
+          const auto CandRunIt = CandGrp.RunsByRepeat.find(Repeat);
+          if (CandRunIt == CandGrp.RunsByRepeat.end() ||
+              !BaseRun.IsComplete || !CandRunIt->second.IsComplete ||
+              BaseRun.RandomSeed != CandRunIt->second.RandomSeed) {
+            continue;
+          }
+          const auto BaseMetricIt = BaseRun.Metrics.find(MetricName);
+          const auto CandMetricIt = CandRunIt->second.Metrics.find(MetricName);
+          if (BaseMetricIt == BaseRun.Metrics.end() ||
+              CandMetricIt == CandRunIt->second.Metrics.end() ||
+              !BaseMetricIt->second.has_value() ||
+              !CandMetricIt->second.has_value() ||
+              !std::isfinite(*BaseMetricIt->second) ||
+              !std::isfinite(*CandMetricIt->second)) {
+            continue;
+          }
+
+          const double Difference =
+              *CandMetricIt->second - *BaseMetricIt->second;
+          PairedDifferences.push_back(Difference);
+          json::Value::Object BlockJson;
+          BlockJson["repeat_index"] = Repeat;
+          BlockJson["random_seed"] = *BaseRun.RandomSeed;
+          BlockJson["baseline_value"] = *BaseMetricIt->second;
+          BlockJson["candidate_value"] = *CandMetricIt->second;
+          BlockJson["difference"] = Difference;
+          PairedBlocks.emplace_back(std::move(BlockJson));
+        }
+
+        PairedRandomizationTestResult PairedTest;
+        if (HasPairingMetadata) {
+          PairedTest = computePairedRandomizationTest(PairedDifferences);
+        } else {
+          PairedTest.Status = "missing_pairing_metadata";
+          PairedTest.Method = "none";
+          PairedTest.PairCount = PairedDifferences.size();
+        }
+
         std::map<std::string, std::string> Row;
         Row["target"] = Target;
         Row["baseline_arm"] = BaseArm;
@@ -2178,6 +2266,13 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         Row["a12_magnitude"] = TestRes.VarghaDelaneyA12.has_value()
                                    ? TestRes.A12Magnitude
                                    : "NA";
+        Row["paired_n"] = std::to_string(PairedTest.PairCount);
+        Row["paired_mean_difference"] =
+            formatStatOrNa(PairedTest.MeanDifference);
+        Row["paired_randomization_p_two_sided"] =
+            formatStatOrNa(PairedTest.PValueTwoSided);
+        Row["paired_test_status"] = PairedTest.Status;
+        Row["paired_test_method"] = PairedTest.Method;
         DeltaRows.push_back(std::move(Row));
 
         json::Value::Object Comp;
@@ -2191,6 +2286,8 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         Comp["candidate_stats"] =
             CandStatsOpt.has_value() ? toJson(*CandStatsOpt) : json::Value(nullptr);
         Comp["test"] = toJson(TestRes);
+        Comp["paired_test"] = toJson(PairedTest);
+        Comp["paired_blocks"] = std::move(PairedBlocks);
         StatComparisons.emplace_back(std::move(Comp));
       }
     }

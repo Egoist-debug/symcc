@@ -1,5 +1,6 @@
 #include "afl.hpp"
 #include "DST1Mutator.h"
+#include "process.hpp"
 #include "symcc.hpp"
 #include "testcase.hpp"
 #include "util.hpp"
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
@@ -27,6 +29,12 @@ static const std::uint64_t kStatsIntervalSec = 60;
 static const std::uint64_t kDefaultFrontierReloadSec = 15;
 static const std::uint64_t kDefaultFrontierRetryLimit = 1;
 static const int kTextManifestPriorityTier = 1;
+static volatile std::sig_atomic_t gStopRequested = 0;
+
+static void request_stop(int) {
+  gStopRequested = 1;
+  interruptActiveProcess();
+}
 
 enum class FrontierSource {
   CoverageFirstOnly,
@@ -577,10 +585,17 @@ struct Stats {
   std::uint64_t ok_count = 0;
   std::uint64_t ok_time_ms = 0;
   std::optional<std::uint64_t> solver_time_us;
+  std::uint64_t solver_time_observations = 0;
+  std::uint64_t solver_time_missing = 0;
+  std::uint64_t solver_query_count = 0;
   std::uint64_t fail_count = 0;
   std::uint64_t fail_time_ms = 0;
+  std::uint64_t interrupted_count = 0;
+  std::uint64_t interrupted_time_ms = 0;
   std::uint64_t high_value_candidates = 0;
   std::uint64_t high_value_processed = 0;
+  std::uint64_t generated_candidates = 0;
+  std::uint64_t staged_candidates = 0;
   std::uint64_t high_value_new_coverage = 0;
   std::uint64_t high_value_new_interesting = 0;
   std::uint64_t poison_ineligible_inputs = 0;
@@ -590,15 +605,23 @@ struct Stats {
   std::uint64_t dedup_skipped_outputs = 0;
 
   void add(const SymCCResult& r) {
-    if (r.killed) {
+    solver_query_count += r.solver_query_count;
+    if (r.solver_time_us) {
+      solver_time_us = solver_time_us ? (*solver_time_us + *r.solver_time_us)
+                                      : r.solver_time_us;
+      solver_time_observations += 1;
+    } else {
+      solver_time_missing += 1;
+    }
+    if (r.interrupted) {
+      interrupted_count += 1;
+      interrupted_time_ms += r.elapsed_ms;
+    } else if (r.killed) {
       fail_count += 1;
       fail_time_ms += r.elapsed_ms;
     } else {
       ok_count += 1;
       ok_time_ms += r.elapsed_ms;
-      if (r.solver_time_us) {
-        solver_time_us = solver_time_us ? (*solver_time_us + *r.solver_time_us) : r.solver_time_us;
-      }
     }
   }
 
@@ -616,9 +639,13 @@ struct Stats {
     }
     out << "Failed executions: " << fail_count << "\n";
     out << "Time spent on failed executions: " << fail_time_ms << "ms\n";
+    out << "Interrupted executions: " << interrupted_count << "\n";
+    out << "Time spent on interrupted executions: " << interrupted_time_ms << "ms\n";
     if (fail_count) out << "Avg time in failed executions: " << (fail_time_ms / fail_count) << "ms\n";
     out << "high_value_candidates: " << high_value_candidates << "\n";
     out << "high_value_processed: " << high_value_processed << "\n";
+    out << "generated_candidates: " << generated_candidates << "\n";
+    out << "staged_candidates: " << staged_candidates << "\n";
     out << "high_value_new_coverage: " << high_value_new_coverage << "\n";
     out << "high_value_new_interesting: " << high_value_new_interesting << "\n";
     out << "poison_ineligible_inputs: " << poison_ineligible_inputs << "\n";
@@ -626,7 +653,51 @@ struct Stats {
     out << "dst1_wire_ineligible_inputs: " << dst1_wire_ineligible_inputs << "\n";
     out << "symcc_queue_expansions: " << symcc_queue_expansions << "\n";
     out << "dedup_skipped_outputs: " << dedup_skipped_outputs << "\n";
+    out << "solver_query_count: " << solver_query_count << "\n";
     out << "--------------------------------------------------------------------------------\n";
+  }
+
+  void write_json(const std::filesystem::path& path, const char* status) const {
+    const auto temporary = path.string() + ".tmp";
+    std::ofstream out(temporary, std::ios::trunc);
+    if (!out) throw std::runtime_error("Failed to open helper metrics file: " + temporary);
+    out << "{\n"
+        << "  \"schema_version\": 1,\n"
+        << "  \"status\": \"" << status << "\",\n"
+        << "  \"execution_count\": " << (ok_count + fail_count + interrupted_count) << ",\n"
+        << "  \"successful_executions\": " << ok_count << ",\n"
+        << "  \"failed_executions\": " << fail_count << ",\n"
+        << "  \"interrupted_executions\": " << interrupted_count << ",\n"
+        << "  \"interrupted_time_ms\": " << interrupted_time_ms << ",\n"
+        << "  \"solver_time_us\": ";
+    if (solver_time_observations > 0 && solver_time_us.has_value()) {
+      out << *solver_time_us;
+    } else {
+      out << "null";
+    }
+    out << ",\n"
+        << "  \"solver_time_observations\": " << solver_time_observations << ",\n"
+        << "  \"solver_time_missing_executions\": " << solver_time_missing << ",\n"
+        << "  \"solver_query_count\": " << solver_query_count << ",\n"
+        << "  \"solver_outcome_status\": \"not_emitted_by_qsym_backend\",\n"
+        << "  \"solver_sat_count\": null,\n"
+        << "  \"solver_unsat_count\": null,\n"
+        << "  \"solver_unknown_count\": null,\n"
+        << "  \"solver_timeout_count\": null,\n"
+        << "  \"generated_candidates\": " << generated_candidates << ",\n"
+        << "  \"staged_candidates\": " << staged_candidates << ",\n"
+        << "  \"symcc_queue_expansions\": " << symcc_queue_expansions << "\n"
+        << "}\n";
+    out.flush();
+    if (!out) throw std::runtime_error("Failed to write helper metrics file: " + temporary);
+    out.close();
+
+    std::error_code ec;
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+      std::filesystem::remove(temporary);
+      throw std::runtime_error("Failed to publish helper metrics file: " + ec.message());
+    }
   }
 };
 
@@ -1474,6 +1545,11 @@ static void test_input(const SymCCInput& input,
     std::filesystem::remove_all(tmp_dir, ec);
     return;
   }
+  if (gStopRequested && res.killed) {
+    res.killed = false;
+    res.interrupted = true;
+    res.solver_time_us.reset();
+  }
 
   // SymCC 运行期间 AFL 仍可能扩展 queue，判定回流前先更新基线。
   sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log, fast_afl_bitmap);
@@ -1531,6 +1607,8 @@ static void test_input(const SymCCInput& input,
   record_processed_testcase(state, input.request_sample, consumed_semantic_tier,
                             consumed_retry_budget);
   state.stats.add(res);
+  state.stats.generated_candidates += num_total;
+  state.stats.staged_candidates += num_interesting;
   if (request_is_high_value) {
     state.stats.high_value_new_coverage += num_new_coverage;
     state.stats.high_value_new_interesting += num_interesting;
@@ -1543,6 +1621,8 @@ static void test_input(const SymCCInput& input,
 
 int main(int argc, char** argv) {
   try {
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
     auto options = parse_args(argc, argv);
     Logger log{options.verbose};
 
@@ -1642,7 +1722,9 @@ int main(int argc, char** argv) {
     // log.debug("Target command: " + (afl.target_command.empty() ? "(empty)" : afl.target_command[0]));
     
     State state = init_state(symcc_dir);
+    const auto machine_metrics_path = symcc_dir / "metrics.json";
     log.info("SymCC directory created: " + symcc_dir.string());
+    state.stats.write_json(machine_metrics_path, "running");
 
     if (!options.response_tail_dir.has_value()) {
       sync_afl_queue_coverage(afl, symcc_dir, std::nullopt, state, log, options.fast_afl_bitmap);
@@ -1672,7 +1754,7 @@ int main(int argc, char** argv) {
              std::to_string(frontier.retry_limit));
     maybe_reload_frontier_manifest(frontier, log);
 
-    while (true) {
+    while (!gStopRequested) {
       maybe_reload_frontier_manifest(frontier, log);
 
       bool picked_high_value = false;
@@ -1763,6 +1845,7 @@ int main(int argc, char** argv) {
       if ((now - state.last_stats_ms) > kStatsIntervalSec * 1000ULL) {
         state.stats.log(state.stats_file);
         state.stats_file.flush();
+        state.stats.write_json(machine_metrics_path, "running");
         state.last_stats_ms = now;
         
         // 控制台输出简要统计
@@ -1774,6 +1857,11 @@ int main(int argc, char** argv) {
                   " processed=" + std::to_string(state.processed_files.size()));
       }
     }
+    state.stats.log(state.stats_file);
+    state.stats_file.flush();
+    state.stats.write_json(machine_metrics_path, "stopped");
+    log.info("Stopped cleanly and wrote machine-readable helper metrics.");
+    return 0;
   } catch (const std::exception& e) {
     std::cerr << "Fatal: " << e.what() << "\n";
     return 1;

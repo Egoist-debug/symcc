@@ -257,5 +257,31 @@ int main() {
     }
   }
 
+  // 5. Paired sign-flip randomization test for runs sharing repeat seeds.
+  {
+    const auto Separated =
+        dnslab::computePairedRandomizationTest({1.0, 2.0, 3.0});
+    assert(Separated.Status == "ok");
+    assert(Separated.Method == "exact_sign_flip");
+    assert(Separated.PairCount == 3U);
+    assert(std::fabs(*Separated.MeanDifference - 2.0) < 1e-12);
+    assert(std::fabs(*Separated.PValueTwoSided - 0.25) < 1e-12);
+
+    const auto Balanced =
+        dnslab::computePairedRandomizationTest({1.0, -1.0, 1.0, -1.0});
+    assert(Balanced.Status == "ok");
+    assert(std::fabs(*Balanced.PValueTwoSided - 1.0) < 1e-12);
+
+    const auto Insufficient =
+        dnslab::computePairedRandomizationTest({2.0, 1.0});
+    assert(Insufficient.Status == "insufficient_pairs");
+    assert(!Insufficient.PValueTwoSided.has_value());
+    assert(!Insufficient.MeanDifference.has_value());
+
+    const auto JsonOut = dnslab::toJson(Separated).dump(0);
+    assert(JsonOut.find("\"method\":\"exact_sign_flip\"") != std::string::npos);
+    assert(JsonOut.find("\"p_value_two_sided\":0.25") != std::string::npos);
+  }
+
   return 0;
 }

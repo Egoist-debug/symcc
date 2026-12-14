@@ -17,6 +17,9 @@
 **Goals:**
 
 - 以最小增量改造补齐 `runtime/` 开放尾区间 `start:`、每 worker 端口/超时隔离、`-F` 规范外源同步、子进程树 CPU 计量以及 `dnslab_core` 非参数统计与时间序列导出，且保持所有阶段 1 / 2.0 / 2 存量回归测试零破坏。
+- 使等墙钟实验具备可核验的每轮指纹、CPU 亲和性和采样开销计量，并利用共享 repeat seed 追加配对随机化检验与逐区组差值。
+- 为 Full/Selective SymCC 增加 legacy/optimized Producer profile，支持在同一 seed 区组内执行 2×2 消融。
+- 对 LLVM `freeze` 与 signed/unsigned min/max 保留符号语义，并在严格基准构建中拒绝其余会具体化输入相关值的 IR。
 - 建立覆盖 **2 款真实 DNS 解析器（`BIND9 v9.20.22` + 第二款锁定解析器 `Unbound release-1.24.2` 或 `dnsmasq v2.92`）+ 4 个 FuzzBench/OSS-Fuzz 目标（`c-ares`、`libpcap`、`libpng` 与高吞吐反例 `zlib`）** 的双层通用评测套件，并纳入 `AFL++`、`AFL++ CmpLog`、`AFL++ + DST1 Mutator`、`Full SymCC + AFL++`、`Selective SymCC + AFL++` 及第三方 `ResolverFuzz`/`ResolFuzz` 对照。
 - 严格执行 **文献补读 + 本地 4 核 5 分钟冒烟** 双前置门禁，确保迁移多核服务器执行 24h × `repeat=3` 长跑时不出现编译失败、污点丢失或算力不公。
 
@@ -92,6 +95,20 @@ flowchart LR
 1. **前置门禁 A（文献补读）**：整理 6 篇混合/选择性符号执行代表作（SymCC [USENIX'20]、QSYM [USENIX'18]、SymQEMU [NDSS'21]、Fuzzolic [ISSTA'21]、Driller [NDSS'16]、Pangolin [S&P'20]）的对比要点笔记（`docs/SelectiveDSELiteratureNotes.md`），定稿论文 Table 1 四维矩阵（`源码覆盖反馈`、`路径约束求解`、`结构保真选择性符号化`、`进程内无 socket 注入`）。
 2. **前置门禁 B（本地 4 核 5 分钟冒烟）**：在本地完成全部新增目标与基线编译后，逐一执行 5 分钟冒烟，验证 `SYMCC_SELECTIVE_STATS_FILE` 中非零符号字节且未选前导头字节保持 100% 一致、AFL `-F` 正常导入 `sync:foreign_0`，产出 `smoke_pregate_report.json` 后方可启动服务器 24h × 3 长跑。
 3. **RQ4 独占深层分支剖析与溯源账本**：从 RQ2/RQ3 语料提取 `Selective \ (Greybox ∪ CmpLog ∪ Mutator)` 独占边对应的最小输入，反查 `llvm-cov` / `afl-showmap` / GDB 映射至具体源码文件、函数与条件谓词，整理 3–5 个代表性案例写入 Table 5，最终生成 `docs/PaperEvidenceLedger.md` 与 `docs/Phase3PaperDataReport.md` 绑定每张表/图到 SHA-256 与再生命令。
+
+### D7：等墙钟运行完整性与可恢复性
+
+- 每轮在启动前生成规范化 `run_manifest.json`，记录实验臂、目标、重复编号、共享随机种子、预算、选择性/solver 参数、Producer profile、benchmark lock、二进制与种子语料摘要、仓库 revision 和运行器摘要。
+- `--reuse-completed` 仅在结果状态完整且指纹匹配时复用。缺少清单或清单不匹配的旧轮次移入 `stale_runs/` 保留后重跑。RQ1 汇总同样按其完整配置指纹验证。
+- campaign 为并行 slot 分配互不重叠的两 CPU affinity 集合，子进程继承该 affinity。时间序列去噪采样分别记 worker CPU 与采样评分 CPU，并输出总 CPU。
+- 报告与逐轮结果保留独立样本 Mann–Whitney 兼容字段，同时按 repeat/seed 匹配计算逐区组差值与双侧 sign-flip randomization test。缺少共同 seed 的旧数据明确标记不可配对。
+- helper 记录累计求解 query 数、solver 耗时、执行与候选生成/暂存计数。QSYM 未输出 SAT/UNSAT/timeout 结果码时，这些计数保持 `null`，结果明确标记 backend 未提供。
+
+### D8：Producer 2×2 消融与 LLVM IR 语义门禁
+
+- 将 fast bitmap、batch filtering、edge-only filtering 与 SymCC queue expansion 作为一个明确标注的 optimized profile。legacy profile 关闭这四项。Full/Selective 两种符号模式均可选择任一 profile，并由 campaign 选项形成共享 seed 的 2×2 矩阵。
+- 对 `freeze` 直接传播输入符号表达式。对 `llvm.umin/umax/smin/smax` 生成与具体运算一致的比较和选择符号表达式，并将选择谓词加入路径约束。
+- 增加严格 LLVM IR 模式，遇到其余未知指令或未知 intrinsic 时以非零构建失败退出并带上操作和函数名。基准/冒烟构建启用严格模式，单测验证 unsupported IR 会被拒绝。
 
 ## Risks / Trade-offs
 

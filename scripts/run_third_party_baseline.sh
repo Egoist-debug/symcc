@@ -26,6 +26,7 @@ GEN_UPPER_N=0
 PORT_BASE=57100
 REBUILD=0
 AFL_TIMEOUT_MS=2000
+CPU_SET=""
 
 usage() {
 	cat <<'EOF'
@@ -43,6 +44,7 @@ Usage: scripts/run_third_party_baseline.sh --baseline <resolverfuzz|resolfuzz|sy
   --solver-timeout-ms <MS> Z3 solver timeout for SymCC arms in single-corpus (default: 500)
   --gen-upper-n <N>        Optional pure-grammar upper bound count for resolverfuzz --mode run (default: 0)
   --port-base <P>          Base UDP port for locked BIND9 afl-showmap replay scoring (default: 57100)
+  --cpu-set <CPU,CPU>      Two CPU IDs reserved for equal-wall SymQEMU runs
   --rebuild                Force rebuild of container images / plain binaries in --mode build
 EOF
 }
@@ -61,6 +63,7 @@ while [ "$#" -gt 0 ]; do
 		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
 		--gen-upper-n) GEN_UPPER_N="$2"; shift 2 ;;
 		--port-base) PORT_BASE="$2"; shift 2 ;;
+		--cpu-set) CPU_SET="$2"; shift 2 ;;
 		--rebuild) REBUILD=1; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -601,8 +604,18 @@ run_symqemu_afl() {
 	printf 'elapsed_sec\tstable_unique_edges\tcorpus_imported\tvalid_corpus_size\n' >"$ts_file"
 
 	local uid_gid cid master_pid="" producer_pid=""
+	local master_cpu="$CPU_SET" producer_cpu="$CPU_SET"
+	local -a master_affinity=() producer_affinity=()
+	if [ -n "$CPU_SET" ]; then
+		master_cpu="${CPU_SET%,*}"
+		producer_cpu="${CPU_SET#*,}"
+		master_affinity=(taskset -c "$master_cpu")
+		producer_affinity=(taskset -c "$producer_cpu")
+	fi
 	uid_gid="$(id -u):$(id -g)"
-	cid="$(docker run -d --rm --user "$uid_gid" --cpus=1 \
+	local -a container_cpu_args=()
+	[ -z "$producer_cpu" ] || container_cpu_args+=(--cpuset-cpus "$producer_cpu")
+	cid="$(docker run -d --rm --user "$uid_gid" --cpus=1 "${container_cpu_args[@]}" \
 		-v "$SYMQEMU_PLAIN_BINS_DIR:/bins:ro" \
 		-v "$OUTPUT_DIR:/work" \
 		"$SYMQEMU_IMAGE" sleep infinity)"
@@ -621,10 +634,10 @@ run_symqemu_afl() {
 	log "starting symqemu_afl on $TARGET (repeat=$REPEAT_INDEX, wall=${WALL_SEC}s, 2-core equal-wall)"
 
 	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
-		AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+		AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
 		AFL_SYNC_TIME=1 AFL_FINAL_SYNC=1 \
 		"$TIME_BIN" -f '%U %S %e' -o "$master_time" \
-		"$AFL_FUZZ_BIN" -M master -F "$sync_q" \
+		"${master_affinity[@]}" "$AFL_FUZZ_BIN" -M master -F "$sync_q" \
 		-V "$WALL_SEC" -s "$RANDOM_SEED" -i "$seed_dir" -o "$afl_out" -m none -t "$AFL_TIMEOUT_MS" -- \
 		"$afl_bin" >"$OUTPUT_DIR/master.log" 2>&1 &
 	master_pid=$!
@@ -636,7 +649,8 @@ run_symqemu_afl() {
 		wait_s=$((wait_s + 1))
 	done
 
-	"$TIME_BIN" -f '%U %S %e' -o "$worker2_time" bash -c '
+	"$TIME_BIN" -f '%U %S %e' -o "$worker2_time" \
+		"${producer_affinity[@]}" bash -c '
 set -euo pipefail
 CID="$1"; TARGET="$2"; OUTPUT_DIR="$3"; AFL_BIN="$4"; AFL_SHOWMAP_BIN="$5"; PER_SEED="$6"; WALL_END="$7"
 QUEUE_DIR="$OUTPUT_DIR/afl_out/master/queue"

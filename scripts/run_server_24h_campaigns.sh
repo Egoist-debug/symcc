@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_cpu_affinity.sh"
+source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
 DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
 
 SUITE=""
@@ -13,8 +15,11 @@ OUT_ROOT=""
 SOLVER_TIMEOUT_MS=500
 REUSE_COMPLETED=0
 INCLUDE_THIRD_PARTY=0
+INCLUDE_PRODUCER_ABLATION=0
 RQ2_TARGETS_CSV="bind9,unbound"
 RQ3_TARGETS_CSV="c-ares,libpcap,libpng,zlib"
+STRICT_IR_BUILD_REPORT="${STRICT_IR_BUILD_REPORT:-$ROOT_DIR/experiments/results/strict_ir_build_report.json}"
+SMOKE_PREGATE_REPORT="${SMOKE_PREGATE_REPORT:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
 
 usage() {
 	cat <<'EOF'
@@ -33,6 +38,7 @@ Usage: scripts/run_server_24h_campaigns.sh --suite <rq2|rq3> [options]
   --rq3-targets <csv>        Override RQ3 target list (default: c-ares,libpcap,libpng,zlib)
   --solver-timeout-ms <MS>   SymCC per-query solver timeout ms (default: 500)
   --include-third-party      Execute ready third-party container baselines (SymQEMU / ResolverFuzz / ResolFuzz)
+  --include-producer-ablation Add Full/Selective legacy-profile arms for a paired 2x2 producer ablation
   --reuse-completed          Skip (target, arm, repeat) runs with existing run_result.json
 EOF
 }
@@ -49,6 +55,7 @@ while [ "$#" -gt 0 ]; do
 		--rq3-targets) RQ3_TARGETS_CSV="$2"; shift 2 ;;
 		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
 		--include-third-party) INCLUDE_THIRD_PARTY=1; shift ;;
+		--include-producer-ablation) INCLUDE_PRODUCER_ABLATION=1; shift ;;
 		--reuse-completed) REUSE_COMPLETED=1; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -63,7 +70,77 @@ esac
 [ -n "$OUT_ROOT" ] || OUT_ROOT="$ROOT_DIR/experiments/results/$SUITE"
 mkdir -p "$OUT_ROOT/runs" "$OUT_ROOT/baselines" "$OUT_ROOT/exclusive"
 
+[[ "$PARALLEL_SLOTS" =~ ^[1-9][0-9]*$ ]] || {
+	printf 'ERROR: --parallel-slots must be a positive integer\n' >&2
+	exit 2
+}
+experiment_load_allowed_cpus "$$" || {
+	printf 'ERROR: cannot read available CPU affinity\n' >&2
+	exit 1
+}
+CPU_PAIR_COUNT=$((${#EXPERIMENT_ALLOWED_CPUS[@]} / 2))
+[ "$PARALLEL_SLOTS" -le "$CPU_PAIR_COUNT" ] || {
+	printf 'ERROR: requested %s two-CPU slots, only %s are available in the current CPU affinity\n' \
+		"$PARALLEL_SLOTS" "$CPU_PAIR_COUNT" >&2
+	exit 2
+}
+
 log() { printf '[campaign-%s] %s\n' "$SUITE" "$*"; }
+
+verify_symcc_pre_gates() {
+	[ -s "$STRICT_IR_BUILD_REPORT" ] ||
+		{ printf 'ERROR: missing strict-IR build report: %s\n' "$STRICT_IR_BUILD_REPORT" >&2; return 1; }
+	[ -s "$SMOKE_PREGATE_REPORT" ] ||
+		{ printf 'ERROR: missing smoke pre-gate report: %s\n' "$SMOKE_PREGATE_REPORT" >&2; return 1; }
+	[ "$(jq -r '.strict_ir_mode // false' "$STRICT_IR_BUILD_REPORT")" = "true" ] ||
+		{ printf 'ERROR: strict-IR build report does not attest strict mode\n' >&2; return 1; }
+	[ "$(jq -r '.unsupported_ir_count // -1' "$STRICT_IR_BUILD_REPORT")" = "0" ] ||
+		{ printf 'ERROR: strict-IR build report contains unsupported IR\n' >&2; return 1; }
+	[ "$(jq -r '.all_targets_passed // false' "$SMOKE_PREGATE_REPORT")" = "true" ] ||
+		{ printf 'ERROR: smoke pre-gate did not pass\n' >&2; return 1; }
+	[ "$(jq -r '.strict_ir_build_report_sha256 // ""' "$SMOKE_PREGATE_REPORT")" = \
+		"$(sha256sum "$STRICT_IR_BUILD_REPORT" | awk '{print $1}')" ] ||
+		{ printf 'ERROR: smoke report references a different strict-IR build report\n' >&2; return 1; }
+
+	local target binary_rel binary_sha artifact_sha build_sha build_artifact_sha smoke_pass smoke_ir_count
+	for target in "${TARGETS[@]}"; do
+		binary_rel="$(jq -er --arg t "$target" '.targets[$t].build_recipes.symcc.binary_relpath' "$LOCK_FILE")"
+		binary_sha="$(sha256sum "$ROOT_DIR/$binary_rel" | awk '{print $1}')"
+		artifact_sha="$(experiment_locked_binary_digest "$ROOT_DIR/$binary_rel" "$target")"
+		build_sha="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .binary_sha256' "$STRICT_IR_BUILD_REPORT")"
+		build_artifact_sha="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .artifact_sha256' "$STRICT_IR_BUILD_REPORT")"
+		smoke_pass="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .passed' "$SMOKE_PREGATE_REPORT")"
+		smoke_ir_count="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .strict_ir_gate.unsupported_ir_count' \
+			"$SMOKE_PREGATE_REPORT")"
+		[ "$build_sha" = "$binary_sha" ] || {
+			printf 'ERROR: [%s] strict-IR report does not match the locked SymCC binary\n' "$target" >&2
+			return 1
+		}
+		[ "$build_artifact_sha" = "$artifact_sha" ] || {
+			printf 'ERROR: [%s] strict-IR report does not match the SymCC runtime artifact set\n' "$target" >&2
+			return 1
+		}
+		[ "$smoke_pass" = "true" ] && [ "$smoke_ir_count" = "0" ] || {
+			printf 'ERROR: [%s] smoke pre-gate is missing or failed strict-IR checks\n' "$target" >&2
+			return 1
+		}
+	done
+	log "strict-IR build and current smoke reports verified for ${#TARGETS[@]} target(s)"
+}
+
+if [ "$SUITE" = "rq2" ]; then
+	IFS=',' read -r -a TARGETS <<< "$RQ2_TARGETS_CSV"
+	ARMS=(afl_pp afl_cmplog afl_dst1_mutator full_symcc_afl selective_symcc_afl)
+else
+	IFS=',' read -r -a TARGETS <<< "$RQ3_TARGETS_CSV"
+	ARMS=(afl_pp afl_cmplog full_symcc_afl selective_symcc_afl)
+fi
+
+verify_symcc_pre_gates
 
 # 1. Probe locked third-party baselines honestly (fail-closed if unavailable on host)
 bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
@@ -76,8 +153,6 @@ RESOLVERFUZZ_ACTIVE=0
 RESOLFUZZ_ACTIVE=0
 
 if [ "$SUITE" = "rq2" ]; then
-	IFS=',' read -r -a TARGETS <<< "$RQ2_TARGETS_CSV"
-	ARMS=(afl_pp afl_cmplog afl_dst1_mutator full_symcc_afl selective_symcc_afl)
 	if [ "$INCLUDE_THIRD_PARTY" -eq 1 ]; then
 		if [ "$(jq -r '.status' "$OUT_ROOT/baselines/resolverfuzz_status.json")" = "ready_for_container_execution" ]; then
 			RESOLVERFUZZ_ACTIVE=1
@@ -87,8 +162,6 @@ if [ "$SUITE" = "rq2" ]; then
 		fi
 	fi
 else
-	IFS=',' read -r -a TARGETS <<< "$RQ3_TARGETS_CSV"
-	ARMS=(afl_pp afl_cmplog full_symcc_afl selective_symcc_afl)
 	if [ "$INCLUDE_THIRD_PARTY" -eq 1 ]; then
 		sq_status="$(jq -r '.status' "$OUT_ROOT/baselines/symqemu_status.json")"
 		if [ "$sq_status" = "ready_for_container_execution" ] || [ "$sq_status" = "ready_for_native_build" ]; then
@@ -101,26 +174,37 @@ else
 	fi
 fi
 
+if [ "$INCLUDE_PRODUCER_ABLATION" -eq 1 ]; then
+	ARMS+=(full_symcc_afl_legacy selective_symcc_afl_legacy)
+fi
+
 # 2. Launch 2-core equal-wall matrix with bounded parallelism (each slot uses 2 cores + disjoint ports)
 ACTIVE_PIDS=()
 SLOT_INDEX=0
 
-wait_for_slot() {
-	while [ "${#ACTIVE_PIDS[@]}" -ge "$PARALLEL_SLOTS" ]; do
-		local next_pids=() p
-		for p in "${ACTIVE_PIDS[@]}"; do
-			if kill -0 "$p" 2>/dev/null; then
-				next_pids+=("$p")
-			else
-				wait "$p"
-			fi
-		done
-		ACTIVE_PIDS=("${next_pids[@]+"${next_pids[@]}"}")
-		if [ "${#ACTIVE_PIDS[@]}" -ge "$PARALLEL_SLOTS" ]; then
-			sleep 2
+reap_finished_slots() {
+	local slot pid
+	for ((slot = 0; slot < PARALLEL_SLOTS; slot++)); do
+		pid="${ACTIVE_PIDS[$slot]:-}"
+		[ -n "$pid" ] || continue
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			unset 'ACTIVE_PIDS[slot]'
 		fi
 	done
-	return 0
+}
+
+wait_for_slot() {
+	local desired_slot="$1"
+	while true; do
+		reap_finished_slots
+		if [ -z "${ACTIVE_PIDS[$desired_slot]:-}" ]; then
+			CURRENT_SLOT="$desired_slot"
+			RUN_CPU_SET="$(experiment_cpu_pair "$desired_slot")"
+			return 0
+		fi
+		sleep 2
+	done
 }
 
 RUN_JSONS=()
@@ -131,13 +215,42 @@ for target in "${TARGETS[@]}"; do
 			run_dir="$OUT_ROOT/runs/${target}/${arm}/r${rep}"
 			res_json="$run_dir/run_result.json"
 			RUN_JSONS+=("$res_json")
-			if [ "$REUSE_COMPLETED" -eq 1 ] && [ -s "$res_json" ]; then
-				log "reusing completed run: $res_json"
-				continue
-			fi
-			wait_for_slot
+			paired_slot=$(((rep - 1) % PARALLEL_SLOTS))
+			wait_for_slot "$paired_slot"
+			cpu_set="$RUN_CPU_SET"
 			port_base=$((52000 + (SLOT_INDEX % 100) * 120))
 			seed=$((1337 + rep * 101))
+			producer_profile="optimized"
+			[[ "$arm" == *_legacy ]] && producer_profile="legacy"
+			expected_dir="$OUT_ROOT/.expected_manifests/${target}_${arm}_r${rep}"
+			rm -rf "$expected_dir"
+			bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
+				--target "$target" \
+				--arm "$arm" \
+				--wall-sec "$WALL_SEC" \
+				--repeat-index "$rep" \
+				--sample-interval-sec "$SAMPLE_INTERVAL_SEC" \
+				--port-base "$port_base" \
+				--seed "$seed" \
+				--solver-timeout-ms "$SOLVER_TIMEOUT_MS" \
+				--producer-profile "$producer_profile" \
+				--cpu-set "$cpu_set" \
+				--manifest-only \
+				--output-dir "$expected_dir"
+			expected_fingerprint="$(jq -r '.fingerprint' "$expected_dir/run_manifest.json")"
+			if [ "$REUSE_COMPLETED" -eq 1 ] &&
+				experiment_run_manifest_matches "$run_dir" "$res_json" "$expected_fingerprint"; then
+				log "reusing matching completed run: $res_json"
+				rm -rf "$expected_dir"
+				continue
+			fi
+			if [ -d "$run_dir" ]; then
+				stale_dir="$OUT_ROOT/stale_runs/${target}_${arm}_r${rep}_$(date -u +%Y%m%dT%H%M%SZ%N)_${SLOT_INDEX}"
+				mkdir -p "$(dirname "$stale_dir")"
+				mv "$run_dir" "$stale_dir"
+				log "isolated prior run at $stale_dir because it is incomplete or has a different fingerprint"
+			fi
+			rm -rf "$expected_dir"
 			SLOT_INDEX=$((SLOT_INDEX + 1))
 			log "launching target=$target arm=$arm repeat=$rep wall=${WALL_SEC}s port_base=$port_base seed=$seed"
 			bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
@@ -149,14 +262,17 @@ for target in "${TARGETS[@]}"; do
 				--port-base "$port_base" \
 				--seed "$seed" \
 				--solver-timeout-ms "$SOLVER_TIMEOUT_MS" \
+				--producer-profile "$producer_profile" \
+				--cpu-set "$cpu_set" \
 				--output-dir "$run_dir" &
-			ACTIVE_PIDS+=("$!")
+			ACTIVE_PIDS[$CURRENT_SLOT]=$!
 		done
 	done
 done
 
-for p in "${ACTIVE_PIDS[@]}"; do
-	wait "$p"
+for ((slot = 0; slot < PARALLEL_SLOTS; slot++)); do
+	pid="${ACTIVE_PIDS[$slot]:-}"
+	[ -z "$pid" ] || wait "$pid"
 done
 
 # 2b. Optionally execute ready third-party DNS container baselines for RQ2 (sequential to avoid container network clashes)
@@ -168,15 +284,17 @@ if [ "$SUITE" = "rq2" ] && [ "$INCLUDE_THIRD_PARTY" -eq 1 ]; then
 		[ "$b_active" -eq 1 ] || continue
 		for rep in $(seq 1 "$REPEATS"); do
 			b_run_dir="$OUT_ROOT/runs/_third_party/${b}/r${rep}"
-			if [ "$REUSE_COMPLETED" -eq 1 ] && [ -s "$b_run_dir/bind9/run_result.json" ] && [ -s "$b_run_dir/unbound/run_result.json" ]; then
-				log "reusing completed third-party run: $b r$rep"
-			else
-				log "running third-party baseline=$b repeat=$rep wall=${WALL_SEC}s"
-				bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
-					--baseline "$b" --mode run --wall-sec "$WALL_SEC" \
-					--repeat-index "$rep" --port-base $((57100 + rep * 100)) \
-					--output-dir "$b_run_dir"
+			if [ -d "$b_run_dir" ]; then
+				stale_dir="$OUT_ROOT/stale_runs/third_party_${b}_r${rep}_$(date -u +%Y%m%dT%H%M%SZ)"
+				mkdir -p "$(dirname "$stale_dir")"
+				mv "$b_run_dir" "$stale_dir"
+				log "isolated third-party run without a validated fingerprint at $stale_dir"
 			fi
+			log "running third-party baseline=$b repeat=$rep wall=${WALL_SEC}s"
+			bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
+				--baseline "$b" --mode run --wall-sec "$WALL_SEC" \
+				--repeat-index "$rep" --port-base $((57100 + rep * 100)) \
+				--output-dir "$b_run_dir"
 			for t in "${TARGETS[@]}"; do
 				[ -f "$b_run_dir/${t}/run_result.json" ] || continue
 				mkdir -p "$OUT_ROOT/runs/${t}/${b}/r${rep}"
