@@ -1,0 +1,16 @@
+--- a/pngusr.dfa
++++ b/pngusr.dfa
+@@ -2,6 +2,13 @@
+ #
+ # Build time configuration of libpng
+ #
++# The fuzz harness exercises decoding with fixed-point APIs.
++# Keep PNG read support and pHYs parsing while excluding writer APIs
++# and floating-point operations unsupported by the solver backend.
++option WRITE off
++option INCH_CONVERSIONS off
++option FLOATING_POINT off
++option FLOATING_ARITHMETIC off
+ # Enter build configuration options in this file
+ #
+ # Security settings: by default these limits are unset, you can change them
