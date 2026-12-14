@@ -229,7 +229,7 @@ prepare_patched_source_if_needed() {
 		return 0
 	fi
 	materialize_pristine_tree "$src_dir" "$out_dir"
-	apply_target_patches "$target" "$out_dir"
+	apply_target_patches "$target" "$out_dir" >&2
 	printf '%s\n' "$out_dir"
 }
 
@@ -293,6 +293,7 @@ build_libpng() {
 		run_in_mode_env "$mode" cmake -S "$eff_src" -B "$work/build" \
 			-DCMAKE_C_COMPILER="$cc" \
 			-DCMAKE_C_FLAGS="$cflags" \
+			-DDFA_XTRA="$eff_src/pngusr.dfa" \
 			-DPNG_SHARED=OFF \
 			-DPNG_STATIC=ON \
 			-DPNG_TESTS=OFF \
@@ -578,6 +579,23 @@ verify_target_binaries() {
 		fi
 		log "[$target][$mode] binary & linkage verified: $bin_rel"
 	done
+
+	if [ "$target" = "libpng" ]; then
+		for mode in afl cmplog symcc; do
+			local pnglibconf="$ROOT_DIR/experiments/subjects/libpng/v1.6.45-build/$mode/build/pnglibconf.h"
+			[ -s "$pnglibconf" ] || die "[libpng][$mode] missing generated pnglibconf.h"
+			grep -F '#define PNG_READ_SUPPORTED' "$pnglibconf" >/dev/null ||
+				die "[libpng][$mode] read support is disabled"
+			grep -F '#define PNG_READ_pHYs_SUPPORTED' "$pnglibconf" >/dev/null ||
+				die "[libpng][$mode] pHYs parsing is disabled"
+			grep -F '#define PNG_FIXED_POINT_SUPPORTED' "$pnglibconf" >/dev/null ||
+				die "[libpng][$mode] fixed-point support is disabled"
+			if grep -E '^#define PNG_(WRITE_SUPPORTED|INCH_CONVERSIONS_SUPPORTED|FLOATING_POINT_SUPPORTED|FLOATING_ARITHMETIC_SUPPORTED)' \
+				"$pnglibconf" >/dev/null; then
+				die "[libpng][$mode] read-only fixed-point profile was not applied"
+			fi
+		done
+	fi
 }
 
 IFS=',' read -r -a TARGETS <<< "$TARGETS_CSV"

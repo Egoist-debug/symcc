@@ -400,7 +400,12 @@
       "commit_sha": "51f5bd68b9b806d2c92b4318164d28b49357da31",
       "source_relpath": "experiments/subjects/libpng/v1.6.45",
       "input_format": "png_file",
-      "patches": [],
+      "patches": [
+        {
+          "path": "experiments/benchmarks/patches/libpng/0001-read-only-fuzz-profile.patch",
+          "sha256": "1ac307e4222009ecfead76b0fbaf19e180c1709744fe93df40c19045d52ff6a0"
+        }
+      ],
       "selective_config": {
         "strategy": "open_tail_range",
         "symcc_selective_mode": "all",
@@ -454,7 +459,8 @@
             "build/linux/x86_64/release"
           ]
         }
-      }
+      },
+      "notes": "Read-only fixed-point fuzz profile preserves PNG read support, fixed-point APIs, and pHYs chunk parsing while disabling writer, floating-point arithmetic/API, and inch-conversion convenience APIs unsupported by the QSYM expression backend. All three arms use the same profile."
     },
     "zlib": {
       "category": "counterexample_high_throughput",
