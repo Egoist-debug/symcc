@@ -226,9 +226,36 @@ bash scripts/run_equal_wall_benchmark.sh \
 
 可选 `--arm`：`afl_pp` | `afl_cmplog` | `afl_dst1_mutator`（DNS 目标）| `full_symcc_afl` | `selective_symcc_afl` | `symqemu_afl`（RQ3 第三方容器对照，自动委托至 `scripts/run_third_party_baseline.sh`）。
 
-### 4.6 多核服务器正式 24h × 3 批量实验（RQ2 & RQ3）
+### 4.6 多核服务器批量实验（RQ1 / RQ2 / RQ3，支持可变时长参数）
 
-每个并行槽位（`--parallel-slots K`）占用 **2 个 CPU 核心** 与互不重叠的 UDP 端口段，请确保宿主机空闲核心数 $\ge 2K$：
+推荐使用统一入口 `scripts/run_campaigns.sh`，通过启动参数灵活指定运行时间（支持 `s`/`m`/`h`/`d` 后缀或纯秒数，自动推导合理的采样间隔，并默认开启断点续跑 `--reuse-completed`）。每个并行槽位（`--parallel-slots K`）占用 **2 个 CPU 核心** 与互不重叠的 UDP 端口段，请确保宿主机空闲核心数 $\ge 2K$：
+
+```bash
+# 示例 1：RQ2 每轮 6h、RQ3 每轮 3h，3 槽并行，直接托管至 tmux
+bash scripts/run_campaigns.sh \
+  --rq2-duration 6h \
+  --rq3-duration 3h \
+  --parallel-slots 3 \
+  --tmux
+
+# 示例 2：仅运行 RQ3，每轮 3h、每 10 分钟采样一次（支持 --dry-run 预览排程）
+bash scripts/run_campaigns.sh \
+  --suites rq3 \
+  --duration 3h \
+  --sample-interval 10m \
+  --parallel-slots 3
+
+# 示例 3：完整流水线（RQ1 + RQ2 + RQ3）统一 24h × 3 正式实验（含已就绪第三方容器基线）
+bash scripts/run_campaigns.sh \
+  --suites rq1,rq2,rq3 \
+  --duration 24h \
+  --repeats 3 \
+  --parallel-slots 8 \
+  --include-third-party \
+  --tmux
+```
+
+底层单套件脚本 `scripts/run_server_24h_campaigns.sh` 亦保留可直接调用（以秒为单位传入 `--wall-sec`）：
 
 ```bash
 # RQ2：bind9, unbound × 5 arms × 3 repeats × 24h（例如 32 核服务器可设 --parallel-slots 12）
