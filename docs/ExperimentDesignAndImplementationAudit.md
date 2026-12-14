@@ -84,7 +84,7 @@ Release RQ1 扫描中 250 ms 得到 926 条新增边，墙钟平均 7.8 秒。10
 - AFL worker 和 `afl-showmap` 评分进程固定到每个 slot 分配的 CPU 集合。结果分别记录 worker、时间序列采样、最终评分和总 CPU 秒。
 - `dnslabctl` 保留 Mann–Whitney 输出，并追加按 repeat/seed 匹配的区组差值与双侧 sign-flip 随机化检验。
 - Full/Selective SymCC 新增 legacy/optimized Producer profile，campaign 支持共享 seed 的 2×2 Producer 消融。
-- SymCC pass 传播 `freeze` 与 signed/unsigned min/max 的符号表达式。严格 IR 模式会拒绝仍可能具体化值的未知指令或 intrinsic，构建和冒烟报告携带门禁证据。
+- SymCC pass 传播 `freeze`、signed/unsigned min/max 与 LLVM 三路比较 intrinsic 的符号表达式。严格 IR 模式会拒绝仍可能具体化值的未知指令或 intrinsic，构建和冒烟报告携带门禁证据。
 - libpng 使用锁定的 read-only fixed-point fuzz profile，保留 PNG read API、fixed-point 支持与 pHYs chunk 解析，关闭写入、浮点 arithmetic/API 和 inch-conversion convenience API。该 profile 避免将 QSYM 后端不支持的浮点运算混入解码目标，三个实验臂使用同一配置，并由生成的 `pnglibconf.h` 校验。
 
 代码回归通过后，仍需使用严格模式重建正式基准二进制并重新生成 strict-IR build report 与 smoke pre-gate report。后续正式 RQ2/RQ3 长跑应使用新 campaign 目录，以免和旧指纹数据混合。旧 Release 结果仍适合提出方向性假设，不能用来评估这些新实现的因果效果。

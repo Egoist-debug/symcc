@@ -98,6 +98,7 @@ public:
   void handleIntrinsicCall(llvm::CallBase &I);
   void handleIntegerMinMax(llvm::CallBase &I,
                            llvm::CmpInst::Predicate Predicate);
+  void handleThreeWayComparison(llvm::CallBase &I, bool IsSigned);
   void handleInlineAssembly(llvm::CallInst &I);
   void handleFunctionCall(llvm::CallBase &I, llvm::Instruction *returnPoint);
 
