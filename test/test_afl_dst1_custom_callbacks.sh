@@ -2,11 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 TMP_DIR="$(mktemp -d)"
 HELPER_CPP="$TMP_DIR/afl_dst1_custom_callbacks_helper.cpp"
 HELPER_BIN="$TMP_DIR/afl_dst1_custom_callbacks_helper"
 LOG_FILE="$TMP_DIR/afl_dst1_custom_callbacks.log"
-LIB_PATH="$ROOT_DIR/build/linux/x86_64/release/libafl_dst1_mutator.so"
+LIB_PATH="$(experiment_release_dir "$ROOT_DIR")/libafl_dst1_mutator.so"
 
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -535,9 +536,109 @@ void testPostProcess(const MutatorApi &api) {
   require(unsetenv("DST1_MUTATOR_ONLY") == 0,
           "无法清理 DST1_MUTATOR_ONLY");
 
+  // Configurable DST1_POST_PROCESS_MODE tests: strict (default), wire, passthrough.
+  const auto zeroRespQuery = DNSPacketBuilder::buildQuery("wire.example.test", 1);
+  const auto zeroRespPost = DNSPacketBuilder::buildQuery("wire.example.test", 1);
+  const auto wireOnlyDst1 = dst1::buildTranscript(zeroRespQuery, {}, zeroRespPost);
+  require(!wireOnlyDst1.empty(), "wire-only DST1 构造失败");
+  require(DST1Mutator::validateWire(wireOnlyDst1).ok(),
+          "wire-only DST1 必须通过 validateWire");
+  require(!DST1Mutator::validatePoisonEligible(wireOnlyDst1).ok(),
+          "0-response DST1 不应通过 validatePoisonEligible");
+
+  require(setenv("DST1_POST_PROCESS_MODE", "strict", 1) == 0,
+          "无法设置 DST1_POST_PROCESS_MODE=strict");
+  require(callPostProcessAllowEmpty(api, session.state, wireOnlyDst1).empty(),
+          "strict 模式必须拒绝非 poison_eligible 输入");
+  require(callPostProcessAllowEmpty(api, session.state, invalid).empty(),
+          "strict 模式必须拒绝非 DST1 输入");
+
+  require(setenv("DST1_POST_PROCESS_MODE", "wire", 1) == 0,
+          "无法设置 DST1_POST_PROCESS_MODE=wire");
+  auto wireKept = callPostProcess(api, session.state, wireOnlyDst1);
+  require(DST1Mutator::validateWire(wireKept).ok(),
+          "wire 模式必须保留 wire-valid DST1");
+  require(callPostProcessAllowEmpty(api, session.state, invalid).empty(),
+          "wire 模式必须拒绝非 wire-valid 输入");
+
+  require(setenv("DST1_POST_PROCESS_MODE", "passthrough", 1) == 0,
+          "无法设置 DST1_POST_PROCESS_MODE=passthrough");
+  auto passCanonical = callPostProcess(api, session.state, base);
+  require(passCanonical == *canonical,
+          "passthrough 模式对 poison_eligible 输入仍需规范化");
+  auto passInvalid = callPostProcess(api, session.state, invalid);
+  require(passInvalid == invalid,
+          "passthrough 模式必须原样透传 AFL 原生非 DST1 变异");
+  require(unsetenv("DST1_POST_PROCESS_MODE") == 0,
+          "无法清理 DST1_POST_PROCESS_MODE");
+
   std::cout << "PASS post_process_canonicalization" << std::endl;
   std::cout << "PASS post_process_invalid_rejected" << std::endl;
   std::cout << "PASS post_process_mutator_only_filter" << std::endl;
+  std::cout << "PASS post_process_modes_wire_and_passthrough" << std::endl;
+}
+
+void testRichMutationOperators(const MutatorApi &api) {
+  MutatorSession session(api, 0x998877U);
+  const auto base = buildBaseTranscript();
+  auto baseParsed = DST1Mutator::parse(base);
+  require(baseParsed.has_value(), "base parse 失败");
+  const auto &baseResp = baseParsed->Responses[0];
+
+  bool sawRrGrowth = false;
+  bool sawRdataOrTtlMutation = false;
+  bool sawCompressionPtr = false;
+  bool sawMultiRespGrowth = false;
+
+  for (size_t i = 0; i < 400; ++i) {
+    auto mutated = callFuzz(api, session.state, base, nullptr, 8192);
+    require(DST1Mutator::validatePoisonEligible(mutated).ok(),
+            "新算子生成的候选必须满足 validatePoisonEligible");
+    auto parsed = DST1Mutator::parse(mutated);
+    require(parsed.has_value(), "新算子生成的候选必须可解析");
+
+    if (parsed->Responses.size() > baseParsed->Responses.size()) {
+      sawMultiRespGrowth = true;
+    }
+
+    for (const auto &resp : parsed->Responses) {
+      if (resp.size() < 12) {
+        continue;
+      }
+      const uint16_t an = readBe16(resp, 6);
+      const uint16_t ns = readBe16(resp, 8);
+      const uint16_t ar = readBe16(resp, 10);
+      if (static_cast<size_t>(an) + ns + ar > 1U) {
+        sawRrGrowth = true;
+      }
+      if (an == 1 && ns == 0 && ar == 0 && resp != baseResp &&
+          resp.size() >= 12 && baseResp.size() >= 12 &&
+          readBe16(resp, 2) == readBe16(baseResp, 2)) {
+        sawRdataOrTtlMutation = true;
+      }
+      auto q = parseSingleQuestion(resp);
+      if (q) {
+        size_t cursor = q->endOffset;
+        const size_t totalRRs = static_cast<size_t>(an) + ns + ar;
+        for (size_t r = 0; r < totalRRs && cursor < resp.size(); ++r) {
+          if ((resp[cursor] & 0xC0U) == 0xC0U) {
+            sawCompressionPtr = true;
+          }
+          auto rr = parseRRAt(resp, cursor);
+          if (!rr) {
+            break;
+          }
+          cursor = rr->endOffset;
+        }
+      }
+    }
+  }
+
+  require(sawRrGrowth, "afl_custom_fuzz 未触发 RR 插入/复制增长算子");
+  require(sawRdataOrTtlMutation, "afl_custom_fuzz 未触发 RDATA/TTL/Type 变异算子");
+  require(sawCompressionPtr, "afl_custom_fuzz 未触发压缩指针注入算子");
+  require(sawMultiRespGrowth, "afl_custom_fuzz 未触发多响应增长算子");
+  std::cout << "PASS rich_rr_rdata_compression_multiresponse_operators" << std::endl;
 }
 
 void testTrim(const MutatorApi &api) {
@@ -631,6 +732,7 @@ int main(int argc, char **argv) {
   testFuzzAndCount(api);
   testQueueGet(api, argv[2]);
   testPostProcess(api);
+  testRichMutationOperators(api);
   testTrim(api);
   testMaxSizeNeverTruncates(api);
 
@@ -661,6 +763,8 @@ assert_file_contains "$LOG_FILE" 'PASS queue_get_mutator_only_filter'
 assert_file_contains "$LOG_FILE" 'PASS post_process_canonicalization'
 assert_file_contains "$LOG_FILE" 'PASS post_process_invalid_rejected'
 assert_file_contains "$LOG_FILE" 'PASS post_process_mutator_only_filter'
+assert_file_contains "$LOG_FILE" 'PASS post_process_modes_wire_and_passthrough'
+assert_file_contains "$LOG_FILE" 'PASS rich_rr_rdata_compression_multiresponse_operators'
 assert_file_contains "$LOG_FILE" 'PASS trim_preserves_parseability'
 assert_file_contains "$LOG_FILE" 'PASS trim_makes_forward_progress'
 assert_file_contains "$LOG_FILE" 'PASS max_size_never_truncates'

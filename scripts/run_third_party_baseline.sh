@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 LOCK_FILE="${BASELINES_LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/baselines.lock.json}"
 BENCH_LOCK_FILE="${LOCK_FILE_BENCH:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
 AFL_FUZZ_BIN="${AFL_FUZZ_BIN:-$(command -v afl-fuzz || echo /usr/local/bin/afl-fuzz)}"
@@ -825,7 +826,7 @@ run_symqemu_single_corpus() {
 		seed_dir="$ROOT_DIR/$(jq -er --arg t "$t" '.targets[$t].seed_dir' "$BENCH_LOCK_FILE")"
 		sel_range="$(jq -er --arg t "$t" '.targets[$t].selective_config.symcc_symbolic_ranges' "$BENCH_LOCK_FILE")"
 		prefix_bytes="$(jq -er --arg t "$t" '.targets[$t].selective_config.unselected_prefix_bytes' "$BENCH_LOCK_FILE")"
-		symcc_ld="$ROOT_DIR/build/linux/x86_64/release"
+		symcc_ld="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 		t_dir="$OUTPUT_DIR/$t"
 		mkdir -p "$t_dir"
 		base_edges="$(score_locked_corpus_3run_denoised "$t" "$seed_dir" "$t_dir/baseline_edges.txt" "$PORT_BASE")"

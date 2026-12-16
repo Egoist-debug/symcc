@@ -31,10 +31,13 @@
 #include <isc/util.h>
 
 #include <dns/cache.h>
+#include <dns/db.h>
+#include <dns/dispatch.h>
+#include <dns/masterdump.h>
 #include <dns/message.h>
 #include <dns/name.h>
 #include <dns/rdataset.h>
-#include <dns/dispatch.h>
+#include <dns/types.h>
 #include <dns/view.h>
 
 #include <ns/client.h>
@@ -155,6 +158,9 @@ maybe_dump_cache(void) {
 	for (view = ISC_LIST_HEAD(named_g_server->viewlist); view != NULL;
 	     view = ISC_LIST_NEXT(view, link))
 	{
+		dns_db_t *cachedb = NULL;
+		isc_result_t result;
+
 		if (view->cachedb == NULL) {
 			continue;
 		}
@@ -165,11 +171,43 @@ maybe_dump_cache(void) {
 			dumped_shared_cache = true;
 		}
 
-		dns_cache_dumpstats(view->cache, fp);
+		/*
+		 * 记录级 cache dump（实验 B0，C0 前置修复）。
+		 *
+		 * 改用记录级 dns_master_dumptostream() 导出真实缓存内容，
+		 * 并补一行 "; Cache dump of view '<name>'" 段头，与 rndc
+		 * dumpdb 输出格式一致，使 iterBind9Records 能进入 RRSET 段解析。
+		 */
+		fprintf(fp, ";\n; Cache dump of view '%s'\n;\n", view->name);
+
+		dns_db_attach(view->cachedb, &cachedb);
+		result = dns_master_dumptostream(
+			named_g_mctx, cachedb, NULL, &dns_master_style_cache,
+			dns_masterformat_text, NULL, fp);
+		if (result != ISC_R_SUCCESS) {
+			fprintf(fp, "; cache dump failed: %s\n",
+				isc_result_totext(result));
+			fprintf(stderr,
+				"[resolver-afl-symcc] cache dump failed for "
+				"view '%s': %s\n",
+				view->name, isc_result_totext(result));
+		}
+		dns_db_detach(&cachedb);
 	}
 
 	fclose(fp);
 }
+
+static bool
+flush_cache_per_iter_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_FLUSH_CACHE");
+		cached = (env != NULL && strcmp(env, "0") == 0) ? 0 : 1;
+	}
+	return cached == 1;
+}
+
 static void
 flush_views_cache(void) {
 	dns_view_t *view = NULL;
@@ -182,20 +220,23 @@ flush_views_cache(void) {
 	for (view = ISC_LIST_HEAD(named_g_server->viewlist); view != NULL;
 	     view = ISC_LIST_NEXT(view, link))
 	{
+		bool fixuponly = false;
+
 		if (view->cachedb == NULL) {
 			continue;
 		}
 		if (dns_view_iscacheshared(view)) {
 			if (flushed_shared_cache) {
-				continue;
+				fixuponly = true;
+			} else {
+				flushed_shared_cache = true;
 			}
-			flushed_shared_cache = true;
 		}
 		/*
 		 * 每个 testcase 从冷 cache 开始，避免 persistent 迭代间
-		 * cache 状态累积破坏 AFL 路径稳定性。
+		 * cache/ADB/failcache 状态累积破坏 AFL 路径稳定性。
 		 */
-		(void)dns_view_flushcache(view, false);
+		(void)dns_view_flushcache(view, fixuponly);
 	}
 }
 static pthread_mutex_t g_flush_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -423,7 +464,7 @@ load_persistent_loop_limit(void) {
 	unsigned long value;
 
 	if (env == NULL || *env == '\0') {
-		return 100000U;
+		return 1000U;
 	}
 
 	errno = 0;
@@ -431,7 +472,7 @@ load_persistent_loop_limit(void) {
 	if (errno != 0 || endp == env || *endp != '\0' || value == 0 ||
 	    value > 1000000UL)
 	{
-		return 100000U;
+		return 1000U;
 	}
 
 	return (unsigned int)value;
@@ -1246,7 +1287,9 @@ request_injector_thread(void *arg) {
 				continue;
 			}
 			/* 每次 testcase 从冷 cache 开始，保证路径稳定性。 */
-			flush_views_cache_sync();
+			if (flush_cache_per_iter_enabled()) {
+				flush_views_cache_sync();
+			}
 			result = execute_input_case(orchestrator, afl_request,
 						    (size_t)length, timeout_ms);
 			if (persistent_debug_enabled()) {

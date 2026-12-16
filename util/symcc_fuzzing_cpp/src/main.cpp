@@ -8,9 +8,11 @@
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <ctime>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -462,11 +464,18 @@ struct CLI {
   std::optional<std::string> response_tail_env;
   bool require_poison_eligible = false;
   bool require_dst1_wire = false;
+  std::optional<std::string> escalate_zero_gen_mode;
   bool fast_afl_bitmap = false;
   bool batch_filter_outputs = false;
+  bool stream_filter_outputs = false;
+  bool disable_stream_filter = false;
   bool edge_only_filter = false;
   bool expand_symcc_queue = false;
   int max_expand_depth = 3;
+  double min_expand_yield = 0.03;
+  std::size_t expand_yield_window = 16;
+  pid_t opportunistic_secondary_pid = -1;
+  std::uint64_t idle_resume_ms = 2000;
   bool foreign_sync_only = false;
   std::optional<std::filesystem::path> symcc_dir_override;
 };
@@ -487,17 +496,31 @@ static void usage() {
       << "  --require-poison-eligible\n"
       << "               Reject non-DST1 or poison-ineligible inputs and outputs\n"
       << "  --require-dst1-wire\n"
-      << "               Require valid DST1 wire framing on inputs (do not drop coverage-increasing outputs)\n"
+      << "               Require valid DST1 wire framing (and aligned section pre-check under dst1_response_sections)\n"
+      << "  --escalate-zero-gen-mode <mode>\n"
+      << "               Opt-in bounded single retry with SYMCC_SELECTIVE_MODE=<mode> when a wire-valid DST1 run yields 0 candidates\n"
       << "  --fast-afl-bitmap\n"
       << "               Sync AFL coverage baseline from AFL++ live fuzz_bitmap instead of per-file afl-showmap\n"
       << "  --batch-filter-outputs\n"
-      << "               Deduplicate and batch-filter SymCC outputs via divide-and-conquer afl-showmap -C\n"
+      << "               Deduplicate and batch-filter SymCC outputs (uses persistent afl-showmap -S when available, else -C bisection)\n"
+      << "  --stream-filter-outputs\n"
+      << "               Force-enable persistent afl-showmap -S streaming candidate filter (with automatic fallback if unsupported)\n"
+      << "  --no-stream-filter-outputs\n"
+      << "               Disable automatic persistent afl-showmap -S streaming upgrade under --batch-filter-outputs\n"
       << "  --edge-only-filter\n"
       << "               Ignore hitcount-only fluctuations during output filtering (stage only brand-new edges)\n"
       << "  --expand-symcc-queue\n"
       << "               When AFL queue has no new eligible seeds, expand staged SymCC queue seeds\n"
       << "  --max-expand-depth <N>\n"
       << "               Maximum multi-hop expansion depth from SymCC queue (default: 3)\n"
+      << "  --min-expand-yield <F>\n"
+      << "               Minimum sliding-window staged yield per expansion before throttling (default: 0.03; 0 disables)\n"
+      << "  --expand-yield-window <N>\n"
+      << "               Sliding window size for expansion yield gating (default: 16)\n"
+      << "  --opportunistic-secondary-pid <PID>\n"
+      << "               Companion AFL secondary PID/PGID to resume (SIGCONT) during SymCC idle and pause (SIGSTOP) before SymCC runs\n"
+      << "  --idle-resume-ms <MS>\n"
+      << "               Continuous idle threshold in ms before resuming companion AFL secondary (default: 2000)\n"
       << "  --foreign-sync-only\n"
       << "               Write validated candidates only to the SymCC queue (for AFL++ -F sync); do not write to AFL master/queue\n"
       << "  --symcc-dir <dir>\n"
@@ -544,16 +567,30 @@ static CLI parse_args(int argc, char** argv) {
       o.require_poison_eligible = true;
     } else if (a == "--require-dst1-wire") {
       o.require_dst1_wire = true;
+    } else if (a == "--escalate-zero-gen-mode" && i + 1 < argc) {
+      o.escalate_zero_gen_mode = argv[++i];
     } else if (a == "--fast-afl-bitmap") {
       o.fast_afl_bitmap = true;
     } else if (a == "--batch-filter-outputs") {
       o.batch_filter_outputs = true;
+    } else if (a == "--stream-filter-outputs") {
+      o.stream_filter_outputs = true;
+    } else if (a == "--no-stream-filter-outputs") {
+      o.disable_stream_filter = true;
     } else if (a == "--edge-only-filter") {
       o.edge_only_filter = true;
     } else if (a == "--expand-symcc-queue") {
       o.expand_symcc_queue = true;
     } else if (a == "--max-expand-depth" && i + 1 < argc) {
       o.max_expand_depth = std::max(1, std::stoi(argv[++i]));
+    } else if (a == "--min-expand-yield" && i + 1 < argc) {
+      o.min_expand_yield = std::max(0.0, std::stod(argv[++i]));
+    } else if (a == "--expand-yield-window" && i + 1 < argc) {
+      o.expand_yield_window = static_cast<std::size_t>(std::max(1, std::stoi(argv[++i])));
+    } else if (a == "--opportunistic-secondary-pid" && i + 1 < argc) {
+      o.opportunistic_secondary_pid = static_cast<pid_t>(std::stol(argv[++i]));
+    } else if (a == "--idle-resume-ms" && i + 1 < argc) {
+      o.idle_resume_ms = static_cast<std::uint64_t>(std::max<long long>(0, std::stoll(argv[++i])));
     } else if (a == "--foreign-sync-only") {
       o.foreign_sync_only = true;
     } else if (a == "--symcc-dir" && i + 1 < argc) {
@@ -601,8 +638,17 @@ struct Stats {
   std::uint64_t poison_ineligible_inputs = 0;
   std::uint64_t poison_ineligible_outputs = 0;
   std::uint64_t dst1_wire_ineligible_inputs = 0;
+  std::uint64_t dst1_section_ineligible_inputs = 0;
+  std::uint64_t zero_gen_escalation_attempts = 0;
+  std::uint64_t zero_gen_escalation_staged = 0;
   std::uint64_t symcc_queue_expansions = 0;
+  std::uint64_t expand_suppressed_count = 0;
   std::uint64_t dedup_skipped_outputs = 0;
+  std::uint64_t stream_filter_evaluations = 0;
+  std::uint64_t stream_filter_fallbacks = 0;
+  std::uint64_t opportunistic_afl_active_ms = 0;
+  std::uint64_t opportunistic_resume_count = 0;
+  std::uint64_t opportunistic_pause_count = 0;
 
   void add(const SymCCResult& r) {
     solver_query_count += r.solver_query_count;
@@ -651,8 +697,15 @@ struct Stats {
     out << "poison_ineligible_inputs: " << poison_ineligible_inputs << "\n";
     out << "poison_ineligible_outputs: " << poison_ineligible_outputs << "\n";
     out << "dst1_wire_ineligible_inputs: " << dst1_wire_ineligible_inputs << "\n";
+    out << "dst1_section_ineligible_inputs: " << dst1_section_ineligible_inputs << "\n";
+    out << "zero_gen_escalation_attempts: " << zero_gen_escalation_attempts << "\n";
+    out << "zero_gen_escalation_staged: " << zero_gen_escalation_staged << "\n";
     out << "symcc_queue_expansions: " << symcc_queue_expansions << "\n";
+    out << "expand_suppressed_count: " << expand_suppressed_count << "\n";
     out << "dedup_skipped_outputs: " << dedup_skipped_outputs << "\n";
+    out << "stream_filter_evaluations: " << stream_filter_evaluations << "\n";
+    out << "stream_filter_fallbacks: " << stream_filter_fallbacks << "\n";
+    out << "opportunistic_afl_active_ms: " << opportunistic_afl_active_ms << "\n";
     out << "solver_query_count: " << solver_query_count << "\n";
     out << "--------------------------------------------------------------------------------\n";
   }
@@ -686,7 +739,17 @@ struct Stats {
         << "  \"solver_timeout_count\": null,\n"
         << "  \"generated_candidates\": " << generated_candidates << ",\n"
         << "  \"staged_candidates\": " << staged_candidates << ",\n"
-        << "  \"symcc_queue_expansions\": " << symcc_queue_expansions << "\n"
+        << "  \"dst1_wire_ineligible_inputs\": " << dst1_wire_ineligible_inputs << ",\n"
+        << "  \"dst1_section_ineligible_inputs\": " << dst1_section_ineligible_inputs << ",\n"
+        << "  \"zero_gen_escalation_attempts\": " << zero_gen_escalation_attempts << ",\n"
+        << "  \"zero_gen_escalation_staged\": " << zero_gen_escalation_staged << ",\n"
+        << "  \"symcc_queue_expansions\": " << symcc_queue_expansions << ",\n"
+        << "  \"expand_suppressed_count\": " << expand_suppressed_count << ",\n"
+        << "  \"stream_filter_evaluations\": " << stream_filter_evaluations << ",\n"
+        << "  \"stream_filter_fallbacks\": " << stream_filter_fallbacks << ",\n"
+        << "  \"opportunistic_afl_active_ms\": " << opportunistic_afl_active_ms << ",\n"
+        << "  \"opportunistic_resume_count\": " << opportunistic_resume_count << ",\n"
+        << "  \"opportunistic_pause_count\": " << opportunistic_pause_count << "\n"
         << "}\n";
     out.flush();
     if (!out) throw std::runtime_error("Failed to write helper metrics file: " + temporary);
@@ -723,6 +786,90 @@ struct State {
   std::uint64_t afl_bitmap_sequence = 0;
   std::unordered_set<std::uint64_t> seen_output_hashes;
   std::unordered_map<std::string, int> symcc_queue_depth;
+  std::deque<std::uint64_t> expand_recent_staged;
+  bool expand_throttled = false;
+};
+
+class OpportunisticSecondaryController {
+ public:
+  explicit OpportunisticSecondaryController(pid_t pid) : target_pid_(pid) {}
+  ~OpportunisticSecondaryController() {
+    // Ensure a paused companion is not left wedged if helper exits unexpectedly.
+    if (enabled() && paused_) {
+      send_signal(SIGCONT);
+      paused_ = false;
+    }
+  }
+
+  bool enabled() const { return target_pid_ > 0; }
+  bool is_running() const { return enabled() && running_; }
+  std::uint64_t total_active_ms() const { return total_active_ms_; }
+  std::uint64_t resume_count() const { return resume_count_; }
+  std::uint64_t pause_count() const { return pause_count_; }
+
+  void pause_initial() {
+    if (!enabled()) return;
+    if (send_signal(SIGSTOP)) {
+      running_ = false;
+      paused_ = true;
+    }
+  }
+
+  bool resume(std::uint64_t now) {
+    if (!enabled() || running_) return false;
+    if (!send_signal(SIGCONT)) return false;
+    running_ = true;
+    paused_ = false;
+    active_since_ms_ = now;
+    resume_count_ += 1;
+    return true;
+  }
+
+  bool pause(std::uint64_t now) {
+    if (!enabled() || !running_) return false;
+    if (now >= active_since_ms_) {
+      total_active_ms_ += (now - active_since_ms_);
+    }
+    running_ = false;
+    if (send_signal(SIGSTOP)) {
+      paused_ = true;
+      pause_count_ += 1;
+      return true;
+    }
+    return false;
+  }
+
+  void finalize_for_shutdown(std::uint64_t now) {
+    if (!enabled()) return;
+    if (running_) {
+      if (now >= active_since_ms_) {
+        total_active_ms_ += (now - active_since_ms_);
+      }
+      running_ = false;
+    }
+    if (paused_) {
+      send_signal(SIGCONT);
+      paused_ = false;
+    }
+  }
+
+ private:
+  bool send_signal(int sig) const {
+    if (target_pid_ <= 0) return false;
+    if (::kill(-target_pid_, sig) == 0) return true;
+    if (errno == ESRCH || errno == EPERM) {
+      return ::kill(target_pid_, sig) == 0;
+    }
+    return false;
+  }
+
+  pid_t target_pid_ = -1;
+  bool running_ = false;
+  bool paused_ = false;
+  std::uint64_t active_since_ms_ = 0;
+  std::uint64_t total_active_ms_ = 0;
+  std::uint64_t resume_count_ = 0;
+  std::uint64_t pause_count_ = 0;
 };
 
 static State init_state(const std::filesystem::path& symcc_dir) {
@@ -744,7 +891,9 @@ static State init_state(const std::filesystem::path& symcc_dir) {
       0,
       0,
       {},
-      {}};
+      {},
+      {},
+      false};
   if (!s.stats_file) throw std::runtime_error("Failed to open stats file");
   return s;
 }
@@ -1160,6 +1309,83 @@ static bool validate_dst1_wire_file(const std::filesystem::path& testcase,
   return true;
 }
 
+enum class Dst1SectionEligibility {
+  Eligible,
+  WireInvalid,
+  MalformedQuestion,
+  EmptySections,
+};
+
+static bool skip_dns_name_exact(const std::vector<std::uint8_t>& pkt, std::size_t& pos) {
+  std::size_t steps = 0;
+  while (pos < pkt.size() && steps < pkt.size()) {
+    const std::uint8_t label = pkt[pos];
+    if (label == 0U) {
+      pos += 1U;
+      return true;
+    }
+    const std::uint8_t tag = label & 0xC0U;
+    if (tag == 0xC0U) {
+      if (pos + 2U > pkt.size()) return false;
+      pos += 2U;
+      return true;
+    }
+    if (tag != 0U) return false;
+    const std::size_t label_len = static_cast<std::size_t>(label);
+    if (label_len > 63U || pos + 1U + label_len > pkt.size()) return false;
+    pos += 1U + label_len;
+    ++steps;
+  }
+  return false;
+}
+
+static Dst1SectionEligibility check_dst1_response_sections_eligible(
+    const std::filesystem::path& testcase,
+    std::string* reason_out = nullptr) {
+  std::ifstream in(testcase, std::ios::binary);
+  if (!in) {
+    if (reason_out) *reason_out = "unreadable";
+    return Dst1SectionEligibility::WireInvalid;
+  }
+  const std::vector<std::uint8_t> bytes{
+      std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  const auto wire = geninput::DST1Mutator::validateWire(bytes);
+  if (!wire.ok()) {
+    if (reason_out) *reason_out = geninput::DST1Mutator::validationErrorName(wire.Error);
+    return Dst1SectionEligibility::WireInvalid;
+  }
+  const auto parsed = geninput::DST1Mutator::parse(bytes);
+  if (!parsed.has_value() || parsed->Responses.empty()) {
+    if (reason_out) *reason_out = "missing_response";
+    return Dst1SectionEligibility::WireInvalid;
+  }
+  bool any_post_question_bytes = false;
+  for (const auto& resp : parsed->Responses) {
+    if (resp.size() < 12U) {
+      if (reason_out) *reason_out = "response_shorter_than_dns_header";
+      return Dst1SectionEligibility::WireInvalid;
+    }
+    const std::uint16_t qdcount =
+        static_cast<std::uint16_t>((static_cast<std::uint16_t>(resp[4]) << 8U) | resp[5]);
+    std::size_t pos = 12U;
+    for (std::uint16_t q = 0; q < qdcount; ++q) {
+      if (!skip_dns_name_exact(resp, pos) || pos + 4U > resp.size()) {
+        if (reason_out) *reason_out = "malformed_dns_question";
+        return Dst1SectionEligibility::MalformedQuestion;
+      }
+      pos += 4U;
+    }
+    if (pos < resp.size()) {
+      any_post_question_bytes = true;
+    }
+  }
+  if (!any_post_question_bytes) {
+    if (reason_out) *reason_out = "empty_post_question_sections";
+    return Dst1SectionEligibility::EmptySections;
+  }
+  return Dst1SectionEligibility::Eligible;
+}
+
 static std::optional<std::uint64_t> hash_file_fnv1a(const std::filesystem::path& p) {
   std::ifstream in(p, std::ios::binary);
   if (!in) return std::nullopt;
@@ -1504,7 +1730,131 @@ static void filter_batch_outputs(
   }
 }
 
-static void test_input(const SymCCInput& input,
+static void filter_stream_outputs(
+    const std::vector<std::filesystem::path>& cases,
+    const std::filesystem::path& parent,
+    const std::filesystem::path& tmp_dir,
+    const std::optional<std::filesystem::path>& response_tail_sample,
+    const AflConfig& afl,
+    State& state,
+    const Logger& log,
+    bool require_poison_eligible,
+    bool foreign_sync_only,
+    int parent_depth,
+    bool edge_only_filter,
+    bool allow_batch_fallback,
+    std::unique_ptr<AflShowmapStream>& showmap_stream,
+    std::uint64_t& num_new_coverage,
+    std::uint64_t& num_interesting) {
+  for (std::size_t idx = 0; idx < cases.size(); ++idx) {
+    const auto& testcase = cases[idx];
+    if (require_poison_eligible) {
+      const auto validation = validate_poison_eligible_file(testcase);
+      if (!validation.ok()) {
+        state.stats.poison_ineligible_outputs += 1;
+        log.warn("Rejected poison-ineligible SymCC output " + testcase.string() +
+                 ": " + geninput::DST1Mutator::validationErrorName(validation.Error));
+        continue;
+      }
+    }
+
+    if (!showmap_stream) {
+      // Stream already disabled by a previous fallback; filter remainder via batch/single.
+      if (allow_batch_fallback && !response_tail_sample.has_value() && !require_poison_eligible) {
+        std::uint64_t batch_seq = 0;
+        filter_batch_outputs(cases, idx, cases.size(), parent, tmp_dir, response_tail_sample,
+                             afl, state, log, require_poison_eligible, foreign_sync_only,
+                             parent_depth, edge_only_filter, batch_seq, num_new_coverage,
+                             num_interesting);
+        return;
+      }
+      for (std::size_t j = idx; j < cases.size(); ++j) {
+        bool copied_to_afl = false;
+        const auto tr = process_new_testcase(cases[j], parent, tmp_dir, response_tail_sample,
+                                             afl, state, log, require_poison_eligible,
+                                             foreign_sync_only, copied_to_afl, parent_depth,
+                                             edge_only_filter);
+        if (tr == TestcaseResult::New) num_new_coverage += 1;
+        if (copied_to_afl) num_interesting += 1;
+      }
+      return;
+    }
+
+    auto sr = showmap_stream->evaluate_file(testcase);
+    if (!sr.stream_healthy) {
+      // Restart persistent streaming proxy once before falling back.
+      std::string err;
+      if (showmap_stream->start(&err)) {
+        sr = showmap_stream->evaluate_file(testcase);
+      }
+    }
+    if (!sr.stream_healthy) {
+      log.warn("Persistent afl-showmap -S stream failed; falling back to batch/single-file filtering");
+      showmap_stream->stop();
+      showmap_stream.reset();
+      state.stats.stream_filter_fallbacks += 1;
+      --idx;  // reprocess current candidate via fallback path above
+      continue;
+    }
+
+    state.stats.stream_filter_evaluations += 1;
+    if (sr.kind == AflShowmapResult::Kind::Success) {
+      if (state.current_bitmap.has_new_sparse(sr.edges, edge_only_filter)) {
+        std::filesystem::path symcc_dst;
+        try {
+          symcc_dst = copy_testcase(testcase, state.queue, parent);
+          state.symcc_queue_depth[canonicalize_testcase_path(symcc_dst)] = parent_depth + 1;
+        } catch (const std::exception& e) {
+          log.warn("Failed to copy to SymCC queue: " + std::string(e.what()));
+          continue;
+        }
+        if (!foreign_sync_only) {
+          const auto src_id = extract_parent_id(parent);
+          std::string copy_err;
+          if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+            log.warn("Failed to copy to AFL queue: " + copy_err);
+            std::error_code remove_ec;
+            std::filesystem::remove(symcc_dst, remove_ec);
+            if (state.queue.next_id > 0) state.queue.next_id -= 1;
+            continue;
+          }
+        }
+        state.current_bitmap.merge_sparse(sr.edges, edge_only_filter, afl.map_size);
+        num_new_coverage += 1;
+        num_interesting += 1;
+      }
+    } else if (sr.kind == AflShowmapResult::Kind::Hang) {
+      log.info("Ignoring new test case " + testcase.string() +
+               " because streaming afl-showmap timed out on it");
+    } else {
+      log.info("Test case " + testcase.string() + " crashes streaming afl-showmap; archiving");
+      try {
+        copy_testcase(testcase, state.crashes, parent);
+      } catch (const std::exception& e) {
+        log.warn("Failed to archive crash: " + std::string(e.what()));
+      }
+      if (foreign_sync_only) {
+        try {
+          const auto symcc_dst = copy_testcase(testcase, state.queue, parent);
+          state.symcc_queue_depth[canonicalize_testcase_path(symcc_dst)] = parent_depth + 1;
+          num_interesting += 1;
+        } catch (const std::exception& e) {
+          log.warn("Failed to stage crash in SymCC foreign-sync queue: " + std::string(e.what()));
+        }
+      } else {
+        const auto src_id = extract_parent_id(parent);
+        std::string copy_err;
+        if (!afl.copy_to_afl_queue(testcase, src_id, &copy_err)) {
+          log.warn("Failed to copy crash to AFL queue: " + copy_err);
+        } else {
+          num_interesting += 1;
+        }
+      }
+    }
+  }
+}
+
+static std::uint64_t test_input(const SymCCInput& input,
                        const SymCC& symcc,
                        const AflConfig& afl,
                        State& state,
@@ -1517,7 +1867,11 @@ static void test_input(const SymCCInput& input,
                        bool fast_afl_bitmap = false,
                        bool batch_filter_outputs = false,
                        int parent_depth = 0,
-                       bool edge_only_filter = false) {
+                       bool edge_only_filter = false,
+                       std::unique_ptr<AflShowmapStream>* showmap_stream = nullptr,
+                       const std::optional<std::string>& escalate_zero_gen_mode = std::nullopt,
+                       const std::map<std::string, std::string>& initial_env_overrides = {},
+                       bool count_initial_as_escalation = false) {
   log.info("Running SymCC on request sample " + input.request_sample.string());
   if (input.response_tail_sample.has_value()) {
     log.info("Using response-tail sample " + input.response_tail_sample->string());
@@ -1535,7 +1889,7 @@ static void test_input(const SymCCInput& input,
 
   SymCCResult res;
   try {
-    res = symcc.run(input, output_dir);
+    res = symcc.run(input, output_dir, initial_env_overrides);
   } catch (const std::exception& e) {
     log.error("SymCC execution failed: " + std::string(e.what()));
     record_processed_testcase(state, input.request_sample, consumed_semantic_tier,
@@ -1543,7 +1897,7 @@ static void test_input(const SymCCInput& input,
     // 清理临时目录
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    return;
+    return 0;
   }
   if (gStopRequested && res.killed) {
     res.killed = false;
@@ -1551,10 +1905,61 @@ static void test_input(const SymCCInput& input,
     res.solver_time_us.reset();
   }
 
+  bool escalated_this_input = count_initial_as_escalation;
+  if (count_initial_as_escalation) {
+    state.stats.zero_gen_escalation_attempts += 1;
+  }
+
+  // Bounded single escalation retry when primary selective run produced zero candidates.
+  if (!escalated_this_input && escalate_zero_gen_mode.has_value() &&
+      !escalate_zero_gen_mode->empty() && res.test_cases.empty() &&
+      !res.killed && !res.interrupted && !gStopRequested) {
+    const char* cur_mode = std::getenv("SYMCC_SELECTIVE_MODE");
+    const std::string cur_mode_str = cur_mode ? std::string(cur_mode) : std::string();
+    if (cur_mode_str != *escalate_zero_gen_mode) {
+      log.info("Zero candidates under '" + cur_mode_str + "'; bounded single retry with SYMCC_SELECTIVE_MODE=" +
+               *escalate_zero_gen_mode + " on " + input.request_sample.string());
+      state.stats.add(res);
+      state.stats.zero_gen_escalation_attempts += 1;
+      escalated_this_input = true;
+      const auto retry_dir = tmp_dir / "output_escalated";
+      try {
+        res = symcc.run(input, retry_dir, {{"SYMCC_SELECTIVE_MODE", *escalate_zero_gen_mode}});
+        if (gStopRequested && res.killed) {
+          res.killed = false;
+          res.interrupted = true;
+          res.solver_time_us.reset();
+        }
+      } catch (const std::exception& e) {
+        log.warn("Escalated SymCC retry failed: " + std::string(e.what()));
+        res = SymCCResult{};
+      }
+    }
+  }
+
   // SymCC 运行期间 AFL 仍可能扩展 queue，判定回流前先更新基线。
   sync_afl_queue_coverage(afl, tmp_dir, input.response_tail_sample, state, log, fast_afl_bitmap);
 
-  if (batch_filter_outputs && !input.response_tail_sample.has_value() && !require_poison_eligible) {
+  if (showmap_stream != nullptr && *showmap_stream != nullptr &&
+      !input.response_tail_sample.has_value()) {
+    std::vector<std::filesystem::path> unique_cases;
+    unique_cases.reserve(res.test_cases.size());
+    for (const auto& new_test : res.test_cases) {
+      num_total += 1;
+      if (const auto h = hash_file_fnv1a(new_test); h.has_value()) {
+        if (!state.seen_output_hashes.insert(*h).second) {
+          state.stats.dedup_skipped_outputs += 1;
+          continue;
+        }
+      }
+      unique_cases.push_back(new_test);
+    }
+    filter_stream_outputs(unique_cases, input.request_sample, tmp_dir,
+                          input.response_tail_sample, afl, state, log,
+                          require_poison_eligible, foreign_sync_only, parent_depth,
+                          edge_only_filter, batch_filter_outputs, *showmap_stream,
+                          num_new_coverage, num_interesting);
+  } else if (batch_filter_outputs && !input.response_tail_sample.has_value() && !require_poison_eligible) {
     std::vector<std::filesystem::path> unique_cases;
     unique_cases.reserve(res.test_cases.size());
     for (const auto& new_test : res.test_cases) {
@@ -1609,6 +2014,9 @@ static void test_input(const SymCCInput& input,
   state.stats.add(res);
   state.stats.generated_candidates += num_total;
   state.stats.staged_candidates += num_interesting;
+  if (escalated_this_input) {
+    state.stats.zero_gen_escalation_staged += num_interesting;
+  }
   if (request_is_high_value) {
     state.stats.high_value_new_coverage += num_new_coverage;
     state.stats.high_value_new_interesting += num_interesting;
@@ -1617,12 +2025,14 @@ static void test_input(const SymCCInput& input,
   // 清理临时目录
   std::error_code ec;
   std::filesystem::remove_all(tmp_dir, ec);
+  return num_interesting;
 }
 
 int main(int argc, char** argv) {
   try {
     std::signal(SIGINT, request_stop);
     std::signal(SIGTERM, request_stop);
+    std::signal(SIGPIPE, SIG_IGN);
     auto options = parse_args(argc, argv);
     Logger log{options.verbose};
 
@@ -1730,6 +2140,32 @@ int main(int argc, char** argv) {
       sync_afl_queue_coverage(afl, symcc_dir, std::nullopt, state, log, options.fast_afl_bitmap);
     }
 
+    std::unique_ptr<AflShowmapStream> showmap_stream;
+    const bool want_stream_filter =
+        !options.disable_stream_filter &&
+        (options.stream_filter_outputs || options.batch_filter_outputs) &&
+        !options.response_tail_dir.has_value();
+    if (want_stream_filter) {
+      if (AflShowmapStream::probe_support(afl)) {
+        auto candidate_stream =
+            std::make_unique<AflShowmapStream>(afl, options.edge_only_filter, 5000);
+        std::string stream_err;
+        if (candidate_stream->start(&stream_err)) {
+          showmap_stream = std::move(candidate_stream);
+          log.info("Persistent streaming afl-showmap -S candidate filter enabled");
+        } else {
+          state.stats.stream_filter_fallbacks += 1;
+          log.warn("Failed to start persistent afl-showmap -S (" + stream_err +
+                   "); falling back to batch/single-file filtering");
+        }
+      } else {
+        if (options.stream_filter_outputs) {
+          state.stats.stream_filter_fallbacks += 1;
+        }
+        log.info("afl-showmap -S streaming mode unavailable or incompatible; using batch/single-file filtering");
+      }
+    }
+
     SemanticFrontierManager frontier;
 
     if (const char* manifest_env = std::getenv("SYMCC_HIGH_VALUE_MANIFEST")) {
@@ -1754,6 +2190,15 @@ int main(int argc, char** argv) {
              std::to_string(frontier.retry_limit));
     maybe_reload_frontier_manifest(frontier, log);
 
+    OpportunisticSecondaryController opp_secondary(options.opportunistic_secondary_pid);
+    if (opp_secondary.enabled()) {
+      opp_secondary.pause_initial();
+      log.info("Opportunistic Worker-2 core sharing enabled for companion PID=" +
+               std::to_string(options.opportunistic_secondary_pid) +
+               " (idle_resume_ms=" + std::to_string(options.idle_resume_ms) + ")");
+    }
+    std::uint64_t idle_since_ms = 0;
+
     while (!gStopRequested) {
       maybe_reload_frontier_manifest(frontier, log);
 
@@ -1770,22 +2215,54 @@ int main(int argc, char** argv) {
       state.stats.high_value_candidates += high_value_candidates;
       int current_input_depth = 0;
       bool from_symcc_expansion = false;
+      if (next.has_value() && state.expand_throttled) {
+        // Fresh AFL queue arrival resets expansion throttle so new frontiers can be expanded.
+        state.expand_throttled = false;
+        state.expand_recent_staged.clear();
+      }
       if (!next.has_value() && options.expand_symcc_queue) {
-        next = best_expandable_symcc_testcase(state.queue.path, effective_seen,
-                                              state.symcc_queue_depth,
-                                              options.max_expand_depth,
-                                              &current_input_depth);
-        if (next.has_value()) {
-          from_symcc_expansion = true;
-          state.stats.symcc_queue_expansions += 1;
-          log.info("Expanding staged SymCC queue seed (depth=" +
-                   std::to_string(current_input_depth) + "): " + next->string());
+        auto exp_cand = best_expandable_symcc_testcase(state.queue.path, effective_seen,
+                                                       state.symcc_queue_depth,
+                                                       options.max_expand_depth,
+                                                       &current_input_depth);
+        if (exp_cand.has_value()) {
+          if (state.expand_throttled) {
+            state.stats.expand_suppressed_count += 1;
+          } else {
+            next = std::move(exp_cand);
+            from_symcc_expansion = true;
+            state.stats.symcc_queue_expansions += 1;
+            log.info("Expanding staged SymCC queue seed (depth=" +
+                     std::to_string(current_input_depth) + "): " + next->string());
+          }
         }
       }
       if (!next.has_value()) {
-        // log.debug("Waiting for new test cases...");
-        std::this_thread::sleep_for(std::chrono::seconds(5));
+        const auto idle_now = now_ms();
+        if (idle_since_ms == 0) {
+          idle_since_ms = idle_now;
+        }
+        if (opp_secondary.enabled() && !opp_secondary.is_running() &&
+            (idle_now - idle_since_ms) >= options.idle_resume_ms) {
+          if (opp_secondary.resume(idle_now)) {
+            log.info("SymCC idle >= " + std::to_string(options.idle_resume_ms) +
+                     "ms: resumed companion AFL worker PID=" +
+                     std::to_string(options.opportunistic_secondary_pid));
+          }
+        }
+        // Poll frequently when opportunistic sharing is enabled so new AFL seeds preempt promptly.
+        const int sleep_ticks = opp_secondary.enabled() ? 5 : 50;
+        for (int s = 0; s < sleep_ticks && !gStopRequested; ++s) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
       } else {
+        idle_since_ms = 0;
+        if (opp_secondary.is_running()) {
+          if (opp_secondary.pause(now_ms())) {
+            log.info("New SymCC work ready: paused companion AFL worker PID=" +
+                     std::to_string(options.opportunistic_secondary_pid));
+          }
+        }
         if (picked_high_value) {
           state.stats.high_value_processed += 1;
           log.info("Picked high-value request sample from " +
@@ -1793,6 +2270,8 @@ int main(int argc, char** argv) {
                    std::to_string(picked_semantic_tier) + "): " + next->string());
         }
         const auto canonical_path_key = canonicalize_testcase_path(*next);
+        std::map<std::string, std::string> initial_env_overrides;
+        bool count_initial_as_escalation = false;
         if (options.require_poison_eligible) {
           const auto validation = validate_poison_eligible_file(*next);
           if (!validation.ok()) {
@@ -1808,6 +2287,32 @@ int main(int argc, char** argv) {
             state.stats.dst1_wire_ineligible_inputs += 1;
             record_processed_testcase(state, *next, picked_semantic_tier, false);
             continue;
+          }
+          // Align pre-check with SelectiveInput under dst1_response_sections when runtime fallback is unset.
+          const char* sel_mode_env = std::getenv("SYMCC_SELECTIVE_MODE");
+          const char* fb_mode_env = std::getenv("SYMCC_SELECTIVE_FALLBACK_MODE");
+          const bool sections_mode =
+              (sel_mode_env != nullptr && std::string(sel_mode_env) == "dst1_response_sections");
+          const bool runtime_fb_enabled = (fb_mode_env != nullptr && *fb_mode_env != '\0');
+          if (sections_mode && !runtime_fb_enabled) {
+            std::string sec_reason;
+            const auto elig = check_dst1_response_sections_eligible(*next, &sec_reason);
+            if (elig == Dst1SectionEligibility::MalformedQuestion ||
+                elig == Dst1SectionEligibility::EmptySections) {
+              state.stats.dst1_section_ineligible_inputs += 1;
+              if (options.escalate_zero_gen_mode.has_value() &&
+                  !options.escalate_zero_gen_mode->empty()) {
+                log.info("Aligned DST1 pre-check (" + sec_reason + ") escalating directly to " +
+                         *options.escalate_zero_gen_mode + " on " + next->string());
+                initial_env_overrides["SYMCC_SELECTIVE_MODE"] = *options.escalate_zero_gen_mode;
+                count_initial_as_escalation = true;
+              } else {
+                log.info("Aligned DST1 pre-check skipped guaranteed fail-closed input (" +
+                         sec_reason + "): " + next->string());
+                record_processed_testcase(state, *next, picked_semantic_tier, false);
+                continue;
+              }
+            }
           }
         }
         bool consumed_retry_budget = false;
@@ -1834,15 +2339,40 @@ int main(int argc, char** argv) {
         if (symcc_input.response_tail_sample.has_value()) {
           state.response_tail_pick_count += 1;
         }
-        test_input(symcc_input, symcc, afl, state, log, picked_high_value,
-                   picked_semantic_tier, consumed_retry_budget,
-                   options.require_poison_eligible, options.foreign_sync_only,
-                   options.fast_afl_bitmap, options.batch_filter_outputs,
-                   current_input_depth, options.edge_only_filter);
+        const auto staged_in_run = test_input(
+            symcc_input, symcc, afl, state, log, picked_high_value,
+            picked_semantic_tier, consumed_retry_budget,
+            options.require_poison_eligible, options.foreign_sync_only,
+            options.fast_afl_bitmap, options.batch_filter_outputs,
+            current_input_depth, options.edge_only_filter,
+            &showmap_stream, options.escalate_zero_gen_mode,
+            initial_env_overrides, count_initial_as_escalation);
+        if (from_symcc_expansion && options.min_expand_yield > 0.0) {
+          state.expand_recent_staged.push_back(staged_in_run);
+          while (state.expand_recent_staged.size() > options.expand_yield_window) {
+            state.expand_recent_staged.pop_front();
+          }
+          const std::size_t warmup = std::min<std::size_t>(options.expand_yield_window, 8);
+          if (state.expand_recent_staged.size() >= warmup) {
+            std::uint64_t sum_staged = 0;
+            for (const auto v : state.expand_recent_staged) sum_staged += v;
+            const double yield = static_cast<double>(sum_staged) /
+                                 static_cast<double>(state.expand_recent_staged.size());
+            if (yield < options.min_expand_yield) {
+              state.expand_throttled = true;
+              log.info("Throttling --expand-symcc-queue: sliding-window staged yield " +
+                       std::to_string(yield) + " < " + std::to_string(options.min_expand_yield) +
+                       " over " + std::to_string(state.expand_recent_staged.size()) + " expansions");
+            }
+          }
+        }
       }
 
       const auto now = now_ms();
       if ((now - state.last_stats_ms) > kStatsIntervalSec * 1000ULL) {
+        state.stats.opportunistic_afl_active_ms = opp_secondary.total_active_ms();
+        state.stats.opportunistic_resume_count = opp_secondary.resume_count();
+        state.stats.opportunistic_pause_count = opp_secondary.pause_count();
         state.stats.log(state.stats_file);
         state.stats_file.flush();
         state.stats.write_json(machine_metrics_path, "running");
@@ -1857,6 +2387,10 @@ int main(int argc, char** argv) {
                   " processed=" + std::to_string(state.processed_files.size()));
       }
     }
+    opp_secondary.finalize_for_shutdown(now_ms());
+    state.stats.opportunistic_afl_active_ms = opp_secondary.total_active_ms();
+    state.stats.opportunistic_resume_count = opp_secondary.resume_count();
+    state.stats.opportunistic_pause_count = opp_secondary.pause_count();
     state.stats.log(state.stats_file);
     state.stats_file.flush();
     state.stats.write_json(machine_metrics_path, "stopped");

@@ -967,6 +967,15 @@ applyResponseMutation(const std::vector<uint8_t> &Packet,
   }
   writeBe16(Layout->Header, 2, Flags);
 
+  if (Mutation.AnswerRRs.has_value()) {
+    for (const auto &RR : Mutation.AnswerRRs.value()) {
+      if (!isRRBlobWellFormed(RR)) {
+        return std::nullopt;
+      }
+    }
+    Layout->AnswerRRs = Mutation.AnswerRRs.value();
+  }
+
   if (Mutation.AuthorityRRs.has_value()) {
     for (const auto &RR : Mutation.AuthorityRRs.value()) {
       if (!isRRBlobWellFormed(RR)) {
@@ -1015,6 +1024,10 @@ applyResponseMutation(const std::vector<uint8_t> &Packet,
     return std::nullopt;
   }
 
+  if (Mutation.ANCOUNT.has_value() && Mutation.AnswerRRs.has_value() &&
+      Mutation.ANCOUNT.value() != Layout->AnswerRRs.size()) {
+    return std::nullopt;
+  }
   if (Mutation.NSCOUNT.has_value() && Mutation.AuthorityRRs.has_value() &&
       Mutation.NSCOUNT.value() != Layout->AuthorityRRs.size()) {
     return std::nullopt;

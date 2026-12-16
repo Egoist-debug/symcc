@@ -1,6 +1,27 @@
-diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_mutator_server.h bind9_new/bin/named/include/named/resolver_afl_symcc_mutator_server.h
---- a/bin/named/include/named/resolver_afl_symcc_mutator_server.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/bin/named/include/named/resolver_afl_symcc_mutator_server.h	2026-12-09 11:47:16.710577443 +0800
+diff -ruN a/bin/named/Makefile.am b/bin/named/Makefile.am
+--- a/bin/named/Makefile.am	2026-03-31 09:31:08.000000000 -0700
++++ b/bin/named/Makefile.am	2026-12-15 23:53:55.950920596 -0700
+@@ -61,6 +61,8 @@
+ 	logconf.c			\
+ 	main.c				\
+ 	os.c				\
++	resolver_afl_symcc_orchestrator.c \
++	resolver_afl_symcc_mutator_server.c \
+ 	server.c			\
+ 	statschannel.c			\
+ 	tkeyconf.c			\
+@@ -78,6 +80,8 @@
+ 	include/named/logconf.h		\
+ 	include/named/main.h		\
+ 	include/named/os.h		\
++	include/named/resolver_afl_symcc_orchestrator.h \
++	include/named/resolver_afl_symcc_mutator_server.h \
+ 	include/named/server.h		\
+ 	include/named/smf_globals.h	\
+ 	include/named/statschannel.h	\
+diff -ruN a/bin/named/include/named/resolver_afl_symcc_mutator_server.h b/bin/named/include/named/resolver_afl_symcc_mutator_server.h
+--- a/bin/named/include/named/resolver_afl_symcc_mutator_server.h	1969-12-31 17:00:00.000000000 -0700
++++ b/bin/named/include/named/resolver_afl_symcc_mutator_server.h	2026-12-15 23:53:55.950408195 -0700
 @@ -0,0 +1,53 @@
 +#pragma once
 +
@@ -55,9 +76,9 @@ diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_mutator_server.h
 +void
 +named_resolver_afl_symcc_mutator_server_clear_responses(void);
 +
-diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_orchestrator.h bind9_new/bin/named/include/named/resolver_afl_symcc_orchestrator.h
---- a/bin/named/include/named/resolver_afl_symcc_orchestrator.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/bin/named/include/named/resolver_afl_symcc_orchestrator.h	2026-12-09 11:47:16.677302903 +0800
+diff -ruN a/bin/named/include/named/resolver_afl_symcc_orchestrator.h b/bin/named/include/named/resolver_afl_symcc_orchestrator.h
+--- a/bin/named/include/named/resolver_afl_symcc_orchestrator.h	1969-12-31 17:00:00.000000000 -0700
++++ b/bin/named/include/named/resolver_afl_symcc_orchestrator.h	2026-12-15 23:53:55.950466835 -0700
 @@ -0,0 +1,14 @@
 +#pragma once
 +
@@ -73,9 +94,9 @@ diff -ruN bind9_orig/bin/named/include/named/resolver_afl_symcc_orchestrator.h b
 +
 +void
 +named_resolver_afl_symcc_orchestrator_stop(void);
-diff -ruN bind9_orig/bin/named/main.c bind9_new/bin/named/main.c
---- a/bin/named/main.c	2026-04-01 00:31:08.000000000 +0800
-+++ b/bin/named/main.c	2026-12-09 11:47:16.516552516 +0800
+diff -ruN a/bin/named/main.c b/bin/named/main.c
+--- a/bin/named/main.c	2026-03-31 09:31:08.000000000 -0700
++++ b/bin/named/main.c	2026-12-15 23:53:55.950635995 -0700
 @@ -19,6 +19,8 @@
  #include <stdbool.h>
  #include <stdlib.h>
@@ -659,30 +680,9 @@ diff -ruN bind9_orig/bin/named/main.c bind9_new/bin/named/main.c
  
  #ifdef HAVE_GPERFTOOLS_PROFILER
  	ProfilerStop();
-diff -ruN bind9_orig/bin/named/Makefile.am bind9_new/bin/named/Makefile.am
---- a/bin/named/Makefile.am	2026-04-01 00:31:08.000000000 +0800
-+++ b/bin/named/Makefile.am	2026-12-09 11:47:16.551492353 +0800
-@@ -61,6 +61,8 @@
- 	logconf.c			\
- 	main.c				\
- 	os.c				\
-+	resolver_afl_symcc_orchestrator.c \
-+	resolver_afl_symcc_mutator_server.c \
- 	server.c			\
- 	statschannel.c			\
- 	tkeyconf.c			\
-@@ -78,6 +80,8 @@
- 	include/named/logconf.h		\
- 	include/named/main.h		\
- 	include/named/os.h		\
-+	include/named/resolver_afl_symcc_orchestrator.h \
-+	include/named/resolver_afl_symcc_mutator_server.h \
- 	include/named/server.h		\
- 	include/named/smf_globals.h	\
- 	include/named/statschannel.h	\
-diff -ruN bind9_orig/bin/named/resolver_afl_symcc_mutator_server.c bind9_new/bin/named/resolver_afl_symcc_mutator_server.c
---- a/bin/named/resolver_afl_symcc_mutator_server.c	1970-01-01 08:00:00.000000000 +0800
-+++ b/bin/named/resolver_afl_symcc_mutator_server.c	2026-12-09 11:47:16.638552634 +0800
+diff -ruN a/bin/named/resolver_afl_symcc_mutator_server.c b/bin/named/resolver_afl_symcc_mutator_server.c
+--- a/bin/named/resolver_afl_symcc_mutator_server.c	1969-12-31 17:00:00.000000000 -0700
++++ b/bin/named/resolver_afl_symcc_mutator_server.c	2026-12-15 23:53:55.950960676 -0700
 @@ -0,0 +1,681 @@
 +/*
 + * Copyright (C) Internet Systems Consortium, Inc. ("ISC")
@@ -1365,10 +1365,10 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_mutator_server.c bind9_new/bin
 +	}
 +}
 +
-diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/named/resolver_afl_symcc_orchestrator.c
---- a/bin/named/resolver_afl_symcc_orchestrator.c	1970-01-01 08:00:00.000000000 +0800
-+++ b/bin/named/resolver_afl_symcc_orchestrator.c	2026-12-09 11:47:16.581220888 +0800
-@@ -0,0 +1,1395 @@
+diff -ruN a/bin/named/resolver_afl_symcc_orchestrator.c b/bin/named/resolver_afl_symcc_orchestrator.c
+--- a/bin/named/resolver_afl_symcc_orchestrator.c	1969-12-31 17:00:00.000000000 -0700
++++ b/bin/named/resolver_afl_symcc_orchestrator.c	2026-12-15 23:53:55.954611005 -0700
+@@ -0,0 +1,1469 @@
 +/*
 + * Copyright (C) Internet Systems Consortium, Inc. ("ISC")
 + *
@@ -1402,12 +1402,12 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +#include <isc/util.h>
 +
 +#include <dns/cache.h>
-+#include <dns/message.h>
-+#include <dns/name.h>
-+#include <dns/rdataset.h>
 +#include <dns/db.h>
 +#include <dns/dispatch.h>
 +#include <dns/masterdump.h>
++#include <dns/message.h>
++#include <dns/name.h>
++#include <dns/rdataset.h>
 +#include <dns/types.h>
 +#include <dns/view.h>
 +
@@ -1545,15 +1545,9 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +		/*
 +		 * 记录级 cache dump（实验 B0，C0 前置修复）。
 +		 *
-+		 * 原实现调 dns_cache_dumpstats() 只输出缓存聚合统计（hits/
-+		 * misses/nodes 计数），不含任何 RR 记录，导致解析器
-+		 * iterBind9Records 恒解出 0 条 → before=after=0 空 dump。
 +		 * 改用记录级 dns_master_dumptostream() 导出真实缓存内容，
 +		 * 并补一行 "; Cache dump of view '<name>'" 段头，与 rndc
-+		 * dumpdb 输出格式一致，使 iterBind9Records 能进入 RRSET 段
-+		 * 解析。dumptostream 为同步 API（不依赖 mainloop），适配
-+		 * orchestrator 独立线程语境；server.c 用的 async 版依赖
-+		 * named_g_mainloop 在跑，此处不满足。
++		 * dumpdb 输出格式一致，使 iterBind9Records 能进入 RRSET 段解析。
 +		 */
 +		fprintf(fp, ";\n; Cache dump of view '%s'\n;\n", view->name);
 +
@@ -1574,6 +1568,83 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +
 +	fclose(fp);
 +}
++
++static bool
++flush_cache_per_iter_enabled(void) {
++	static int cached = -1;
++	if (cached < 0) {
++		const char *env = getenv("NAMED_RESOLVER_AFL_SYMCC_FLUSH_CACHE");
++		cached = (env != NULL && strcmp(env, "0") == 0) ? 0 : 1;
++	}
++	return cached == 1;
++}
++
++static void
++flush_views_cache(void) {
++	dns_view_t *view = NULL;
++	bool flushed_shared_cache = false;
++
++	if (named_g_server == NULL) {
++		return;
++	}
++
++	for (view = ISC_LIST_HEAD(named_g_server->viewlist); view != NULL;
++	     view = ISC_LIST_NEXT(view, link))
++	{
++		bool fixuponly = false;
++
++		if (view->cachedb == NULL) {
++			continue;
++		}
++		if (dns_view_iscacheshared(view)) {
++			if (flushed_shared_cache) {
++				fixuponly = true;
++			} else {
++				flushed_shared_cache = true;
++			}
++		}
++		/*
++		 * 每个 testcase 从冷 cache 开始，避免 persistent 迭代间
++		 * cache/ADB/failcache 状态累积破坏 AFL 路径稳定性。
++		 */
++		(void)dns_view_flushcache(view, fixuponly);
++	}
++}
++static pthread_mutex_t g_flush_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_flush_cond = PTHREAD_COND_INITIALIZER;
++static bool g_flush_pending = false;
++
++static void
++flush_views_cache_async(void *arg) {
++	UNUSED(arg);
++	flush_views_cache();
++	pthread_mutex_lock(&g_flush_mutex);
++	g_flush_pending = false;
++	pthread_cond_signal(&g_flush_cond);
++	pthread_mutex_unlock(&g_flush_mutex);
++}
++
++/*
++ * named 的 cache 操作依赖 mainloop 已运行；persistent dry run 可能在
++ * isc_loopmgr_run 之前到达，直接把 flush 排到 mainloop 上与 query 注入
++ * 同线程执行，并同步等待完成。
++ */
++static void
++flush_views_cache_sync(void) {
++	pthread_mutex_lock(&g_flush_mutex);
++	g_flush_pending = true;
++	pthread_mutex_unlock(&g_flush_mutex);
++
++	isc_async_run(named_g_mainloop, flush_views_cache_async, NULL);
++
++
++	pthread_mutex_lock(&g_flush_mutex);
++	while (g_flush_pending) {
++		pthread_cond_wait(&g_flush_cond, &g_flush_mutex);
++	}
++	pthread_mutex_unlock(&g_flush_mutex);
++}
++
 +
 +static isc_result_t
 +observed_dispatch_hook(dns_dispentry_t *resp, const isc_region_t *request,
@@ -1764,7 +1835,7 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +	unsigned long value;
 +
 +	if (env == NULL || *env == '\0') {
-+		return 100000U;
++		return 1000U;
 +	}
 +
 +	errno = 0;
@@ -1772,7 +1843,7 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +	if (errno != 0 || endp == env || *endp != '\0' || value == 0 ||
 +	    value > 1000000UL)
 +	{
-+		return 100000U;
++		return 1000U;
 +	}
 +
 +	return (unsigned int)value;
@@ -2417,11 +2488,11 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +static isc_result_t
 +execute_transcript_case(named_resolver_afl_symcc_orchestrator_t *orchestrator,
 +			const uint8_t *input, size_t input_len, long timeout_ms) {
-+	named_resolver_afl_symcc_transcript_t transcript;
++	named_resolver_afl_symcc_transcript_t transcript = { 0 };
 +	named_resolver_afl_symcc_transcript_oracle_t oracle = { 0 };
-+	named_resolver_afl_symcc_mutator_counters_t counters_before;
-+	named_resolver_afl_symcc_mutator_counters_t counters_after_first;
-+	named_resolver_afl_symcc_mutator_counters_t counters_after_second;
++	named_resolver_afl_symcc_mutator_counters_t counters_before = { 0 };
++	named_resolver_afl_symcc_mutator_counters_t counters_after_first = { 0 };
++	named_resolver_afl_symcc_mutator_counters_t counters_after_second = { 0 };
 +	isc_result_t result = ISC_R_FAILURE;
 +
 +	if (!parse_transcript_input(input, input_len, &transcript)) {
@@ -2586,7 +2657,10 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +				}
 +				continue;
 +			}
-+
++			/* 每次 testcase 从冷 cache 开始，保证路径稳定性。 */
++			if (flush_cache_per_iter_enabled()) {
++				flush_views_cache_sync();
++			}
 +			result = execute_input_case(orchestrator, afl_request,
 +						    (size_t)length, timeout_ms);
 +			if (persistent_debug_enabled()) {
@@ -2764,9 +2838,9 @@ diff -ruN bind9_orig/bin/named/resolver_afl_symcc_orchestrator.c bind9_new/bin/n
 +	}
 +	_exit(0);
 +}
-diff -ruN bind9_orig/lib/dns/dispatch.c bind9_new/lib/dns/dispatch.c
---- a/lib/dns/dispatch.c	2026-04-01 00:31:08.000000000 +0800
-+++ b/lib/dns/dispatch.c	2026-12-09 11:47:16.817671971 +0800
+diff -ruN a/lib/dns/dispatch.c b/lib/dns/dispatch.c
+--- a/lib/dns/dispatch.c	2026-03-31 09:31:08.000000000 -0700
++++ b/lib/dns/dispatch.c	2026-12-15 23:53:55.951703478 -0700
 @@ -15,14 +15,14 @@
  
  #include <inttypes.h>
@@ -5034,9 +5108,9 @@ diff -ruN bind9_orig/lib/dns/dispatch.c bind9_new/lib/dns/dispatch.c
  	isc_mem_putanddetach(&dset->mctx, dset, sizeof(dns_dispatchset_t));
  }
  
-diff -ruN bind9_orig/lib/dns/include/dns/dispatch.h bind9_new/lib/dns/include/dns/dispatch.h
---- a/lib/dns/include/dns/dispatch.h	2026-04-01 00:31:08.000000000 +0800
-+++ b/lib/dns/include/dns/dispatch.h	2026-12-09 11:47:16.850139610 +0800
+diff -ruN a/lib/dns/include/dns/dispatch.h b/lib/dns/include/dns/dispatch.h
+--- a/lib/dns/include/dns/dispatch.h	2026-03-31 09:31:08.000000000 -0700
++++ b/lib/dns/include/dns/dispatch.h	2026-12-15 23:53:55.952412680 -0700
 @@ -51,13 +51,29 @@
  
  #include <isc/buffer.h>
@@ -5178,9 +5252,9 @@ diff -ruN bind9_orig/lib/dns/include/dns/dispatch.h bind9_new/lib/dns/include/dn
 - */
  
  ISC_LANG_ENDDECLS
-diff -ruN bind9_orig/lib/dns/qp.c bind9_new/lib/dns/qp.c
---- a/lib/dns/qp.c	2026-04-01 00:31:08.000000000 +0800
-+++ b/lib/dns/qp.c	2026-12-09 11:47:16.876552864 +0800
+diff -ruN a/lib/dns/qp.c b/lib/dns/qp.c
+--- a/lib/dns/qp.c	2026-03-31 09:31:08.000000000 -0700
++++ b/lib/dns/qp.c	2026-12-15 23:53:55.952591800 -0700
 @@ -394,15 +394,16 @@
  }
  
@@ -5200,9 +5274,9 @@ diff -ruN bind9_orig/lib/dns/qp.c bind9_new/lib/dns/qp.c
  	}
  }
  
-diff -ruN bind9_orig/lib/isc/managers.c bind9_new/lib/isc/managers.c
---- a/lib/isc/managers.c	2026-04-01 00:31:08.000000000 +0800
-+++ b/lib/isc/managers.c	2026-12-09 11:47:16.757624399 +0800
+diff -ruN a/lib/isc/managers.c b/lib/isc/managers.c
+--- a/lib/isc/managers.c	2026-03-31 09:31:08.000000000 -0700
++++ b/lib/isc/managers.c	2026-12-15 23:53:55.952817840 -0700
 @@ -16,13 +16,61 @@
  #include <isc/util.h>
  #include <isc/uv.h>
@@ -5298,9 +5372,9 @@ diff -ruN bind9_orig/lib/isc/managers.c bind9_new/lib/isc/managers.c
 +		isc_mem_destroy(mctxp);
 +	}
  }
-diff -ruN bind9_orig/lib/ns/client.c bind9_new/lib/ns/client.c
---- a/lib/ns/client.c	2026-04-01 00:31:08.000000000 +0800
-+++ b/lib/ns/client.c	2026-12-09 11:47:16.783889831 +0800
+diff -ruN a/lib/ns/client.c b/lib/ns/client.c
+--- a/lib/ns/client.c	2026-03-31 09:31:08.000000000 -0700
++++ b/lib/ns/client.c	2026-12-15 23:53:55.952987801 -0700
 @@ -2516,6 +2516,15 @@
  			.message = client->message,
  			.edectx = client->edectx,

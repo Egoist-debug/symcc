@@ -19,6 +19,7 @@ OUT_ROOT="$ROOT_DIR/experiments/results"
 LOG_FILE=""
 REUSE_COMPLETED=1
 INCLUDE_THIRD_PARTY=0
+INCLUDE_PRODUCER_ABLATION=0
 TMUX_SESSION=""
 DRY_RUN=0
 
@@ -45,6 +46,7 @@ Options:
   --output-root <dir>           Results root directory (default: experiments/results)
   --log-file <path>             Master log path (default: <output-root>/campaign_master.log)
   --include-third-party         Pass --include-third-party to RQ2/RQ3 campaigns (SymQEMU/ResolverFuzz/ResolFuzz)
+  --include-producer-ablation   Pass --include-producer-ablation to RQ2/RQ3 campaigns (2x2 producer ablation)
   --no-reuse                    Do not pass --reuse-completed to underlying campaign scripts
   --tmux [session_name]         Launch detached inside a tmux session (default name: symcc_campaigns)
   --dry-run                     Print resolved schedule and commands without executing
@@ -152,6 +154,7 @@ while [ "$#" -gt 0 ]; do
 		--output-root) require_value "$1" "$#"; OUT_ROOT="$2"; ORIG_ARGS+=("$1" "$2"); shift 2 ;;
 		--log-file) require_value "$1" "$#"; LOG_FILE="$2"; ORIG_ARGS+=("$1" "$2"); shift 2 ;;
 		--include-third-party) INCLUDE_THIRD_PARTY=1; ORIG_ARGS+=("$1"); shift ;;
+		--include-producer-ablation) INCLUDE_PRODUCER_ABLATION=1; ORIG_ARGS+=("$1"); shift ;;
 		--no-reuse) REUSE_COMPLETED=0; ORIG_ARGS+=("$1"); shift ;;
 		--tmux)
 			if [ "$#" -ge 2 ] && [[ "$2" != --* ]] && [[ "$2" != -* ]]; then
@@ -252,6 +255,7 @@ build_suite_cmd() {
 				--output-dir "$OUT_ROOT/rq2"
 			)
 			[ "$INCLUDE_THIRD_PARTY" -eq 1 ] && out_arr+=(--include-third-party)
+			[ "$INCLUDE_PRODUCER_ABLATION" -eq 1 ] && out_arr+=(--include-producer-ablation)
 			[ "$REUSE_COMPLETED" -eq 1 ] && out_arr+=(--reuse-completed)
 			;;
 		rq3)
@@ -267,6 +271,7 @@ build_suite_cmd() {
 				--output-dir "$OUT_ROOT/rq3"
 			)
 			[ "$INCLUDE_THIRD_PARTY" -eq 1 ] && out_arr+=(--include-third-party)
+			[ "$INCLUDE_PRODUCER_ABLATION" -eq 1 ] && out_arr+=(--include-producer-ablation)
 			[ "$REUSE_COMPLETED" -eq 1 ] && out_arr+=(--reuse-completed)
 			;;
 	esac

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -926,6 +927,58 @@ void testQueueDigestAndProducerManifestAndMatrix() {
       }
     }
     assert(CheckedProfilePair);
+
+    // 6b. Verify selective_symcc_afl emits pairwise tests against every peer arm
+    std::ostringstream SelPairsManifest;
+    SelPairsManifest
+        << "{\"campaign_name\":\"selective_pairs\",\"wall_budget_sec\":300,"
+           "\"cores_per_arm\":2,\"baseline_arm\":\"afl_pp\",\"runs\":[";
+    bool FirstSelRun = true;
+    const std::vector<std::pair<std::string, int>> ArmBases = {
+        {"afl_pp", 1000},
+        {"afl_cmplog", 1050},
+        {"afl_dst1_mutator", 900},
+        {"full_symcc_afl", 1100},
+        {"selective_symcc_afl", 1200},
+    };
+    for (const auto &[Arm, BaseEdges] : ArmBases) {
+      for (int Repeat = 1; Repeat <= 3; ++Repeat) {
+        if (!FirstSelRun) {
+          SelPairsManifest << ',';
+        }
+        FirstSelRun = false;
+        const int Seed = 1337 + Repeat * 101;
+        SelPairsManifest
+            << "{\"target\":\"bind9\",\"arm\":\"" << Arm
+            << "\",\"repeat_index\":" << Repeat << ",\"random_seed\":" << Seed
+            << ",\"status\":\"ok\",\"metrics\":{\"stable_unique_edges\":"
+            << (BaseEdges + Repeat * 10)
+            << ",\"exclusive_edges\":5,\"valid_corpus_size\":50,"
+               "\"corpus_imported\":10,\"execs_done\":1000,\"wall_sec\":300,"
+               "\"total_cpu_sec\":590,\"solver_time_sec\":20}}";
+      }
+    }
+    SelPairsManifest << "]}";
+    const auto SelPairsPath = EqRoot / "selective_pairs.json";
+    writeText(SelPairsPath, SelPairsManifest.str());
+    const auto SelPairsOut = EqRoot / "selective_pairs_out";
+    assert(dnslab::runEqualWallAggregate(SelPairsPath, SelPairsOut) == 0);
+    const auto SelPairsDelta =
+        dnslab::parseTsvFile(SelPairsOut / "delta_vs_baseline.tsv");
+    std::set<std::string> ComparedAgainstSelective;
+    for (const auto &Row : SelPairsDelta.Rows) {
+      if (Row.at("candidate_arm") == "selective_symcc_afl" &&
+          Row.at("metric") == "stable_unique_edges") {
+        ComparedAgainstSelective.insert(Row.at("baseline_arm"));
+        assert(Row.at("stat_test_status") == "ok");
+        assert(Row.at("paired_n") == "3");
+        assert(Row.at("paired_test_status") == "ok");
+      }
+    }
+    assert(ComparedAgainstSelective.count("afl_pp") == 1U);
+    assert(ComparedAgainstSelective.count("afl_cmplog") == 1U);
+    assert(ComparedAgainstSelective.count("afl_dst1_mutator") == 1U);
+    assert(ComparedAgainstSelective.count("full_symcc_afl") == 1U);
   }
 }
 

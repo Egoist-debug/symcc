@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
+RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
 BASELINES_LOCK_FILE="${BASELINES_LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/baselines.lock.json}"
 REPORT_JSON="${REPORT_JSON:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
@@ -132,7 +134,12 @@ for target in "${TARGETS[@]}"; do
 	total_candidates=0
 	total_unselected_mismatches=0
 	seeds_with_nonzero_sym=0
+	seeds_with_multi_intervals=0
 	seed_count=0
+	expect_multi_intervals=0
+	if [[ "$sel_ranges" == *,* ]]; then
+		expect_multi_intervals=1
+	fi
 
 	for seed in "$seed_dir"/*; do
 		[ -f "$seed" ] || continue
@@ -192,6 +199,9 @@ for target in "${TARGETS[@]}"; do
 
 		if [ "$s_bytes" -gt 0 ]; then
 			seeds_with_nonzero_sym=$((seeds_with_nonzero_sym + 1))
+		fi
+		if [ "$(jq -r 'length' <<<"$intervals_json")" -ge 2 ]; then
+			seeds_with_multi_intervals=$((seeds_with_multi_intervals + 1))
 		fi
 		total_sym_bytes=$((total_sym_bytes + s_bytes))
 
@@ -258,6 +268,7 @@ for target in "${TARGETS[@]}"; do
 	   [ "$total_sym_bytes" -le 0 ] || \
 	   [ "$total_candidates" -le 0 ] || \
 	   [ "$total_unselected_mismatches" -ne 0 ] || \
+	   ( [ "$expect_multi_intervals" -eq 1 ] && [ "$seeds_with_multi_intervals" -ne "$seed_count" ] ) || \
 	   [ "$live_edges" -le 0 ] || \
 	   [ "$live_imp" -le 0 ] || \
 	   [ "$live_fsync" -le 0 ]; then
@@ -279,6 +290,8 @@ for target in "${TARGETS[@]}"; do
 		--argjson total_symbolic_bytes "$total_sym_bytes" \
 		--argjson total_emitted_candidates "$total_candidates" \
 		--argjson total_unselected_mismatches "$total_unselected_mismatches" \
+		--argjson expect_multi_intervals "$expect_multi_intervals" \
+		--argjson seeds_with_multi_intervals "$seeds_with_multi_intervals" \
 		--argjson pass "$t_pass" \
 		--slurpfile seed_audits "$seed_records_ndjson" \
 		--slurpfile live_run "$live_dir/run_result.json" \
@@ -306,6 +319,7 @@ for target in "${TARGETS[@]}"; do
 			},
 			checks: {
 				nonzero_symbolic_bytes_in_configured_range: ($seeds_with_nonzero_sym == $seed_count and $total_symbolic_bytes > 0),
+				multi_interval_ranges_verified: ($expect_multi_intervals == 0 or $seeds_with_multi_intervals == $seed_count),
 				unselected_header_bytes_preserved_100pct: ($total_unselected_mismatches == 0 and $total_emitted_candidates > 0),
 				afl_foreign_sync_imported: ($live_run[0].metrics.corpus_imported > 0 and $live_run[0].foreign_sync_files > 0),
 				denoised_coverage_positive: ($live_run[0].metrics.stable_unique_edges > 0)
@@ -321,18 +335,23 @@ if [ "$REUSE_PASSED" -eq 1 ] && [ -s "$WORK_ROOT/agg_dryrun/aggregated/summary.j
 else
 	log "Step 4/4: Verifying multi-arm equal-wall aggregation (afl_pp, afl_cmplog, full_symcc_afl, selective_symcc_afl) via dnslabctl equal-wall-aggregate"
 	DRY_TARGET="c-ares"
-	DRY_WALL=20
+	DRY_WALL="${DRY_WALL:-20}"
 	rm -rf "$WORK_ROOT/agg_dryrun"
 	mkdir -p "$WORK_ROOT/agg_dryrun"
 	bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" --target "$DRY_TARGET" --arm afl_pp --wall-sec "$DRY_WALL" --sample-interval-sec 10 --output-dir "$WORK_ROOT/agg_dryrun/afl_pp"
 	bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" --target "$DRY_TARGET" --arm afl_cmplog --wall-sec "$DRY_WALL" --sample-interval-sec 10 --output-dir "$WORK_ROOT/agg_dryrun/afl_cmplog"
 	bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" --target "$DRY_TARGET" --arm full_symcc_afl --wall-sec "$DRY_WALL" --sample-interval-sec 10 --output-dir "$WORK_ROOT/agg_dryrun/full_symcc_afl"
+	DRY_SEL_JSON="$WORK_ROOT/live/$DRY_TARGET/run_result.json"
+	if [ ! -f "$DRY_SEL_JSON" ]; then
+		bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" --target "$DRY_TARGET" --arm selective_symcc_afl --wall-sec "$DRY_WALL" --sample-interval-sec 10 --output-dir "$WORK_ROOT/agg_dryrun/selective_symcc_afl"
+		DRY_SEL_JSON="$WORK_ROOT/agg_dryrun/selective_symcc_afl/run_result.json"
+	fi
 
 	jq -n \
 		--slurpfile r_afl "$WORK_ROOT/agg_dryrun/afl_pp/run_result.json" \
 		--slurpfile r_cmp "$WORK_ROOT/agg_dryrun/afl_cmplog/run_result.json" \
 		--slurpfile r_full "$WORK_ROOT/agg_dryrun/full_symcc_afl/run_result.json" \
-		--slurpfile r_sel "$WORK_ROOT/live/$DRY_TARGET/run_result.json" \
+		--slurpfile r_sel "$DRY_SEL_JSON" \
 		--slurpfile b_rf "$WORK_ROOT/baselines/resolverfuzz_status.json" \
 		--slurpfile b_rs "$WORK_ROOT/baselines/resolfuzz_status.json" \
 		--slurpfile b_sq "$WORK_ROOT/baselines/symqemu_status.json" \
@@ -352,7 +371,7 @@ else
 			]
 		}' >"$WORK_ROOT/agg_dryrun/runs_manifest.json"
 
-	"$ROOT_DIR/build/linux/x86_64/release/dnslabctl" equal-wall-aggregate \
+	"$RELEASE_DIR/dnslabctl" equal-wall-aggregate \
 		--input "$WORK_ROOT/agg_dryrun/runs_manifest.json" \
 		--output-dir "$WORK_ROOT/agg_dryrun/aggregated"
 fi

@@ -3,8 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/lib/experiment_cpu_affinity.sh"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
-DNSLABCTL_BIN="$ROOT_DIR/build/linux/x86_64/release/dnslabctl"
+LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
+RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
+DNSLABCTL_BIN="${DNSLABCTL_BIN:-$RELEASE_DIR/dnslabctl}"
+EQUAL_WALL_RUNNER="${EQUAL_WALL_RUNNER:-$ROOT_DIR/scripts/run_equal_wall_benchmark.sh}"
+THIRD_PARTY_RUNNER="${THIRD_PARTY_RUNNER:-$ROOT_DIR/scripts/run_third_party_baseline.sh}"
 
 SUITE=""
 WALL_SEC=86400
@@ -129,7 +134,7 @@ fi
 verify_symcc_pre_gates
 
 # 1. Probe locked third-party baselines honestly (fail-closed if unavailable on host)
-bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
+bash "$THIRD_PARTY_RUNNER" \
 	--baseline all \
 	--output-dir "$OUT_ROOT/baselines" \
 	--probe-only
@@ -152,7 +157,7 @@ else
 		sq_status="$(jq -r '.status' "$OUT_ROOT/baselines/symqemu_status.json")"
 		if [ "$sq_status" = "ready_for_container_execution" ] || [ "$sq_status" = "ready_for_native_build" ]; then
 			log "ensuring SymQEMU container image and plain RQ3 targets are built..."
-			bash "$ROOT_DIR/scripts/run_third_party_baseline.sh" \
+			bash "$THIRD_PARTY_RUNNER" \
 				--baseline symqemu --mode build --output-dir "$OUT_ROOT/baselines/symqemu_build"
 			ARMS+=(symqemu_afl)
 			SYMQEMU_ACTIVE=1
@@ -180,16 +185,18 @@ reap_finished_slots() {
 	done
 }
 
-wait_for_slot() {
-	local desired_slot="$1"
+wait_for_any_slot() {
+	local slot
 	while true; do
 		reap_finished_slots
-		if [ -z "${ACTIVE_PIDS[$desired_slot]:-}" ]; then
-			CURRENT_SLOT="$desired_slot"
-			RUN_CPU_SET="$(experiment_cpu_pair "$desired_slot")"
-			return 0
-		fi
-		sleep 2
+		for ((slot = 0; slot < PARALLEL_SLOTS; slot++)); do
+			if [ -z "${ACTIVE_PIDS[$slot]:-}" ]; then
+				CURRENT_SLOT="$slot"
+				RUN_CPU_SET="$(experiment_cpu_pair "$slot")"
+				return 0
+			fi
+		done
+		sleep 0.5
 	done
 }
 
@@ -201,8 +208,7 @@ for target in "${TARGETS[@]}"; do
 			run_dir="$OUT_ROOT/runs/${target}/${arm}/r${rep}"
 			res_json="$run_dir/run_result.json"
 			RUN_JSONS+=("$res_json")
-			paired_slot=$(((rep - 1) % PARALLEL_SLOTS))
-			wait_for_slot "$paired_slot"
+			wait_for_any_slot
 			cpu_set="$RUN_CPU_SET"
 			port_base=$((52000 + (SLOT_INDEX % 100) * 120))
 			seed=$((1337 + rep * 101))
@@ -210,7 +216,7 @@ for target in "${TARGETS[@]}"; do
 			[[ "$arm" == *_legacy ]] && producer_profile="legacy"
 			expected_dir="$OUT_ROOT/.expected_manifests/${target}_${arm}_r${rep}"
 			rm -rf "$expected_dir"
-			bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
+			bash "$EQUAL_WALL_RUNNER" \
 				--target "$target" \
 				--arm "$arm" \
 				--wall-sec "$WALL_SEC" \
@@ -238,8 +244,8 @@ for target in "${TARGETS[@]}"; do
 			fi
 			rm -rf "$expected_dir"
 			SLOT_INDEX=$((SLOT_INDEX + 1))
-			log "launching target=$target arm=$arm repeat=$rep wall=${WALL_SEC}s port_base=$port_base seed=$seed"
-			bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
+			log "launching target=$target arm=$arm repeat=$rep slot=$CURRENT_SLOT cpu_set=$cpu_set wall=${WALL_SEC}s port_base=$port_base seed=$seed"
+			bash "$EQUAL_WALL_RUNNER" \
 				--target "$target" \
 				--arm "$arm" \
 				--wall-sec "$WALL_SEC" \

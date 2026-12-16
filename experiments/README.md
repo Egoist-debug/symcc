@@ -13,12 +13,14 @@
 | `bind9` | `v9.20.22` | `rq1_rq2` | `dst1_transcript` | `SYMCC_SELECTIVE_MODE=dst1_response_sections` | 1 个统一 `.patch` |
 | `unbound` | `release-1.24.2` | `rq2` | `dst1_transcript` | `SYMCC_SELECTIVE_MODE=dst1_response_sections` | 2 个统一 `.patch` |
 | `dnsmasq` | `v2.92` | `rq2_fallback` | `raw_dns_wire` | `SYMCC_SYMBOLIC_RANGES=12:` | 外部 harness（`dnsmasq_fuzz.c`） |
-| `c-ares` | `v1.34.4` | `rq3` | `raw_dns_wire` | `SYMCC_SYMBOLIC_RANGES=12:` | 上游 harness + `stdin_driver_main.c` |
-| `libpcap` | `libpcap-1.10.5` | `rq3` | `pcap_file` | `SYMCC_SYMBOLIC_RANGES=40:` | 外部 harness（`libpcap_fuzz.c`） |
-| `libpng` | `v1.6.45` | `rq3` | `png_file` | `SYMCC_SYMBOLIC_RANGES=33:` | 外部 harness（`libpng_fuzz.c`） |
-| `zlib` | `v1.3.1` | `rq3_counterexample` | `zlib_stream` | `SYMCC_SYMBOLIC_RANGES=2:` | 外部 harness（`zlib_fuzz.c`） |
+| `c-ares` | `v1.34.4` | `rq3`（快速饱和/低收益对照） | `raw_dns_wire` | `SYMCC_SYMBOLIC_RANGES=12:` | 上游 harness + `stdin_driver_main.c`（AFL 持久模式） |
+| `libpcap` | `libpcap-1.10.5` | `rq3` | `pcap_file` | `SYMCC_SYMBOLIC_RANGES=20:24,40:` | 外部 harness（`libpcap_fuzz.c`，AFL 持久模式 `fmemopen`） |
+| `libpng` | `v1.6.45` | `rq3` | `png_file` | `SYMCC_SYMBOLIC_RANGES=24:29,33:` | 外部 harness（`libpng_fuzz.c` + `stdin_driver_main.c`，AFL 持久模式） |
+| `zlib` | `v1.3.1` | `rq3_counterexample` | `zlib_stream` | `SYMCC_SYMBOLIC_RANGES=2:` | 外部 harness（`zlib_fuzz.c` + `stdin_driver_main.c`，AFL 持久模式） |
 
 每个目标均构建 3 套二进制：`afl`、`cmplog`、`symcc`（共 21 个 ELF），输出在本地 `experiments/subjects/<target>/`。
+
+> **RQ3 角色说明**：`c-ares` 的无状态 DNS 解析器表面较小，AFL++ 在约 20 分钟内即可饱和至 ~1,285 条稳定边，且混合符号执行几乎无独有边；因此在 RQ3 评估中将其明确定位为**快速饱和/低收益对照**（与高吞吐压缩反例 `zlib` 共同界定选择性 DSE 的适用边界），而多字段协议解析收益重点由 `libpcap`（`20:24,40:`）和 `libpng`（`24:29,33:`）承担。
 
 ---
 

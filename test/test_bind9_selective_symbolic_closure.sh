@@ -3,7 +3,8 @@ set -Eeuo pipefail
 export LC_ALL=C
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_REL="$ROOT_DIR/build/linux/x86_64/release"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
+BUILD_REL="${BUILD_REL:-$(experiment_release_dir "$ROOT_DIR")}"
 SYMCC_TREE="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-symcc"
 AFL_TREE="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-afl"
 NAMED_SYM="$SYMCC_TREE/bin/named/.libs/named"

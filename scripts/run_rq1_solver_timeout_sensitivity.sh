@@ -2,24 +2,27 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 source "$ROOT_DIR/scripts/lib/experiment_randomization.sh"
 PHASE2_JSON="${PHASE2_JSON:-$ROOT_DIR/docs/phase2_go_no_go.json}"
 SEED_DIR="${SEED_DIR:-$ROOT_DIR/experiments/benchmarks/seeds/bind9}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/experiments/results/rq1}"
 WORK_DIR="${WORK_DIR:-$ROOT_DIR/experiments/runs/rq1_sensitivity}"
-RELEASE_DIR="$ROOT_DIR/build/linux/x86_64/release"
-AFL_TREE="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-afl"
-SYMCC_TREE="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-symcc"
-NAMED_AFL="$AFL_TREE/bin/named/.libs/named"
-NAMED_SYM="$SYMCC_TREE/bin/named/.libs/named"
+RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
+AFL_TREE="${AFL_TREE:-$ROOT_DIR/experiments/subjects/bind9/v9.20.22-afl}"
+SYMCC_TREE="${SYMCC_TREE:-$ROOT_DIR/experiments/subjects/bind9/v9.20.22-symcc}"
+NAMED_AFL="${NAMED_AFL:-$AFL_TREE/bin/named/.libs/named}"
+NAMED_SYM="${NAMED_SYM:-$SYMCC_TREE/bin/named/.libs/named}"
 AFL_SHOWMAP_BIN="${AFL_SHOWMAP_BIN:-$(command -v afl-showmap || echo /usr/local/bin/afl-showmap)}"
 CLANGXX_BIN="${CLANGXX_BIN:-$(command -v clang++ || echo /usr/lib/llvm-21/bin/clang++)}"
 
 SEED_TIMEOUT_SEC="${SEED_TIMEOUT_SEC:-90}"
 REPLY_TIMEOUT_MS="${REPLY_TIMEOUT_MS:-5000}"
 RANDOM_SEED="${RANDOM_SEED:-11}"
+RANDOM_SEEDS_CSV="${RANDOM_SEEDS_CSV:-}"
 TIMEOUTS_CSV="${TIMEOUTS_CSV:-100,250,500,1000,10000}"
 PORT_CURSOR="${PORT_BASE:-58000}"
+SKIP_GRANULARITY="${SKIP_GRANULARITY:-0}"
 
 log() { printf '[rq1-sweep] %s\n' "$*"; }
 die() { printf '[rq1-sweep][ERROR] %s\n' "$*" >&2; exit 1; }
@@ -34,12 +37,23 @@ AFL_LD="$AFL_TREE/lib/isc/.libs:$AFL_TREE/lib/dns/.libs:$AFL_TREE/lib/ns/.libs:$
 SYM_LD="$SYMCC_TREE/lib/isc/.libs:$SYMCC_TREE/lib/dns/.libs:$SYMCC_TREE/lib/ns/.libs:$SYMCC_TREE/lib/isccc/.libs:$SYMCC_TREE/lib/isccfg/.libs:$SYMCC_TREE/lib/bind9/.libs:$RELEASE_DIR"
 
 REUSE_COMPLETED=0
-for arg in "$@"; do
-	case "$arg" in
-		--reuse-completed) REUSE_COMPLETED=1 ;;
-		*) printf 'ERROR: unknown option: %s\n' "$arg" >&2; exit 2 ;;
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--reuse-completed) REUSE_COMPLETED=1; shift ;;
+		--seeds) RANDOM_SEEDS_CSV="$2"; shift 2 ;;
+		--timeouts) TIMEOUTS_CSV="$2"; shift 2 ;;
+		--skip-granularity) SKIP_GRANULARITY=1; shift ;;
+		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; exit 2 ;;
 	esac
 done
+if [ -n "$RANDOM_SEEDS_CSV" ]; then
+	IFS=',' read -r -a RANDOM_SEEDS <<<"$RANDOM_SEEDS_CSV"
+else
+	RANDOM_SEEDS=("$RANDOM_SEED")
+	RANDOM_SEEDS_CSV="$RANDOM_SEED"
+fi
+[ "${#RANDOM_SEEDS[@]}" -gt 0 ] || die "--seeds must contain at least one integer"
+RANDOM_SEED="${RANDOM_SEEDS[0]}"
 if [ "$REUSE_COMPLETED" -eq 0 ]; then
 	if [ -d "$WORK_DIR" ]; then
 		stale_work="${WORK_DIR}.stale.$(date -u +%Y%m%dT%H%M%SZ)"
@@ -78,9 +92,10 @@ rq1_run_fingerprint() {
 		--argjson seed_timeout_sec "$SEED_TIMEOUT_SEC" \
 		--argjson reply_timeout_ms "$REPLY_TIMEOUT_MS" \
 		--argjson random_seed "$RANDOM_SEED" \
+		--arg random_seeds_csv "$RANDOM_SEEDS_CSV" \
 		--arg seed_order "$seed_order" \
 		--arg timeout_order "$timeout_order" \
-		--arg randomization_policy "deterministic_seeded_timeout_and_seed_class_order" \
+		--arg randomization_policy "deterministic_paired_block_timeout_shuffle" \
 		--arg seed_corpus_sha256 "$seed_corpus_sha256" \
 		--arg phase2_sha256 "$(sha256sum "$PHASE2_JSON" | awk '{print $1}')" \
 		--arg source_revision "$rq1_source_revision" \
@@ -92,7 +107,8 @@ rq1_run_fingerprint() {
 		--arg randomization_library_sha256 "$rq1_randomization_library_sha256" \
 		'{target:$target, mode:$mode, solver_timeout_ms:$timeout_ms,
 		  seed_timeout_sec:$seed_timeout_sec, reply_timeout_ms:$reply_timeout_ms,
-		  random_seed:$random_seed, seed_order:($seed_order|split(",")),
+		  random_seed:$random_seed, random_seeds:($random_seeds_csv|split(",")|map(tonumber)),
+		  seed_order:($seed_order|split(",")),
 		  timeout_order:($timeout_order|split(",")),
 		  randomization_policy:$randomization_policy,
 		  seed_corpus_sha256:$seed_corpus_sha256,
@@ -216,6 +232,179 @@ if [ "$MAX_NEG_NOISE" -ne 0 ]; then
 fi
 log "Negative control verified strictly 0 noise across all 5 seed classes."
 
+run_single_rq1_trial() {
+	local sel_mode="$1"
+	local timeout_ms="$2"
+	local sclass="$3"
+	local sfile="$4"
+	local rseed="$5"
+	local block_order_csv="$6"
+	local out_runs_ndjson="$7"
+
+	local spath="$SEED_DIR/$sfile"
+	local ssha
+	ssha="$(sha256sum "$spath" | awk '{print $1}')"
+	local rdir="$WORK_DIR/sweep/${sel_mode}_${timeout_ms}ms/seed_${rseed}/${sclass}"
+	local cand_out="$rdir/raw_cands"
+	local valid_dir="$rdir/valid_cands"
+	local stats_json="$rdir/stats.json"
+	rm -rf "$rdir"
+	mkdir -p "$cand_out" "$valid_dir"
+
+	local pm pt
+	alloc_port_pair pm pt
+	render_named_conf "$rdir/state" "$pt" "$pm" "$rdir/named.conf"
+
+	local t0 t1 wall_ms rc=0 timed_out=0
+	t0="$(now_ms)"
+	timeout -k 3 "$SEED_TIMEOUT_SEC" \
+		env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$SYM_LD" \
+		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$pt" \
+		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS" \
+		SYMCC_OUTPUT_DIR="$cand_out" \
+		SYMCC_SELECTIVE_MODE="$sel_mode" \
+		SYMCC_SOLVER_TIMEOUT_MS="$timeout_ms" \
+		SYMCC_RANDOM_SEED="$rseed" \
+		SYMCC_SELECTIVE_STATS_FILE="$stats_json" \
+		"$NAMED_SYM" -n 1 -g -c "$rdir/named.conf" -A "resolver-afl-symcc:127.0.0.1:$pm" \
+		<"$spath" >"$rdir/out" 2>"$rdir/err" || rc=$?
+	t1="$(now_ms)"
+	wall_ms=$((t1 - t0))
+	if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+		timed_out=1
+	fi
+
+	local sym_b=0 tot_b=0 cstr=0 solver_us=null solver_observed=0
+	if [ -f "$stats_json" ]; then
+		sym_b="$(jq -r '.symbolic_bytes // 0' "$stats_json")"
+		tot_b="$(jq -r '.total_bytes // 0' "$stats_json")"
+		cstr="$(jq -r '.constraints // 0' "$stats_json")"
+		if [ "$(jq -r '.solver_time_us | type' "$stats_json")" = "number" ]; then
+			solver_us="$(jq -r '.solver_time_us' "$stats_json")"
+			solver_observed=1
+		fi
+	fi
+	if [ "$tot_b" -eq 0 ]; then
+		tot_b="$(stat -c %s "$spath")"
+	fi
+
+	# Batched C++ deduplication (distinct from parent & seen set) + validatePoisonEligible (zero per-file forks)
+	local raw_cnt=0 distinct_cnt=0 valid_cnt=0
+	IFS=$'\t' read -r raw_cnt distinct_cnt valid_cnt < <("$VALIDATOR_BIN" --validate-batch "$cand_out" "$valid_dir" "$spath")
+
+	local new_edges=0
+	if [ "$valid_cnt" -gt 0 ]; then
+		measure_c3_intersection "$valid_dir" "$rdir/showmap" "$rdir/c3.edges"
+		new_edges="$(comm -23 "$rdir/c3.edges" "$WORK_DIR/b5/$sclass/b5.edges" | wc -l)"
+	fi
+
+	local valid_rate="0"
+	if [ "$raw_cnt" -gt 0 ]; then
+		valid_rate="$(awk -v v="$valid_cnt" -v g="$raw_cnt" 'BEGIN { printf "%.6f", v/g }')"
+	fi
+	local solver_ms
+	if [ "$solver_observed" -eq 1 ]; then
+		solver_ms="$(awk -v u="$solver_us" 'BEGIN { printf "%.3f", u/1000.0 }')"
+	else
+		solver_ms="null"
+	fi
+
+	jq -cn \
+		--arg mode "$sel_mode" \
+		--argjson solver_timeout_ms "$timeout_ms" \
+		--argjson random_seed "$rseed" \
+		--arg block_timeout_order "$block_order_csv" \
+		--arg seed_class "$sclass" \
+		--arg seed_sha256 "$ssha" \
+		--argjson total_bytes "$tot_b" \
+		--argjson symbolic_bytes "$sym_b" \
+		--argjson wall_ms "$wall_ms" \
+		--argjson timed_out "$([ "$timed_out" -eq 1 ] && echo true || echo false)" \
+		--argjson exit_code "$rc" \
+		--argjson solver_ms "$solver_ms" \
+		--argjson solver_metric_observed "$([ "$solver_observed" -eq 1 ] && echo true || echo false)" \
+		--argjson constraints "$cstr" \
+		--argjson total_generated "$raw_cnt" \
+		--argjson distinct_generated "$distinct_cnt" \
+		--argjson poison_eligible_count "$valid_cnt" \
+		--argjson poison_eligible_rate "$valid_rate" \
+		--argjson stable_new_concrete_edges "$new_edges" \
+		'{
+			mode: $mode,
+			solver_timeout_ms: $solver_timeout_ms,
+			random_seed: $random_seed,
+			block_timeout_order: ($block_timeout_order | split(",")),
+			seed_class: $seed_class,
+			seed_sha256: $seed_sha256,
+			total_bytes: $total_bytes,
+			symbolic_bytes: $symbolic_bytes,
+			wall_ms: $wall_ms,
+			timed_out: $timed_out,
+			exit_code: $exit_code,
+			solver_ms: $solver_ms,
+			solver_metric_observed: $solver_metric_observed,
+			constraints: $constraints,
+			total_generated: $total_generated,
+			distinct_generated: $distinct_generated,
+			poison_eligible_count: $poison_eligible_count,
+			poison_eligible_rate: $poison_eligible_rate,
+			stable_new_concrete_edges: $stable_new_concrete_edges
+		}' >>"$out_runs_ndjson"
+
+	log "  [${sel_mode}][${timeout_ms}ms][seed=${rseed}][${sclass}] wall=${wall_ms}ms timeout=${timed_out} solver=${solver_ms}ms raw=${raw_cnt} distinct=${distinct_cnt} valid=${valid_cnt} new_edges=${new_edges}"
+}
+
+summarize_mode_timeout_runs() {
+	local sel_mode="$1"
+	local timeout_ms="$2"
+	local runs_ndjson="$3"
+	local out_summary_json="$4"
+	local fingerprint="$5"
+	local seed_order="$6"
+
+	jq -n \
+		--arg mode "$sel_mode" \
+		--arg fingerprint "$fingerprint" \
+		--arg seed_order "$seed_order" \
+		--argjson solver_timeout_ms "$timeout_ms" \
+		--slurpfile runs "$runs_ndjson" \
+		'
+		($runs | length) as $n |
+		([$runs[] | select(.solver_metric_observed == true) | .solver_ms]) as $solvers |
+		([$runs[] | select(.timed_out == true)] | length) as $to_cnt |
+		([$runs[] | .total_generated] | add // 0) as $tot_gen |
+		([$runs[] | .distinct_generated] | add // 0) as $tot_dist |
+		([$runs[] | .poison_eligible_count] | add // 0) as $tot_val |
+		([$runs[] | .symbolic_bytes] | add // 0) as $sum_sym |
+		([$runs[] | .total_bytes] | add // 0) as $sum_tot |
+		([$runs[] | .wall_ms] | add // 0) as $sum_wall |
+		([$runs[] | .wall_ms] | max // 0) as $max_wall |
+		([$runs[] | .stable_new_concrete_edges] | add // 0) as $tot_edges |
+		([$runs[] | select(.stable_new_concrete_edges > 0) | .seed_class] | unique | length) as $eff_classes |
+		{
+			run_fingerprint: $fingerprint,
+			seed_order: ($seed_order | split(",")),
+			mode: $mode,
+			solver_timeout_ms: $solver_timeout_ms,
+			seed_count: $n,
+			mean_symbolic_bytes: (if $n > 0 then (($sum_sym / $n) * 1000 | round / 1000) else 0 end),
+			mean_symbolic_ratio: (if $sum_tot > 0 then (($sum_sym / $sum_tot) * 1000000 | round / 1000000) else 0 end),
+			mean_wall_ms: (if $n > 0 then (($sum_wall / $n) * 1000 | round / 1000) else 0 end),
+			max_wall_ms: $max_wall,
+			mean_solver_ms: (if ($solvers | length) > 0 then ((($solvers | add) / ($solvers | length)) * 1000 | round / 1000) else null end),
+			solver_observed_count: ($solvers | length),
+			timeout_count: $to_cnt,
+			timeout_rate: (if $n > 0 then (($to_cnt / $n) * 10000 | round / 10000) else 0 end),
+			total_generated: $tot_gen,
+			total_distinct_generated: $tot_dist,
+			total_poison_eligible: $tot_val,
+			overall_poison_eligible_rate: (if $tot_gen > 0 then (($tot_val / $tot_gen) * 1000000 | round / 1000000) else 0 end),
+			total_stable_new_concrete_edges: $tot_edges,
+			classes_with_effective_candidates: $eff_classes,
+			runs: $runs
+		}' >"$out_summary_json"
+}
+
 run_one_mode_timeout() {
 	local sel_mode="$1"
 	local timeout_ms="$2"
@@ -228,217 +417,23 @@ run_one_mode_timeout() {
 	IFS=',' read -r -a ordered_seed_entries <<<"$seed_order"
 
 	: >"$out_runs_ndjson"
-	local sum_wall_ms=0 max_wall_ms=0 sum_solver_us=0 solver_observed_count=0 sum_sym_bytes=0 sum_total_bytes=0
-	local timeout_cnt=0 total_gen=0 total_distinct=0 total_valid=0 total_new_edges=0 eff_classes=0
-
-	for entry in "${ordered_seed_entries[@]}"; do
-		local sclass="${entry%%:*}"
-		local sfile="${entry#*:}"
-		local spath="$SEED_DIR/$sfile"
-		local ssha
-		ssha="$(sha256sum "$spath" | awk '{print $1}')"
-		local rdir="$WORK_DIR/sweep/${sel_mode}_${timeout_ms}ms/${sclass}"
-		local cand_out="$rdir/raw_cands"
-		local valid_dir="$rdir/valid_cands"
-		local stats_json="$rdir/stats.json"
-		mkdir -p "$cand_out" "$valid_dir"
-
-		local pm pt
-		alloc_port_pair pm pt
-		render_named_conf "$rdir/state" "$pt" "$pm" "$rdir/named.conf"
-
-		local t0 t1 wall_ms rc=0 timed_out=0
-		t0="$(now_ms)"
-		timeout -k 3 "$SEED_TIMEOUT_SEC" \
-			env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$SYM_LD" \
-			NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$pt" \
-			NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS" \
-			SYMCC_OUTPUT_DIR="$cand_out" \
-			SYMCC_SELECTIVE_MODE="$sel_mode" \
-			SYMCC_SOLVER_TIMEOUT_MS="$timeout_ms" \
-			SYMCC_RANDOM_SEED="$RANDOM_SEED" \
-			SYMCC_SELECTIVE_STATS_FILE="$stats_json" \
-			"$NAMED_SYM" -n 1 -g -c "$rdir/named.conf" -A "resolver-afl-symcc:127.0.0.1:$pm" \
-			<"$spath" >"$rdir/out" 2>"$rdir/err" || rc=$?
-		t1="$(now_ms)"
-		wall_ms=$((t1 - t0))
-		if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-			timed_out=1
-			timeout_cnt=$((timeout_cnt + 1))
-		fi
-
-		local sym_b=0 tot_b=0 cstr=0 solver_us=null solver_observed=0
-		if [ -f "$stats_json" ]; then
-			sym_b="$(jq -r '.symbolic_bytes // 0' "$stats_json")"
-			tot_b="$(jq -r '.total_bytes // 0' "$stats_json")"
-			cstr="$(jq -r '.constraints // 0' "$stats_json")"
-			if [ "$(jq -r '.solver_time_us | type' "$stats_json")" = "number" ]; then
-				solver_us="$(jq -r '.solver_time_us' "$stats_json")"
-				solver_observed=1
-			fi
-		fi
-		if [ "$tot_b" -eq 0 ]; then
-			tot_b="$(stat -c %s "$spath")"
-		fi
-
-		# Deduplicate distinct-from-parent candidates and validate with validatePoisonEligible
-		local raw_cnt=0 distinct_cnt=0 valid_cnt=0
-		local seen_file="$rdir/seen.sha"
-		: >"$seen_file"
-		for cf in "$cand_out"/*; do
-			[ -f "$cf" ] || continue
-			raw_cnt=$((raw_cnt + 1))
-			local csha
-			csha="$(sha256sum "$cf" | awk '{print $1}')"
-			[ "$csha" = "$ssha" ] && continue
-			if grep -Fq "$csha" "$seen_file"; then
-				continue
-			fi
-			printf '%s\n' "$csha" >>"$seen_file"
-			distinct_cnt=$((distinct_cnt + 1))
-			if "$VALIDATOR_BIN" --validate "$cf" >/dev/null 2>&1; then
-				valid_cnt=$((valid_cnt + 1))
-				cp "$cf" "$valid_dir/$(printf '%05d' "$valid_cnt")_${csha:0:12}.dst1"
-			fi
+	local rseed entry sclass sfile
+	for rseed in "${RANDOM_SEEDS[@]}"; do
+		for entry in "${ordered_seed_entries[@]}"; do
+			sclass="${entry%%:*}"
+			sfile="${entry#*:}"
+			run_single_rq1_trial "$sel_mode" "$timeout_ms" "$sclass" "$sfile" "$rseed" "$timeout_ms" "$out_runs_ndjson"
 		done
-
-		local new_edges=0
-		if [ "$valid_cnt" -gt 0 ]; then
-			measure_c3_intersection "$valid_dir" "$rdir/showmap" "$rdir/c3.edges"
-			new_edges="$(comm -23 "$rdir/c3.edges" "$WORK_DIR/b5/$sclass/b5.edges" | wc -l)"
-		fi
-		if [ "$new_edges" -gt 0 ]; then
-			eff_classes=$((eff_classes + 1))
-		fi
-
-		sum_wall_ms=$((sum_wall_ms + wall_ms))
-		[ "$wall_ms" -gt "$max_wall_ms" ] && max_wall_ms="$wall_ms"
-		if [ "$solver_observed" -eq 1 ]; then
-			sum_solver_us="$(awk -v a="$sum_solver_us" -v b="$solver_us" 'BEGIN { printf "%.0f", a+b }')"
-			solver_observed_count=$((solver_observed_count + 1))
-		fi
-		sum_sym_bytes=$((sum_sym_bytes + sym_b))
-		sum_total_bytes=$((sum_total_bytes + tot_b))
-		total_gen=$((total_gen + raw_cnt))
-		total_distinct=$((total_distinct + distinct_cnt))
-		total_valid=$((total_valid + valid_cnt))
-		total_new_edges=$((total_new_edges + new_edges))
-
-		local valid_rate="0"
-		if [ "$raw_cnt" -gt 0 ]; then
-			valid_rate="$(awk -v v="$valid_cnt" -v g="$raw_cnt" 'BEGIN { printf "%.6f", v/g }')"
-		fi
-		local solver_ms
-		if [ "$solver_observed" -eq 1 ]; then
-			solver_ms="$(awk -v u="$solver_us" 'BEGIN { printf "%.3f", u/1000.0 }')"
-		else
-			solver_ms="null"
-		fi
-
-		jq -cn \
-			--arg mode "$sel_mode" \
-			--argjson solver_timeout_ms "$timeout_ms" \
-			--arg seed_class "$sclass" \
-			--arg seed_sha256 "$ssha" \
-			--argjson total_bytes "$tot_b" \
-			--argjson symbolic_bytes "$sym_b" \
-			--argjson wall_ms "$wall_ms" \
-			--argjson timed_out "$([ "$timed_out" -eq 1 ] && echo true || echo false)" \
-			--argjson exit_code "$rc" \
-			--argjson solver_ms "$solver_ms" \
-			--argjson solver_metric_observed "$([ "$solver_observed" -eq 1 ] && echo true || echo false)" \
-			--argjson constraints "$cstr" \
-			--argjson total_generated "$raw_cnt" \
-			--argjson distinct_generated "$distinct_cnt" \
-			--argjson poison_eligible_count "$valid_cnt" \
-			--argjson poison_eligible_rate "$valid_rate" \
-			--argjson stable_new_concrete_edges "$new_edges" \
-			'{
-				mode: $mode,
-				solver_timeout_ms: $solver_timeout_ms,
-				seed_class: $seed_class,
-				seed_sha256: $seed_sha256,
-				total_bytes: $total_bytes,
-				symbolic_bytes: $symbolic_bytes,
-				wall_ms: $wall_ms,
-				timed_out: $timed_out,
-				exit_code: $exit_code,
-				solver_ms: $solver_ms,
-				solver_metric_observed: $solver_metric_observed,
-				constraints: $constraints,
-				total_generated: $total_generated,
-				distinct_generated: $distinct_generated,
-				poison_eligible_count: $poison_eligible_count,
-				poison_eligible_rate: $poison_eligible_rate,
-				stable_new_concrete_edges: $stable_new_concrete_edges
-			}' >>"$out_runs_ndjson"
-
-		log "  [${sel_mode}][${timeout_ms}ms][${sclass}] wall=${wall_ms}ms timeout=${timed_out} solver=${solver_ms}ms raw=${raw_cnt} valid=${valid_cnt} new_edges=${new_edges}"
 	done
-
-	local n=5
-	local mean_wall_ms mean_solver_ms mean_sym_b sym_ratio timeout_rate valid_rate_all
-	mean_wall_ms="$(awk -v s="$sum_wall_ms" -v n="$n" 'BEGIN { printf "%.3f", s/n }')"
-	if [ "$solver_observed_count" -gt 0 ]; then
-		mean_solver_ms="$(awk -v u="$sum_solver_us" -v n="$solver_observed_count" 'BEGIN { printf "%.3f", (u/1000.0)/n }')"
-	else
-		mean_solver_ms="null"
-	fi
-	mean_sym_b="$(awk -v s="$sum_sym_bytes" -v n="$n" 'BEGIN { printf "%.3f", s/n }')"
-	sym_ratio="$(awk -v s="$sum_sym_bytes" -v t="$sum_total_bytes" 'BEGIN { printf "%.6f", (t>0)?(s/t):0 }')"
-	timeout_rate="$(awk -v c="$timeout_cnt" -v n="$n" 'BEGIN { printf "%.4f", c/n }')"
-	valid_rate_all="$(awk -v v="$total_valid" -v g="$total_gen" 'BEGIN { printf "%.6f", (g>0)?(v/g):0 }')"
-
-	jq -n \
-		--arg mode "$sel_mode" \
-		--arg fingerprint "$fingerprint" \
-		--arg seed_order "$seed_order" \
-		--argjson solver_timeout_ms "$timeout_ms" \
-		--argjson seed_count "$n" \
-		--argjson mean_symbolic_bytes "$mean_sym_b" \
-		--argjson mean_symbolic_ratio "$sym_ratio" \
-		--argjson mean_wall_ms "$mean_wall_ms" \
-		--argjson max_wall_ms "$max_wall_ms" \
-		--argjson mean_solver_ms "$mean_solver_ms" \
-		--argjson solver_observed_count "$solver_observed_count" \
-		--argjson timeout_count "$timeout_cnt" \
-		--argjson timeout_rate "$timeout_rate" \
-		--argjson total_generated "$total_gen" \
-		--argjson total_distinct_generated "$total_distinct" \
-		--argjson total_poison_eligible "$total_valid" \
-		--argjson overall_poison_eligible_rate "$valid_rate_all" \
-		--argjson total_stable_new_concrete_edges "$total_new_edges" \
-		--argjson classes_with_effective_candidates "$eff_classes" \
-		--slurpfile runs "$out_runs_ndjson" \
-		'{
-			run_fingerprint: $fingerprint,
-			seed_order: ($seed_order | split(",")),
-			mode: $mode,
-			solver_timeout_ms: $solver_timeout_ms,
-			seed_count: $seed_count,
-			mean_symbolic_bytes: $mean_symbolic_bytes,
-			mean_symbolic_ratio: $mean_symbolic_ratio,
-			mean_wall_ms: $mean_wall_ms,
-			max_wall_ms: $max_wall_ms,
-			mean_solver_ms: $mean_solver_ms,
-			solver_observed_count: $solver_observed_count,
-			timeout_count: $timeout_count,
-			timeout_rate: $timeout_rate,
-			total_generated: $total_generated,
-			total_distinct_generated: $total_distinct_generated,
-			total_poison_eligible: $total_poison_eligible,
-			overall_poison_eligible_rate: $overall_poison_eligible_rate,
-			total_stable_new_concrete_edges: $total_stable_new_concrete_edges,
-			classes_with_effective_candidates: $classes_with_effective_candidates,
-			runs: $runs
-		}' >"$out_summary_json"
+	summarize_mode_timeout_runs "$sel_mode" "$timeout_ms" "$out_runs_ndjson" "$out_summary_json" "$fingerprint" "$seed_order"
 }
 
-log "Step 2/3: Sweeping SYMCC_SOLVER_TIMEOUT_MS in {$TIMEOUTS_CSV} ms under dst1_response_sections"
+log "Step 2/3: Sweeping SYMCC_SOLVER_TIMEOUT_MS in {$TIMEOUTS_CSV} ms across random seeds {$RANDOM_SEEDS_CSV} under dst1_response_sections (paired blocks)"
 IFS=',' read -r -a TIMEOUTS <<< "$TIMEOUTS_CSV"
 mapfile -t TIMEOUTS < <(experiment_seeded_shuffle "$RANDOM_SEED" "${TIMEOUTS[@]}")
 timeout_order="$(IFS=,; printf '%s' "${TIMEOUTS[*]}")"
 SWEEP_SUMMARY_FILES=()
+MISSING_TIMEOUTS=()
 for tms in "${TIMEOUTS[@]}"; do
 	rfile="$WORK_DIR/sweep_runs_${tms}.ndjson"
 	sfile="$WORK_DIR/sweep_summary_${tms}.json"
@@ -461,18 +456,56 @@ for tms in "${TIMEOUTS[@]}"; do
 			[ ! -d "$WORK_DIR/sweep/dst1_response_sections_${tms}ms" ] ||
 				mv "$WORK_DIR/sweep/dst1_response_sections_${tms}ms" "$stale_dir/"
 		fi
-		run_one_mode_timeout "dst1_response_sections" "$tms" "$rfile" "$sfile" "$fingerprint"
-		jq -n --arg fingerprint "$fingerprint" \
-			--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-			'{schema_version:1, fingerprint:$fingerprint, generated_utc:$generated_utc}' \
-			>"$manifest_file"
+		: >"$rfile"
+		MISSING_TIMEOUTS+=("$tms")
 	fi
 	SWEEP_SUMMARY_FILES+=("$sfile")
 done
 
-log "Step 3/3: Measuring dst1_response_full at 500ms to complete 4-granularity Table 2 comparison with frozen Phase 2 report"
-gran_full_fingerprint="$(rq1_run_fingerprint "dst1_response_full" 500)"
-run_one_mode_timeout "dst1_response_full" 500 "$WORK_DIR/gran_response_full_runs.ndjson" "$WORK_DIR/gran_response_full_summary.json" "$gran_full_fingerprint"
+if [ "${#MISSING_TIMEOUTS[@]}" -gt 0 ]; then
+	# Execute paired (seed_class x random_seed) blocks with deterministic shuffled timeout order inside each block.
+	BLOCKS=()
+	block_idx=0
+	for rseed in "${RANDOM_SEEDS[@]}"; do
+		for entry in "${SEEDS[@]}"; do
+			block_idx=$((block_idx + 1))
+			BLOCKS+=("${block_idx}|${rseed}|${entry}")
+		done
+	done
+	mapfile -t ORDERED_BLOCKS < <(experiment_seeded_shuffle "$RANDOM_SEED" "${BLOCKS[@]}")
+	for blk in "${ORDERED_BLOCKS[@]}"; do
+		IFS='|' read -r bidx rseed entry <<<"$blk"
+		sclass="${entry%%:*}"
+		sfile="${entry#*:}"
+		block_shuffle_seed=$(((rseed * 131 + bidx * 17) % 32768))
+		mapfile -t block_timeouts < <(experiment_seeded_shuffle "$block_shuffle_seed" "${MISSING_TIMEOUTS[@]}")
+		block_order_csv="$(IFS=,; printf '%s' "${block_timeouts[*]}")"
+		for tms in "${block_timeouts[@]}"; do
+			rfile="$WORK_DIR/sweep_runs_${tms}.ndjson"
+			run_single_rq1_trial "dst1_response_sections" "$tms" "$sclass" "$sfile" "$rseed" "$block_order_csv" "$rfile"
+		done
+	done
+	for tms in "${MISSING_TIMEOUTS[@]}"; do
+		rfile="$WORK_DIR/sweep_runs_${tms}.ndjson"
+		sfile="$WORK_DIR/sweep_summary_${tms}.json"
+		fingerprint="$(rq1_run_fingerprint "dst1_response_sections" "$tms")"
+		manifest_file="$WORK_DIR/sweep_manifest_${tms}.json"
+		seed_order="$(experiment_seeded_shuffle "$(((RANDOM_SEED + tms) % 32768))" "${SEEDS[@]}" | paste -sd, -)"
+		summarize_mode_timeout_runs "dst1_response_sections" "$tms" "$rfile" "$sfile" "$fingerprint" "$seed_order"
+		jq -n --arg fingerprint "$fingerprint" \
+			--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+			'{schema_version:1, fingerprint:$fingerprint, generated_utc:$generated_utc}' \
+			>"$manifest_file"
+	done
+fi
+
+if [ "$SKIP_GRANULARITY" -eq 0 ]; then
+	log "Step 3/3: Measuring dst1_response_full at 500ms to complete 4-granularity Table 2 comparison with frozen Phase 2 report"
+	gran_full_fingerprint="$(rq1_run_fingerprint "dst1_response_full" 500)"
+	run_one_mode_timeout "dst1_response_full" 500 "$WORK_DIR/gran_response_full_runs.ndjson" "$WORK_DIR/gran_response_full_summary.json" "$gran_full_fingerprint"
+else
+	log "Step 3/3: Skipping dst1_response_full granularity comparison (--skip-granularity)"
+fi
 
 cat "${SWEEP_SUMMARY_FILES[@]}" >"$WORK_DIR/all_sweep_summaries.ndjson"
 
@@ -482,7 +515,7 @@ GRAN_JSON="$OUT_DIR/rq1_granularity_comparison.json"
 GRAN_TSV="$OUT_DIR/rq1_granularity_comparison.tsv"
 
 jq -n \
-	--arg schema_version "rq1-solver-timeout-sensitivity/v1" \
+	--arg schema_version "rq1-solver-timeout-sensitivity/v2" \
 	--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 	--arg target "bind9" \
 	--arg tag "v9.20.22" \
@@ -492,7 +525,8 @@ jq -n \
 	--argjson seed_timeout_sec "$SEED_TIMEOUT_SEC" \
 	--argjson reply_timeout_ms "$REPLY_TIMEOUT_MS" \
 	--argjson random_seed "$RANDOM_SEED" \
-		--arg timeout_order "$timeout_order" \
+	--arg random_seeds_csv "$RANDOM_SEEDS_CSV" \
+	--arg timeout_order "$timeout_order" \
 	--argjson unchanged_seed_negative_control_max_noise "$MAX_NEG_NOISE" \
 	--slurpfile negative_controls "$NEG_CTRL_NDJSON" \
 	--slurpfile thresholds "$WORK_DIR/all_sweep_summaries.ndjson" \
@@ -506,8 +540,9 @@ jq -n \
 			seed_timeout_sec: $seed_timeout_sec,
 			reply_timeout_ms: $reply_timeout_ms,
 			random_seed: $random_seed,
+			random_seeds: ($random_seeds_csv | split(",") | map(tonumber)),
 			timeout_order: ($timeout_order | split(",")),
-			randomization_policy: "deterministic_seeded_timeout_and_seed_class_order",
+			randomization_policy: "deterministic_paired_block_timeout_shuffle",
 			edge_comparison_protocol: "intersection(3x afl-showmap -e -C -i distinct_valid_candidates) \\ union(5x afl-showmap -e -C -i 4x_seed)"
 		},
 		phase2_frozen_reference: {
@@ -516,7 +551,26 @@ jq -n \
 		},
 		unchanged_seed_negative_control_max_noise: $unchanged_seed_negative_control_max_noise,
 		negative_controls: $negative_controls,
-		thresholds: $thresholds
+		thresholds: $thresholds,
+		paired_blocks: (
+			[$thresholds[].runs[]]
+			| group_by([.seed_class, .random_seed])
+			| map({
+				seed_class: .[0].seed_class,
+				random_seed: .[0].random_seed,
+				block_timeout_order: .[0].block_timeout_order,
+				trials: (sort_by(.solver_timeout_ms) | map({
+					solver_timeout_ms,
+					wall_ms,
+					solver_ms,
+					timed_out,
+					total_generated,
+					distinct_generated,
+					poison_eligible_count,
+					stable_new_concrete_edges
+				}))
+			})
+		)
 	}' >"$SENS_JSON"
 
 {
@@ -532,42 +586,44 @@ jq -n \
 	' "$SENS_JSON"
 } >"$SENS_TSV"
 
-# Combine frozen Phase 2 (full, dst1_response_sections, dst1_response_rdata) + newly measured dst1_response_full (all at 500ms)
-jq -n \
-	--arg schema_version "rq1-granularity-comparison/v1" \
-	--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-	--arg phase2_report_sha256 "$(sha256sum "$PHASE2_JSON" | awk '{print $1}')" \
-	--argjson negative_control_max_noise "$MAX_NEG_NOISE" \
-	--slurpfile p2 "$PHASE2_JSON" \
-	--slurpfile rf "$WORK_DIR/gran_response_full_summary.json" \
-	--slurpfile rs500 "$WORK_DIR/sweep_summary_500.json" \
-	'{
-		schema_version: $schema_version,
-		generated_utc: $generated_utc,
-		solver_timeout_ms: 500,
-		negative_control_max_noise: $negative_control_max_noise,
-		phase2_frozen_reference_sha256: $phase2_report_sha256,
-		granularities: [
-			($p2[0].task51_full_vs_selective.summary_by_mode.full + {source: "frozen_phase2_go_no_go.json"}),
-			($rf[0] | del(.runs) + {source: "measured_rq1_task51"}),
-			($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_sections + {source: "frozen_phase2_go_no_go.json"}),
-			($rs500[0] | del(.runs) + {source: "measured_rq1_task51_recheck"}),
-			($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_rdata + {source: "frozen_phase2_go_no_go.json"})
-		]
-	}' >"$GRAN_JSON"
+if [ "$SKIP_GRANULARITY" -eq 0 ] && [ -s "$WORK_DIR/gran_response_full_summary.json" ] && [ -s "$WORK_DIR/sweep_summary_500.json" ]; then
+	# Combine frozen Phase 2 (full, dst1_response_sections, dst1_response_rdata) + newly measured dst1_response_full (all at 500ms)
+	jq -n \
+		--arg schema_version "rq1-granularity-comparison/v1" \
+		--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+		--arg phase2_report_sha256 "$(sha256sum "$PHASE2_JSON" | awk '{print $1}')" \
+		--argjson negative_control_max_noise "$MAX_NEG_NOISE" \
+		--slurpfile p2 "$PHASE2_JSON" \
+		--slurpfile rf "$WORK_DIR/gran_response_full_summary.json" \
+		--slurpfile rs500 "$WORK_DIR/sweep_summary_500.json" \
+		'{
+			schema_version: $schema_version,
+			generated_utc: $generated_utc,
+			solver_timeout_ms: 500,
+			negative_control_max_noise: $negative_control_max_noise,
+			phase2_frozen_reference_sha256: $phase2_report_sha256,
+			granularities: [
+				($p2[0].task51_full_vs_selective.summary_by_mode.full + {source: "frozen_phase2_go_no_go.json"}),
+				($rf[0] | del(.runs) + {source: "measured_rq1_task51"}),
+				($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_sections + {source: "frozen_phase2_go_no_go.json"}),
+				($rs500[0] | del(.runs) + {source: "measured_rq1_task51_recheck"}),
+				($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_rdata + {source: "frozen_phase2_go_no_go.json"})
+			]
+		}' >"$GRAN_JSON"
 
-{
-	printf 'mode\tsource\tmean_symbolic_bytes\tmean_symbolic_ratio\tmean_wall_ms\tmax_wall_ms\tmean_solver_ms\ttimeout_rate\ttotal_generated\ttotal_poison_eligible\toverall_poison_eligible_rate\ttotal_stable_new_concrete_edges\tclasses_with_effective_candidates\n'
-	jq -r '
-		.granularities[] |
-		[
-			.mode, .source, .mean_symbolic_bytes, .mean_symbolic_ratio,
-			.mean_wall_ms, .max_wall_ms, .mean_solver_ms, .timeout_rate,
-			.total_generated, .total_poison_eligible, .overall_poison_eligible_rate,
-			.total_stable_new_concrete_edges, .classes_with_effective_candidates
-		] | @tsv
-	' "$GRAN_JSON"
-} >"$GRAN_TSV"
+	{
+		printf 'mode\tsource\tmean_symbolic_bytes\tmean_symbolic_ratio\tmean_wall_ms\tmax_wall_ms\tmean_solver_ms\ttimeout_rate\ttotal_generated\ttotal_poison_eligible\toverall_poison_eligible_rate\ttotal_stable_new_concrete_edges\tclasses_with_effective_candidates\n'
+		jq -r '
+			.granularities[] |
+			[
+				.mode, .source, .mean_symbolic_bytes, .mean_symbolic_ratio,
+				.mean_wall_ms, .max_wall_ms, .mean_solver_ms, .timeout_rate,
+				.total_generated, .total_poison_eligible, .overall_poison_eligible_rate,
+				.total_stable_new_concrete_edges, .classes_with_effective_candidates
+			] | @tsv
+		' "$GRAN_JSON"
+	} >"$GRAN_TSV"
+fi
 
 log "Wrote RQ1 artifacts:"
 log "  $SENS_JSON"
