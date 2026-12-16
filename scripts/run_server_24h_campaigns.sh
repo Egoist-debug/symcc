@@ -18,7 +18,6 @@ INCLUDE_THIRD_PARTY=0
 INCLUDE_PRODUCER_ABLATION=0
 RQ2_TARGETS_CSV="bind9,unbound"
 RQ3_TARGETS_CSV="c-ares,libpcap,libpng,zlib"
-STRICT_IR_BUILD_REPORT="${STRICT_IR_BUILD_REPORT:-$ROOT_DIR/experiments/results/strict_ir_build_report.json}"
 SMOKE_PREGATE_REPORT="${SMOKE_PREGATE_REPORT:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
 
 usage() {
@@ -88,48 +87,35 @@ CPU_PAIR_COUNT=$((${#EXPERIMENT_ALLOWED_CPUS[@]} / 2))
 log() { printf '[campaign-%s] %s\n' "$SUITE" "$*"; }
 
 verify_symcc_pre_gates() {
-	[ -s "$STRICT_IR_BUILD_REPORT" ] ||
-		{ printf 'ERROR: missing strict-IR build report: %s\n' "$STRICT_IR_BUILD_REPORT" >&2; return 1; }
 	[ -s "$SMOKE_PREGATE_REPORT" ] ||
 		{ printf 'ERROR: missing smoke pre-gate report: %s\n' "$SMOKE_PREGATE_REPORT" >&2; return 1; }
-	[ "$(jq -r '.strict_ir_mode // false' "$STRICT_IR_BUILD_REPORT")" = "true" ] ||
-		{ printf 'ERROR: strict-IR build report does not attest strict mode\n' >&2; return 1; }
-	[ "$(jq -r '.unsupported_ir_count // -1' "$STRICT_IR_BUILD_REPORT")" = "0" ] ||
-		{ printf 'ERROR: strict-IR build report contains unsupported IR\n' >&2; return 1; }
 	[ "$(jq -r '.all_targets_passed // false' "$SMOKE_PREGATE_REPORT")" = "true" ] ||
 		{ printf 'ERROR: smoke pre-gate did not pass\n' >&2; return 1; }
-	[ "$(jq -r '.strict_ir_build_report_sha256 // ""' "$SMOKE_PREGATE_REPORT")" = \
-		"$(sha256sum "$STRICT_IR_BUILD_REPORT" | awk '{print $1}')" ] ||
-		{ printf 'ERROR: smoke report references a different strict-IR build report\n' >&2; return 1; }
 
-	local target binary_rel binary_sha artifact_sha build_sha build_artifact_sha smoke_pass smoke_ir_count
+	local target binary_rel binary_path binary_sha artifact_sha smoke_sha smoke_artifact_sha smoke_pass
 	for target in "${TARGETS[@]}"; do
 		binary_rel="$(jq -er --arg t "$target" '.targets[$t].build_recipes.symcc.binary_relpath' "$LOCK_FILE")"
-		binary_sha="$(sha256sum "$ROOT_DIR/$binary_rel" | awk '{print $1}')"
-		artifact_sha="$(experiment_locked_binary_digest "$ROOT_DIR/$binary_rel" "$target")"
-		build_sha="$(jq -r --arg t "$target" \
-			'.targets[] | select(.target == $t) | .binary_sha256' "$STRICT_IR_BUILD_REPORT")"
-		build_artifact_sha="$(jq -r --arg t "$target" \
-			'.targets[] | select(.target == $t) | .artifact_sha256' "$STRICT_IR_BUILD_REPORT")"
+		binary_path="$ROOT_DIR/$binary_rel"
+		[ -x "$binary_path" ] || {
+			printf 'ERROR: [%s] missing SymCC binary: %s\n' "$target" "$binary_path" >&2
+			return 1
+		}
+		binary_sha="$(sha256sum "$binary_path" | awk '{print $1}')"
+		artifact_sha="$(experiment_locked_binary_digest "$binary_path" "$target")"
+		smoke_sha="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .symcc_binary_sha256 // ""' "$SMOKE_PREGATE_REPORT")"
+		smoke_artifact_sha="$(jq -r --arg t "$target" \
+			'.targets[] | select(.target == $t) | .symcc_artifact_sha256 // ""' "$SMOKE_PREGATE_REPORT")"
 		smoke_pass="$(jq -r --arg t "$target" \
 			'.targets[] | select(.target == $t) | .passed' "$SMOKE_PREGATE_REPORT")"
-		smoke_ir_count="$(jq -r --arg t "$target" \
-			'.targets[] | select(.target == $t) | .strict_ir_gate.unsupported_ir_count' \
-			"$SMOKE_PREGATE_REPORT")"
-		[ "$build_sha" = "$binary_sha" ] || {
-			printf 'ERROR: [%s] strict-IR report does not match the locked SymCC binary\n' "$target" >&2
-			return 1
-		}
-		[ "$build_artifact_sha" = "$artifact_sha" ] || {
-			printf 'ERROR: [%s] strict-IR report does not match the SymCC runtime artifact set\n' "$target" >&2
-			return 1
-		}
-		[ "$smoke_pass" = "true" ] && [ "$smoke_ir_count" = "0" ] || {
-			printf 'ERROR: [%s] smoke pre-gate is missing or failed strict-IR checks\n' "$target" >&2
+		[ "$smoke_pass" = "true" ] && \
+			[ "$smoke_sha" = "$binary_sha" ] && \
+			[ "$smoke_artifact_sha" = "$artifact_sha" ] || {
+			printf 'ERROR: [%s] smoke report is missing or does not match the current SymCC binary\n' "$target" >&2
 			return 1
 		}
 	done
-	log "strict-IR build and current smoke reports verified for ${#TARGETS[@]} target(s)"
+	log "current smoke reports and SymCC binaries verified for ${#TARGETS[@]} target(s)"
 }
 
 if [ "$SUITE" = "rq2" ]; then

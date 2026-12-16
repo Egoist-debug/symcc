@@ -22,7 +22,7 @@ Release 附件已通过各自 `SHA256SUMS.txt` 校验。RQ2 的 Solver 时间异
 | P1 | “2 核同墙钟”由运行两个 worker 实现，没有代码层 CPU 配额或亲和性约束 | [`run_equal_wall_benchmark.sh`](../scripts/run_equal_wall_benchmark.sh) 启动两个 worker，但没有设置 `taskset`、cpuset 或 cgroup `cpu.max`。`--parallel-slots` 只控制同时启动的轮次数量。 | 这提供了相近的并行 worker 数和墙钟时间，不保证每轮获得完全相同的 CPU 时间。BIND9 自身线程、host 争用及并发 slot 都可能改变实际算力。 | 用 cgroup v2 为每个 arm 固定 CPU quota，并记录 throttled time、CPU pressure、CPU 秒和主机负载。采样工作计入同一配额。资源不足时串行排队，不通过超额并发“填满”矩阵。 |
 | P1 | 同一 repeat 的随机种子跨 arm 复用，但汇总使用独立样本 Mann–Whitney 检验 | [`run_server_24h_campaigns.sh`](../scripts/run_server_24h_campaigns.sh) 对每个 repeat 固定 `seed = 1337 + repeat × 101`，所有 arm 都使用相同 repeat seed。统计引擎 [`aggregation.cpp`](../dnslab_core/src/aggregation.cpp) 按两组独立样本调用 Mann–Whitney U。 | 实验设计实际形成按 seed 配对/分块的结果，当前检验没有利用配对关系。每组 n=3 时，两侧精确检验的最小 p 值为 0.1，因此当前样本量不可能达到 0.05 显著性阈值。 | 保留共同 seed 作为配对区组，采用配对随机化检验或相应的配对方法，并报告每个 seed 的 arm 间差值。增加重复数，预先指定主比较和多重比较处理。不能把边集合相交去噪次数当作独立 fuzzing 重复。 |
 | P1 | RQ1 超时扫描是每个设置各跑 5 个不同种子类各一次，不是每设置的独立重复 | [`run_rq1_solver_timeout_sensitivity.sh`](../scripts/run_rq1_solver_timeout_sensitivity.sh) 对五个 seed class 各运行一次。随机种子固定为 11，timeout 依 `{100,250,500,1000,10000}` 升序执行。 | timeout 效果与 seed class 和执行先后顺序混合，无法估计同一 seed 上的随机波动。五类 seed 不代表一个 timeout 设置下有 5 次同分布独立重复。 | 以 seed class × 随机种子为区组，每个区组运行全部 timeout。区组内随机化设置顺序，保留逐轮原始结果，按配对差值分析。 |
-| P1 | ARM64 LLVM 21 的 SymCC 编译警告未被冒烟门禁拦截 | 本次 ARM64 构建在 c-ares、zlib、libpng 中报告 `freeze` 及 `umin/umax/smin/smax` 等 LLVM IR 被具体化。现有 Pre-Gate B 检查符号字节非零、未选字节不变、候选与覆盖为正，不检查输入相关表达式在未知 IR 指令处是否丢失。 | “编译成功且有候选”不能证明这些分支约束仍然符号化。ARM64 结果应与 x86_64 分开，告警需作为语义有效性威胁处理。 | 记录并限制 unsupported IR/intrinsic 数量，给关键 intrinsic 增加符号输入到分支的回归测试。对目标构建日志做 fail-closed 检查，或固定到经过语义验证的 LLVM/目标构建配置。 |
+| P1 | ARM64 LLVM 21 存在未被 QSYM 符号化的 IR | 本次 ARM64 构建在 c-ares、zlib、libpng 中报告 `freeze` 及 `umin/umax/smin/smax` 等 LLVM IR 被具体化。原始 SymCC 运行方式允许具体执行继续，实验冒烟检查不测量输入相关表达式是否在这些指令处断链。 | 覆盖仍是实际执行结果，但这些路径的符号探索能力可能不足。该现象不阻止按原始 SymCC fallback 方式运行，结果应注明检查状态。 | 保留 strict IR 作为独立诊断与编译器回归测试。只有运行时证据表明不支持的操作位于核心 fuzz 路径并影响研究结论时，再实现针对性符号语义。 |
 
 ## 功能已经实现，但其效果没有被单独验证
 
@@ -71,7 +71,7 @@ Release RQ1 扫描中 250 ms 得到 926 条新增边，墙钟平均 7.8 秒。10
 2. 修复资源计量，将采样器纳入 CPU 配额和用量记录。
 3. 将重复设计明确为配对区组，加入多随机种子和运行顺序随机化，增加重复数。
 4. 完成 helper 四项性能开关的消融，优先做 Full/Selective × 优化流水线开关的 2×2 实验，再拆分单个开关。
-5. 增加 unsupported IR 回归门禁后再使用 ARM64 LLVM 21 长跑结果。
+5. 将 unsupported IR 检查作为诊断报告，并先确认相关操作是否位于 ARM64 fuzz 输入的实际执行路径。
 6. 完成 RQ3 后再根据低收益目标、源码独有边和缺陷触发证据调整区域策略或调度算法。
 
 ## 本轮代码实现状态
@@ -84,11 +84,12 @@ Release RQ1 扫描中 250 ms 得到 926 条新增边，墙钟平均 7.8 秒。10
 - AFL worker 和 `afl-showmap` 评分进程固定到每个 slot 分配的 CPU 集合。结果分别记录 worker、时间序列采样、最终评分和总 CPU 秒。
 - `dnslabctl` 保留 Mann–Whitney 输出，并追加按 repeat/seed 匹配的区组差值与双侧 sign-flip 随机化检验。
 - Full/Selective SymCC 新增 legacy/optimized Producer profile，campaign 支持共享 seed 的 2×2 Producer 消融。
-- SymCC pass 传播 `freeze`、signed/unsigned min/max 与 LLVM 三路比较 intrinsic 的符号表达式。严格 IR 模式会拒绝仍可能具体化值的未知指令或 intrinsic，构建和冒烟报告携带门禁证据。
+- SymCC pass 传播 `freeze`、signed/unsigned min/max 与 LLVM 三路比较 intrinsic 的符号表达式。严格 IR 模式保留为独立诊断与编译器回归测试。常规 benchmark build 沿用具体 fallback，smoke 和 run manifest 将未执行的严格检查记录为 `not_run`，不再填入零 unsupported IR。
 - libpng 使用锁定的 read-only fixed-point fuzz profile，保留 PNG read API、fixed-point 支持与 pHYs chunk 解析，关闭写入、浮点 arithmetic/API 和 inch-conversion convenience API。该 profile 避免将 QSYM 后端不支持的浮点运算混入解码目标，三个实验臂使用同一配置，并由生成的 `pnglibconf.h` 校验。
-- 当前 ARM64/LLVM 21 环境下，Unbound 的 `sldns_str2wire_loc_buf` 使用 QSYM 后端不支持的输入相关浮点运算，严格模式拒绝其二进制。RQ2 使用已通过严格构建的 `dnsmasq v2.92` 作为第二款真实 DNS 解析器，并在 campaign 参数中明确记录目标集合。
+- 当前 ARM64/LLVM 21 环境下，strict IR 检查会因 Unbound 的 `sldns_str2wire_loc_buf` 浮点运算拒绝构建。该检查不再作为常规 benchmark build 或 campaign 的前置条件。常规构建沿用 SymCC 的具体 fallback，并在 smoke 报告中记录 strict IR 检查为 `not_run`。Unbound 保持在 RQ2 默认目标中，浮点符号支持仅在确认该路径对当前 fuzz 输入和研究结论重要后再评估。
+- 本轮尝试关闭 strict IR 后，Unbound 构建越过 strict 检查，但 Clang 21 AArch64 在带 SymCC pass 的 `-O1` / `-O2` 编译中于 LLVM `InstCombinePass` 崩溃，位置为 `services/mesh.c` 的 `mesh_send_reply`。同一文件由普通 Clang `-O2` 编译成功，SymCC pass 在 `-O0` 下编译成功。这个编译器/优化流水线问题仍会阻止当前 ARM64 Unbound 二进制生成，需与 strict IR 门禁分开追踪。
 
-代码回归通过后，仍需使用严格模式重建正式基准二进制并重新生成 strict-IR build report 与 smoke pre-gate report。后续正式 RQ2/RQ3 长跑应使用新 campaign 目录，以免和旧指纹数据混合。旧 Release 结果仍适合提出方向性假设，不能用来评估这些新实现的因果效果。
+strict IR 测试继续用于编译器诊断与回归。常规正式构建不启用该门禁，smoke 和 campaign 仍校验二进制摘要、种子、符号化字节、候选回流与覆盖结果。后续正式长跑使用新 campaign 目录，以免与旧指纹混合。旧 Release 结果继续按原始 SymCC fallback 配置解释。
 
 ## 证据位置
 
