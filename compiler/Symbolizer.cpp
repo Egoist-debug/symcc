@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
@@ -1152,6 +1153,26 @@ Instruction *Symbolizer::createValueExpression(Value *V, IRBuilder<> &IRB) {
         {IRB.CreatePtrToInt(V, IRB.getInt64Ty()), IRB.getInt8(ptrBits)});
   }
 
+  auto buildAggregateElementExpr = [&](Value *element, Type *elementType) {
+    auto *elementExpr = createValueExpression(element, IRB);
+
+    // The expression may be of a different kind than bit vector; in this
+    // case, we need to convert it.
+    if (auto conversion =
+            convertExprForTypeToBitVectorExpr(IRB, element, elementExpr)) {
+      elementExpr = conversion->lastInstruction;
+    }
+
+    // If the element is represented in little-endian byte order in memory,
+    // swap the bytes.
+    if (isLittleEndian(elementType) &&
+        dataLayout.getTypeStoreSize(elementType) > 1) {
+      elementExpr = IRB.CreateCall(runtime.buildBswap, {elementExpr});
+    }
+
+    return elementExpr;
+  };
+
   if (auto structType = dyn_cast<StructType>(valueType)) {
     // In unoptimized code we may see structures in SSA registers. What we
     // want is a single bit-vector expression describing their contents, but
@@ -1165,66 +1186,57 @@ Instruction *Symbolizer::createValueExpression(Value *V, IRBuilder<> &IRB) {
     // cast instructions, because expressions would have to be converted
     // between different representations according to the type.
 
-    if (isa<UndefValue>(V)) {
-      // This is just an optimization for completely undefined structs; we
-      // create an all-zeros expression without iterating over the elements.
-      return IRB.CreateCall(
-          runtime.buildZeroBytes,
-          {ConstantInt::get(intPtrType,
-                            dataLayout.getTypeStoreSize(valueType))});
+    const uint64_t totalStoreSize = dataLayout.getTypeStoreSize(structType);
+    if (isa<UndefValue>(V) || isa<ConstantAggregateZero>(V) ||
+        totalStoreSize == 0) {
+      // Fast path for undefined, zero-initialized, or empty structs; create an
+      // all-zeros expression without iterating over the elements.
+      return IRB.CreateCall(runtime.buildZeroBytes,
+                            {ConstantInt::get(intPtrType, totalStoreSize)});
     } else {
       // Iterate over the elements of the struct and concatenate the
       // corresponding expressions (along with any padding that might be
       // needed).
 
       auto structLayout = dataLayout.getStructLayout(structType);
-      auto constantStructValue = dyn_cast<ConstantStruct>(V);
-      size_t offset = 0; // The end of the expressed portion in bytes.
+      auto *constantValue = dyn_cast<Constant>(V);
+      uint64_t offset = 0; // The end of the expressed portion in bytes.
       Instruction *expr = nullptr;
       auto append = [&](Instruction *newExpr) {
         expr = expr ? IRB.CreateCall(runtime.buildConcat, {expr, newExpr})
                     : newExpr;
       };
 
-      for (size_t i = 0; i < structType->getNumElements(); i++) {
+      for (unsigned i = 0; i < structType->getNumElements(); i++) {
+        auto *elementType = structType->getElementType(i);
+        const uint64_t elementStoreSize =
+            dataLayout.getTypeStoreSize(elementType);
+        if (elementStoreSize == 0)
+          continue;
+
+        const uint64_t elementOffset = structLayout->getElementOffset(i);
+
         // Build an expression for any padding preceding the current element.
-        if (auto padding = structLayout->getElementOffset(i) - offset;
-            padding > 0) {
+        if (auto padding = elementOffset - offset; padding > 0) {
           append(IRB.CreateCall(runtime.buildZeroBytes,
                                 {ConstantInt::get(intPtrType, padding)}));
         }
 
         // Build the expression for the current element. If the struct is not a
-        // constant, we need to read the element with extractvalue.
-        auto element = constantStructValue
-                           ? constantStructValue->getAggregateElement(i)
-                           : IRB.CreateExtractValue(V, i);
-        auto elementExpr = createValueExpression(element, IRB);
+        // constant (or cannot be statically decomposed), read it with
+        // extractvalue.
+        Value *element =
+            constantValue ? constantValue->getAggregateElement(i) : nullptr;
+        if (element == nullptr)
+          element = IRB.CreateExtractValue(V, i);
 
-        // The expression may be of a different kind than bit vector; in this
-        // case, we need to convert it.
-        if (auto conversion =
-                convertExprForTypeToBitVectorExpr(IRB, element, elementExpr)) {
-          elementExpr = conversion->lastInstruction;
-        }
+        append(buildAggregateElementExpr(element, elementType));
 
-        // If the element is represented in little-endian byte order in memory,
-        // swap the bytes.
-        auto elementType = structType->getElementType(i);
-        if (isLittleEndian(elementType) &&
-            dataLayout.getTypeStoreSize(elementType) > 1) {
-          elementExpr = IRB.CreateCall(runtime.buildBswap, {elementExpr});
-        }
-
-        append(elementExpr);
-
-        offset = structLayout->getElementOffset(i) +
-                 dataLayout.getTypeStoreSize(structType->getElementType(i));
+        offset = elementOffset + elementStoreSize;
       }
 
       // Insert padding at the end, if any.
-      if (auto finalPadding = dataLayout.getTypeStoreSize(structType) - offset;
-          finalPadding > 0) {
+      if (auto finalPadding = totalStoreSize - offset; finalPadding > 0) {
         append(IRB.CreateCall(runtime.buildZeroBytes,
                               {ConstantInt::get(intPtrType, finalPadding)}));
       }
@@ -1233,7 +1245,68 @@ Instruction *Symbolizer::createValueExpression(Value *V, IRBuilder<> &IRB) {
     }
   }
 
-  llvm_unreachable("Unhandled type for constant expression");
+  if (auto *arrayType = dyn_cast<ArrayType>(valueType)) {
+    // Targets such as AArch64 lower small by-value structs (e.g., 16-byte
+    // pairs) into SSA arrays like [2 x i64] or [2 x ptr]. Represent them in
+    // memory byte order, matching aggregateMemberOffset and StructType above.
+    const uint64_t totalStoreSize = dataLayout.getTypeStoreSize(arrayType);
+    if (isa<UndefValue>(V) || isa<ConstantAggregateZero>(V) ||
+        totalStoreSize == 0) {
+      return IRB.CreateCall(runtime.buildZeroBytes,
+                            {ConstantInt::get(intPtrType, totalStoreSize)});
+    }
+
+    auto *elementType = arrayType->getElementType();
+    const uint64_t elementStoreSize = dataLayout.getTypeStoreSize(elementType);
+    if (elementStoreSize == 0) {
+      return IRB.CreateCall(runtime.buildZeroBytes,
+                            {ConstantInt::get(intPtrType, totalStoreSize)});
+    }
+
+    const uint64_t numElements = arrayType->getNumElements();
+    if (numElements > std::numeric_limits<unsigned>::max()) {
+      report_fatal_error(
+          Twine("SymCC: array aggregate too large for createValueExpression: ") +
+          valueAsString(*V));
+    }
+
+    const uint64_t elementAllocSize = dataLayout.getTypeAllocSize(elementType);
+    auto *constantValue = dyn_cast<Constant>(V);
+    uint64_t offset = 0; // The end of the expressed portion in bytes.
+    Instruction *expr = nullptr;
+    auto append = [&](Instruction *newExpr) {
+      expr = expr ? IRB.CreateCall(runtime.buildConcat, {expr, newExpr})
+                  : newExpr;
+    };
+
+    for (unsigned i = 0; i < static_cast<unsigned>(numElements); i++) {
+      const uint64_t elementOffset =
+          static_cast<uint64_t>(i) * elementAllocSize;
+      if (auto padding = elementOffset - offset; padding > 0) {
+        append(IRB.CreateCall(runtime.buildZeroBytes,
+                              {ConstantInt::get(intPtrType, padding)}));
+      }
+
+      Value *element =
+          constantValue ? constantValue->getAggregateElement(i) : nullptr;
+      if (element == nullptr)
+        element = IRB.CreateExtractValue(V, i);
+
+      append(buildAggregateElementExpr(element, elementType));
+
+      offset = elementOffset + elementStoreSize;
+    }
+
+    if (auto finalPadding = totalStoreSize - offset; finalPadding > 0) {
+      append(IRB.CreateCall(runtime.buildZeroBytes,
+                            {ConstantInt::get(intPtrType, finalPadding)}));
+    }
+
+    return expr;
+  }
+
+  report_fatal_error(Twine("SymCC: unhandled type for constant expression: ") +
+                     valueAsString(*V));
 }
 
 Symbolizer::SymbolicComputation Symbolizer::forceBuildRuntimeCall(
