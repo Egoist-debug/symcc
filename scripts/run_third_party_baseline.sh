@@ -265,7 +265,7 @@ probe_one_baseline() {
 
 	case "$name" in
 		resolverfuzz)
-			printf '\n--- Executing upstream build.sh prerequisite check ---\n' >>"$diag_log"
+			printf '\n--- Checking ResolverFuzz prerequisites without running its build script ---\n' >>"$diag_log"
 			local rf_py="${RESOLVERFUZZ_PYTHON:-}"
 			if [ -z "$rf_py" ]; then
 				if [ -x "$RESOLVERFUZZ_VENV_DIR/bin/python" ]; then
@@ -279,7 +279,6 @@ probe_one_baseline() {
 				py_mods_ok=0
 			fi
 			if [ "$docker_bin" = "MISSING" ] || [ "$docker_ok" -eq 0 ]; then
-				(cd "$src_dir" && bash ./build.sh) >>"$diag_log" 2>&1 || true
 				reason="Upstream ResolverFuzz requires accessible Docker Engine (docker=$docker_bin, daemon_ok=$docker_ok) and Python modules (scapy/dnspython/dnslib/docker), and pins legacy BIND 9.18.0 / Unbound 1.16.0 Docker images."
 			elif [ "$py_mods_ok" -eq 0 ]; then
 				reason="Host has Docker but lacks ResolverFuzz Python dependencies (scapy, dnspython, dnslib, docker) in $rf_py. Run --baseline resolverfuzz --mode build to create an isolated venv."

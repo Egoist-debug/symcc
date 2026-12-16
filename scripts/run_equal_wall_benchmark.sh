@@ -191,12 +191,7 @@ afl_artifact_sha256="$(experiment_locked_binary_digest "$AFL_BIN" "$TARGET")"
 cmplog_artifact_sha256="$(experiment_locked_binary_digest "$CMPLOG_BIN" "$TARGET")"
 symcc_artifact_sha256="$(experiment_locked_binary_digest "$SYMCC_BIN" "$TARGET")"
 lock_sha256="$(sha256sum "$LOCK_FILE" | awk '{print $1}')"
-STRICT_IR_BUILD_REPORT="${STRICT_IR_BUILD_REPORT:-$ROOT_DIR/experiments/results/strict_ir_build_report.json}"
-if [ -s "$STRICT_IR_BUILD_REPORT" ]; then
-	strict_ir_report_sha256="$(sha256sum "$STRICT_IR_BUILD_REPORT" | awk '{print $1}')"
-else
-	strict_ir_report_sha256="not_attested"
-fi
+strict_ir_check_status="not_run"
 helper_fast_bitmap=0
 helper_batch_filter=0
 helper_edge_only_filter=0
@@ -232,7 +227,7 @@ jq -n \
 	--argjson afl_timeout_ms "$AFL_TIMEOUT_MS" \
 	--arg seed_corpus_sha256 "$seed_corpus_sha256" \
 	--arg benchmark_lock_sha256 "$lock_sha256" \
-	--arg strict_ir_report_sha256 "$strict_ir_report_sha256" \
+	--arg strict_ir_check_status "$strict_ir_check_status" \
 	--arg source_revision "$source_revision" \
 	--arg working_tree_diff_sha256 "$working_tree_diff_sha256" \
 	--arg afl_binary_sha256 "$afl_binary_sha256" \
@@ -271,7 +266,7 @@ jq -n \
 		target_source_commit: $target_source_commit,
 		seed_corpus_sha256: $seed_corpus_sha256,
 		benchmark_lock_sha256: $benchmark_lock_sha256,
-		strict_ir_build_report_sha256: $strict_ir_report_sha256,
+		strict_ir_check_status: $strict_ir_check_status,
 		source_revision: $source_revision,
 		working_tree_diff_sha256: $working_tree_diff_sha256,
 		binaries: {

@@ -1,4 +1,9 @@
+; Verify unsupported input-relevant IR warns and continues by default, while
+; strict mode rejects it for explicit compiler diagnostics.
 ; RUN: llc %s -o /dev/null
+; RUN: env -u SYMCC_STRICT_IR %symcc -S -emit-llvm %s -o /dev/null 2> %t.err
+; RUN: grep -F "Warning: unknown LLVM instruction in function main:" %t.err
+; RUN: grep -F "insertelement" %t.err
 ; RUN: not env SYMCC_STRICT_IR=1 %symcc -S -emit-llvm %s -o /dev/null 2>&1 | %filecheck %s
 
 target triple = "x86_64-pc-linux-gnu"
