@@ -99,7 +99,8 @@ SymCC SymCC::make(const std::filesystem::path& symcc_dir,
 }
 
 SymCCResult SymCC::run(const SymCCInput& input,
-                       const std::filesystem::path& output_dir) const {
+                       const std::filesystem::path& output_dir,
+                       const std::map<std::string, std::string>& env_overrides) const {
   std::error_code ec;
   std::filesystem::copy_file(input.request_sample, input_file, std::filesystem::copy_options::overwrite_existing, ec);
   if (ec) throw std::runtime_error("Failed to copy input to workbench: " + ec.message());
@@ -117,7 +118,14 @@ SymCCResult SymCC::run(const SymCCInput& input,
   std::string run_timeout_sec = "90";
   if (const char* env_timeout = std::getenv("SYMCC_RUN_TIMEOUT_SEC");
       env_timeout != nullptr && *env_timeout != '\0') {
-    run_timeout_sec = env_timeout;
+    try {
+      const auto parsed = std::stoul(env_timeout);
+      if (parsed > 0 && parsed <= 86400) {
+        run_timeout_sec = std::to_string(parsed);
+      }
+    } catch (...) {
+      // Keep safe default 90s when SYMCC_RUN_TIMEOUT_SEC is non-numeric.
+    }
   }
   std::vector<std::string> argv;
   argv.push_back("timeout");
@@ -143,6 +151,9 @@ SymCCResult SymCC::run(const SymCCInput& input,
   }
   if (response_tail_env.has_value() && input.response_tail_sample.has_value()) {
     env[*response_tail_env] = response_tail_file.string();
+  }
+  for (const auto& kv : env_overrides) {
+    env[kv.first] = kv.second;
   }
   
   // Debug: 打印执行命令

@@ -8,6 +8,7 @@
 #include "dnslab_core/matrix_runner.hpp"
 #include "dnslab_core/oracle.hpp"
 #include "dnslab_core/publication_audit.hpp"
+#include "dnslab_core/release_analysis.hpp"
 #include "dnslab_core/replay_failure.hpp"
 #include "dnslab_core/reporting.hpp"
 #include "dnslab_core/resolver_lock.hpp"
@@ -2258,6 +2259,90 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
         });
   }
 
+  if (Command == "backfill-helper-metrics") {
+    std::string RunDir;
+    std::string OutputPath;
+    return parseCliSubcommand(
+        "backfill-helper-metrics",
+        "从归档的 symcc_sync/stats 与 helper.log 无损回填已完成求解器指标（不修改源归档）",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--run-dir", RunDir, "实验 run 目录路径")->required();
+          App.add_option("--output", OutputPath, "可选 sidecar JSON 输出路径");
+        },
+        [&]() {
+          std::optional<std::filesystem::path> OutOpt;
+          if (!OutputPath.empty()) {
+            OutOpt = std::filesystem::path(OutputPath);
+          }
+          return dnslab::runBackfillHelperMetrics(RunDir, OutOpt);
+        });
+  }
+
+  if (Command == "rq4-attribute") {
+    dnslab::Rq4AttributeOptions Opts;
+    std::string EdgesFile;
+    std::string CorpusDir;
+    std::string AflBin;
+    std::string CovBin;
+    std::string OutputDir;
+    std::string TargetArgsCsv;
+    std::string LdLibraryPath;
+    std::vector<std::string> ExtraEnv;
+    return parseCliSubcommand(
+        "rq4-attribute",
+        "将 Selective 独有边归因到最小触发样本、LLVM 源码函数与 DNS 语义桶",
+        Args,
+        [&](CLI::App &App) {
+          App.add_option("--edges", EdgesFile, "独有边列表文件")->required();
+          App.add_option("--corpus-dir", CorpusDir, "语料目录")->required();
+          App.add_option("--afl-bin", AflBin, "AFL 目标二进制")->required();
+          App.add_option("--cov-bin", CovBin, "可选 LLVM 覆盖率插桩二进制");
+          App.add_option("--output-dir", OutputDir, "输出目录")->required();
+          App.add_option("--afl-showmap", Opts.AflShowmapBin,
+                         "afl-showmap 可执行文件路径");
+          App.add_option("--llvm-profdata", Opts.LlvmProfdataBin,
+                         "llvm-profdata 可执行文件路径");
+          App.add_option("--llvm-cov", Opts.LlvmCovBin,
+                         "llvm-cov 可执行文件路径");
+          App.add_option("--target-args", TargetArgsCsv,
+                         "逗号分隔的目标附加参数");
+          App.add_option("--ld-library-path", LdLibraryPath,
+                         "可选 LD_LIBRARY_PATH");
+          App.add_option("--env", ExtraEnv, "附加环境变量 K=V（可重复）");
+          App.add_option("--timeout-ms", Opts.TimeoutMs,
+                         "afl-showmap 单样本超时毫秒");
+        },
+        [&]() {
+          Opts.EdgesFile = EdgesFile;
+          Opts.CorpusDir = CorpusDir;
+          Opts.AflBin = AflBin;
+          if (!CovBin.empty()) {
+            Opts.CovBin = std::filesystem::path(CovBin);
+          }
+          Opts.OutputDir = OutputDir;
+          if (!TargetArgsCsv.empty()) {
+            std::stringstream SS(TargetArgsCsv);
+            std::string Token;
+            while (std::getline(SS, Token, ',')) {
+              if (!Token.empty()) {
+                Opts.TargetArgs.push_back(Token);
+              }
+            }
+          }
+          if (!LdLibraryPath.empty()) {
+            Opts.Environment["LD_LIBRARY_PATH"] = LdLibraryPath;
+          }
+          for (const auto &KV : ExtraEnv) {
+            const size_t Eq = KV.find('=');
+            if (Eq != std::string::npos && Eq > 0) {
+              Opts.Environment[KV.substr(0, Eq)] = KV.substr(Eq + 1);
+            }
+          }
+          return dnslab::runRq4Attribute(Opts);
+        });
+  }
+
   printUsage();
   return 2;
 }
@@ -2356,7 +2441,12 @@ void printUsage() {
          " [--init-only | --feedback-root <dir> --text-manifest <path>]\n"
       << "  dnslabctl publication-audit --matrix-root <path>..."
          " [--output-dir <path>] [--minimum-runs <n>]"
-         " [--minimum-case-studies <n>]\n";
+         " [--minimum-case-studies <n>]\n"
+      << "  dnslabctl backfill-helper-metrics --run-dir <path>"
+         " [--output <json>]\n"
+      << "  dnslabctl rq4-attribute --edges <file> --corpus-dir <dir>"
+         " --afl-bin <bin> --output-dir <dir> [--cov-bin <bin>]"
+         " [--afl-showmap <bin>] [--target-args <csv>]\n";
 }
 
 } // namespace
@@ -2392,6 +2482,9 @@ int main(int argc, char **argv) {
     std::cerr << Error.what() << '\n';
     return Error.exitCode();
   } catch (const dnslab::PublicationAuditError &Error) {
+    std::cerr << Error.what() << '\n';
+    return Error.exitCode();
+  } catch (const dnslab::ReleaseAnalysisError &Error) {
     std::cerr << Error.what() << '\n';
     return Error.exitCode();
   } catch (const std::exception &Error) {

@@ -71,6 +71,7 @@ std::filesystem::path copy_testcase(const std::filesystem::path& testcase,
 }
 
 TestcaseScore score_testcase(const std::filesystem::path& p, int semantic_tier) {
+  static constexpr std::uintmax_t kCompactSizeThresholdBytes = 4096;
   TestcaseScore s;
   s.semantic_tier = semantic_tier;
   std::error_code ec;
@@ -79,6 +80,8 @@ TestcaseScore score_testcase(const std::filesystem::path& p, int semantic_tier) 
 
   const auto name = filename(p);
   s.base_name = name;
+  s.not_foreign_sync = (name.find("sync:foreign") == std::string::npos);
+  s.compact_size = (sz <= kCompactSizeThresholdBytes);
   s.new_coverage = name.size() >= 4 && name.rfind("+cov") == name.size() - 4;
   s.derived_from_seed = (name.find("orig:") != std::string::npos);
   s.neg_file_size = -static_cast<long long>(sz);

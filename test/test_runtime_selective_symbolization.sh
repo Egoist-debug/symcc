@@ -307,6 +307,43 @@ int main(int argc, char **argv) {
 	dst1[r1_start + rd1_off - 1] = 0xFF;
 	f = fopen(path, "wb"); fwrite(dst1, 1, cur, f); fclose(f);
 
+	/* Wire-valid DST1 whose response 0 has a malformed question label tag (0x40). */
+	uint8_t badq_dst1[512];
+	size_t badq_hdr = 10 + 2;
+	memcpy(badq_dst1, "DST1", 4);
+	badq_dst1[4] = 1;
+	badq_dst1[5] = 0;
+	put_u16le(badq_dst1 + 6, (uint16_t)q1_len);
+	put_u16le(badq_dst1 + 8, (uint16_t)q2_len);
+	put_u16le(badq_dst1 + 10, (uint16_t)r0_len);
+	size_t bcur = badq_hdr;
+	memcpy(badq_dst1 + bcur, q1, q1_len); bcur += q1_len;
+	size_t b_r0_start = bcur;
+	memcpy(badq_dst1 + bcur, r0, r0_len);
+	badq_dst1[b_r0_start + 12] = 0x40; /* invalid label tag */
+	bcur += r0_len;
+	memcpy(badq_dst1 + bcur, q2, q2_len); bcur += q2_len;
+	snprintf(path, sizeof(path), "%s/malformed_question.dst1", dir);
+	f = fopen(path, "wb"); fwrite(badq_dst1, 1, bcur, f); fclose(f);
+
+	/* Wire-valid DST1 whose response 0 has a valid question and zero post-question bytes. */
+	uint8_t emptysec_dst1[512];
+	memcpy(emptysec_dst1, "DST1", 4);
+	emptysec_dst1[4] = 1;
+	emptysec_dst1[5] = 0;
+	put_u16le(emptysec_dst1 + 6, (uint16_t)q1_len);
+	put_u16le(emptysec_dst1 + 8, (uint16_t)q2_len);
+	put_u16le(emptysec_dst1 + 10, (uint16_t)qend0);
+	size_t ecur = badq_hdr;
+	memcpy(emptysec_dst1 + ecur, q1, q1_len); ecur += q1_len;
+	size_t e_r0_start = ecur;
+	memcpy(emptysec_dst1 + ecur, r0, qend0);
+	emptysec_dst1[e_r0_start + 6] = 0; emptysec_dst1[e_r0_start + 7] = 0; /* ANCOUNT=0 */
+	ecur += qend0;
+	memcpy(emptysec_dst1 + ecur, q2, q2_len); ecur += q2_len;
+	snprintf(path, sizeof(path), "%s/empty_sections.dst1", dir);
+	f = fopen(path, "wb"); fwrite(emptysec_dst1, 1, ecur, f); fclose(f);
+
 	snprintf(path, sizeof(path), "%s/non_dst1.bin", dir);
 	f = fopen(path, "wb"); fwrite("HELLO_NOT_DST1_PACKET", 1, 21, f); fclose(f);
 
@@ -323,10 +360,14 @@ int main(int argc, char **argv) {
 	fclose(f);
 
 	printf("TOTAL=%zu R0_START=%zu R0_END=%zu R0_QEND=%zu R0_RDSTART=%zu R0_RDEND=%zu "
-	       "R1_START=%zu R1_END=%zu R1_QEND=%zu R1_RDSTART=%zu R1_RDEND=%zu\n",
+	       "R1_START=%zu R1_END=%zu R1_QEND=%zu R1_RDSTART=%zu R1_RDEND=%zu "
+	       "BADQ_TOTAL=%zu BADQ_R0_START=%zu BADQ_R0_END=%zu "
+	       "EMPTYSEC_TOTAL=%zu EMPTYSEC_R0_START=%zu EMPTYSEC_R0_END=%zu\n",
 	       cur,
 	       r0_start, r0_start + r0_len, r0_start + qend0, r0_start + rd0_off, r0_start + rd0_off + rd0_len,
-	       r1_start, r1_start + r1_len, r1_start + qend1, r1_start + rd1_off, r1_start + rd1_off + rd1_len);
+	       r1_start, r1_start + r1_len, r1_start + qend1, r1_start + rd1_off, r1_start + rd1_off + rd1_len,
+	       bcur, b_r0_start, b_r0_start + r0_len,
+	       ecur, e_r0_start, e_r0_start + qend0);
 	return 0;
 }
 EOF
@@ -1562,5 +1603,68 @@ ACT_OPEN_DST1="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_open_dst1" \
 }
 assert_emitted_unchanged_outside "$WORKDIR/multi.dst1" "$WORKDIR/out_open_dst1" "$MASK_IDX1"
 printf '[PASS] 11. Open-ended tail intervals start: (stdin, pipe, FileInput, variable EOF, mmap64, DST1 intersection)\n'
+
+# 12. Opt-in SYMCC_SELECTIVE_FALLBACK_MODE=dst1_response_full vs default fail-closed
+mkdir -p "$WORKDIR/out_badq_default" "$WORKDIR/out_badq_fb" "$WORKDIR/out_emptysec_default" "$WORKDIR/out_emptysec_fb" "$WORKDIR/out_trunc_fb"
+MASK_BADQ_ZERO="$(make_expected_mask "$BADQ_TOTAL")"
+MASK_BADQ_FB="$(make_expected_mask "$BADQ_TOTAL" "$BADQ_R0_START:$BADQ_R0_END")"
+MASK_EMPTYSEC_ZERO="$(make_expected_mask "$EMPTYSEC_TOTAL")"
+MASK_EMPTYSEC_FB="$(make_expected_mask "$EMPTYSEC_TOTAL" "$EMPTYSEC_R0_START:$EMPTYSEC_R0_END")"
+
+# 12a. Default (unset) fails closed on malformed_question.dst1
+ACT_BADQ_DEF="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_badq_default" \
+	SYMCC_SELECTIVE_MODE="dst1_response_sections" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_badq_def.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/malformed_question.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_BADQ_DEF" = "$MASK_BADQ_ZERO" ] || {
+	printf 'ASSERT FAIL: default malformed_question.dst1 must fail closed\nexp: %s\nact: %s\n' "$MASK_BADQ_ZERO" "$ACT_BADQ_DEF" >&2
+	exit 1
+}
+[ -z "$(find "$WORKDIR/out_badq_default" -maxdepth 1 -type f)" ]
+jq -e '.parse_ok == false and .parse_error == "malformed_dns_question" and .fallback_triggered == false' "$WORKDIR/stats_badq_def.json" >/dev/null
+
+# 12b. Opt-in fallback escalates malformed_question.dst1 to full response payload while freezing framing
+ACT_BADQ_FB="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_badq_fb" \
+	SYMCC_SELECTIVE_MODE="dst1_response_sections" \
+	SYMCC_SELECTIVE_FALLBACK_MODE="dst1_response_full" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_badq_fb.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/malformed_question.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_BADQ_FB" = "$MASK_BADQ_FB" ] || {
+	printf 'ASSERT FAIL: fallback malformed_question.dst1 mask mismatch\nexp: %s\nact: %s\n' "$MASK_BADQ_FB" "$ACT_BADQ_FB" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/malformed_question.dst1" "$WORKDIR/out_badq_fb" "$MASK_BADQ_FB"
+jq -e '.parse_ok == true and .fallback_triggered == true and .symbolic_bytes > 0' "$WORKDIR/stats_badq_fb.json" >/dev/null
+
+# 12c. Default yields 0 symbolic bytes on empty_sections.dst1; opt-in fallback escalates response payload
+ACT_ES_DEF="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_emptysec_default" \
+	SYMCC_SELECTIVE_MODE="dst1_response_sections" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_es_def.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/empty_sections.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_ES_DEF" = "$MASK_EMPTYSEC_ZERO" ]
+jq -e '.parse_ok == true and .symbolic_bytes == 0 and .fallback_triggered == false' "$WORKDIR/stats_es_def.json" >/dev/null
+
+ACT_ES_FB="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_emptysec_fb" \
+	SYMCC_SELECTIVE_MODE="dst1_response_sections" \
+	SYMCC_SELECTIVE_FALLBACK_MODE="dst1_response_full" \
+	SYMCC_SELECTIVE_STATS_FILE="$WORKDIR/stats_es_fb.json" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/empty_sections.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+[ "$ACT_ES_FB" = "$MASK_EMPTYSEC_FB" ] || {
+	printf 'ASSERT FAIL: fallback empty_sections.dst1 mask mismatch\nexp: %s\nact: %s\n' "$MASK_EMPTYSEC_FB" "$ACT_ES_FB" >&2
+	exit 1
+}
+assert_emitted_unchanged_outside "$WORKDIR/empty_sections.dst1" "$WORKDIR/out_emptysec_fb" "$MASK_EMPTYSEC_FB"
+jq -e '.parse_ok == true and .fallback_triggered == true and .symbolic_bytes > 0' "$WORKDIR/stats_es_fb.json" >/dev/null
+
+# 12d. Non-wire-valid truncated DST1 STILL fails closed even with SYMCC_SELECTIVE_FALLBACK_MODE=dst1_response_full
+ACT_TRUNC_FB="$(SYMCC_OUTPUT_DIR="$WORKDIR/out_trunc_fb" \
+	SYMCC_SELECTIVE_MODE="dst1_response_sections" \
+	SYMCC_SELECTIVE_FALLBACK_MODE="dst1_response_full" \
+	"$WORKDIR/selective_target" stdin <"$WORKDIR/truncated.dst1" 2>/dev/null | sed -n 's/^MASK://p')"
+if printf '%s' "$ACT_TRUNC_FB" | grep -q '1'; then
+	printf 'ASSERT FAIL: truncated.dst1 must stay fail-closed even with fallback mode\n' >&2
+	exit 1
+fi
+printf '[PASS] 12. Opt-in SYMCC_SELECTIVE_FALLBACK_MODE=dst1_response_full vs default fail-closed\n'
 
 printf 'PASS: runtime selective symbolization suite passed\n'

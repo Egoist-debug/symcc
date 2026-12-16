@@ -6,13 +6,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 
 namespace symcc_fuzzing {
 
@@ -159,6 +168,68 @@ bool AflMap::merge_edges_only(const std::vector<std::uint8_t>& other_raw) {
     known = static_cast<std::uint8_t>(known | nw);
   }
   return new_edge;
+}
+
+bool AflMap::has_new_sparse(
+    const std::vector<std::pair<std::uint32_t, std::uint8_t>>& edges,
+    bool edge_only) const {
+  if (!data_.has_value()) {
+    for (const auto& kv : edges) {
+      if (kv.second != 0) return true;
+    }
+    return false;
+  }
+  const std::size_t known_size = data_->size();
+  for (const auto& kv : edges) {
+    if (kv.second == 0) continue;
+    const std::size_t idx = static_cast<std::size_t>(kv.first);
+    if (idx >= (1u << 29)) continue;
+    const std::uint8_t known = (idx < known_size) ? (*data_)[idx] : 0;
+    if (edge_only) {
+      if (known == 0) return true;
+    } else {
+      const std::uint8_t nw = classify_hitcount(kv.second);
+      if ((known | nw) != known) return true;
+    }
+  }
+  return false;
+}
+
+bool AflMap::merge_sparse(
+    const std::vector<std::pair<std::uint32_t, std::uint8_t>>& edges,
+    bool edge_only,
+    std::size_t min_map_size) {
+  std::size_t required_size = data_.has_value() ? data_->size() : min_map_size;
+  for (const auto& kv : edges) {
+    const std::size_t idx = static_cast<std::size_t>(kv.first);
+    if (idx < (1u << 29) && idx + 1 > required_size) {
+      required_size = idx + 1;
+    }
+  }
+  if (!data_.has_value()) {
+    data_ = std::vector<std::uint8_t>(required_size, 0);
+  } else if (data_->size() < required_size) {
+    data_->resize(required_size, 0);
+  }
+  bool interesting = false;
+  for (const auto& kv : edges) {
+    if (kv.second == 0) continue;
+    const std::size_t idx = static_cast<std::size_t>(kv.first);
+    if (idx >= data_->size()) continue;
+    auto& known = (*data_)[idx];
+    const std::uint8_t nw = classify_hitcount(kv.second);
+    if (edge_only) {
+      if (known == 0) interesting = true;
+      known = static_cast<std::uint8_t>(known | nw);
+    } else {
+      const std::uint8_t merged = static_cast<std::uint8_t>(known | nw);
+      if (merged != known) {
+        known = merged;
+        interesting = true;
+      }
+    }
+  }
+  return interesting;
 }
 
 std::uint8_t AflMap::classify_hitcount(std::uint8_t v) {
@@ -493,6 +564,324 @@ bool AflConfig::copy_to_afl_queue(const std::filesystem::path& testcase,
     return false;
   }
   return true;
+}
+
+namespace {
+
+bool write_all_fd(int fd, const void* buf, std::size_t len, int timeout_ms) {
+  const auto* p = static_cast<const std::uint8_t*>(buf);
+  std::size_t done = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (done < len) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    if (remaining <= 0) return false;
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining, 1000)));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) continue;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+    const ssize_t n = ::write(fd, p + done, len - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool read_all_fd(int fd, void* buf, std::size_t len, int timeout_ms) {
+  auto* p = static_cast<std::uint8_t*>(buf);
+  std::size_t done = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (done < len) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    if (remaining <= 0) return false;
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining, 1000)));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) continue;
+    const ssize_t n = ::read(fd, p + done, len - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool skip_all_fd(int fd, std::size_t len, int timeout_ms) {
+  std::uint8_t scratch[4096];
+  std::size_t remaining = len;
+  while (remaining > 0) {
+    const std::size_t chunk = std::min(remaining, sizeof(scratch));
+    if (!read_all_fd(fd, scratch, chunk, timeout_ms)) return false;
+    remaining -= chunk;
+  }
+  return true;
+}
+
+}  // namespace
+
+AflShowmapStream::AflShowmapStream(const AflConfig& config, bool edge_only, int timeout_ms)
+    : config_(config), edge_only_(edge_only), timeout_ms_(timeout_ms) {}
+
+AflShowmapStream::~AflShowmapStream() { stop(); }
+
+bool AflShowmapStream::probe_support(const AflConfig& config) {
+  if (!config.use_standard_input || config.response_tail_env.has_value()) {
+    return false;
+  }
+  int pfd[2] = {-1, -1};
+  if (::pipe(pfd) != 0) {
+    return false;
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    ::dup2(pfd[1], STDOUT_FILENO);
+    ::dup2(pfd[1], STDERR_FILENO);
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    std::string prog = config.showmap_path.string();
+    std::string flag = "-h";
+    char* argv[] = {prog.data(), flag.data(), nullptr};
+    ::execvp(argv[0], argv);
+    ::_exit(127);
+  }
+  ::close(pfd[1]);
+  std::string help;
+  char buf[1024];
+  ssize_t n = 0;
+  while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) {
+    help.append(buf, static_cast<std::size_t>(n));
+    if (help.size() > 65536) break;
+  }
+  ::close(pfd[0]);
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  return help.find("-S") != std::string::npos &&
+         (help.find("streaming mode") != std::string::npos ||
+          help.find("coverage proxy") != std::string::npos);
+}
+
+bool AflShowmapStream::start(std::string* error_out) {
+  stop();
+  if (!config_.use_standard_input) {
+    if (error_out) *error_out = "streaming mode requires stdin-based target (no @@)";
+    return false;
+  }
+
+  int to_child[2] = {-1, -1};
+  int from_child[2] = {-1, -1};
+  if (::pipe(to_child) != 0) {
+    if (error_out) *error_out = "pipe(to_child) failed";
+    return false;
+  }
+  if (::pipe(from_child) != 0) {
+    ::close(to_child[0]);
+    ::close(to_child[1]);
+    if (error_out) *error_out = "pipe(from_child) failed";
+    return false;
+  }
+
+  std::vector<std::string> argv;
+  argv.push_back(config_.showmap_path.string());
+  if (config_.use_qemu_mode) argv.push_back("-Q");
+  argv.push_back("-q");
+  argv.push_back(edge_only_ ? "-e" : "-s");
+  argv.insert(argv.end(), {"-m", "none", "-t", std::to_string(timeout_ms_), "-S", "--"});
+  argv.insert(argv.end(), config_.target_command.begin(), config_.target_command.end());
+
+  const auto working_dir = config_.fuzzer_output_dir.parent_path();
+  const std::string map_size_str = std::to_string(config_.map_size);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(to_child[0]);
+    ::close(to_child[1]);
+    ::close(from_child[0]);
+    ::close(from_child[1]);
+    if (error_out) *error_out = "fork() failed for afl-showmap -S";
+    return false;
+  }
+
+  if (pid == 0) {
+    ::setpgid(0, 0);
+    ::dup2(to_child[0], STDIN_FILENO);
+    ::dup2(from_child[1], STDOUT_FILENO);
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+    ::close(to_child[0]);
+    ::close(to_child[1]);
+    ::close(from_child[0]);
+    ::close(from_child[1]);
+
+    if (!working_dir.empty()) {
+      (void)::chdir(working_dir.c_str());
+    }
+    ::setenv("AFL_MAP_SIZE", map_size_str.c_str(), 1);
+    ::setenv("AFL_MAPSIZE", map_size_str.c_str(), 1);
+
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (auto& s : argv) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execvp(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+
+  ::close(to_child[0]);
+  ::close(from_child[1]);
+  child_pid_ = pid;
+  write_fd_ = to_child[1];
+  read_fd_ = from_child[0];
+  return true;
+}
+
+void AflShowmapStream::stop() {
+  if (write_fd_ >= 0) {
+    ::close(write_fd_);
+    write_fd_ = -1;
+  }
+  if (read_fd_ >= 0) {
+    ::close(read_fd_);
+    read_fd_ = -1;
+  }
+  if (child_pid_ > 0) {
+    int status = 0;
+    bool exited = false;
+    for (int i = 0; i < 20; ++i) {
+      const pid_t w = ::waitpid(child_pid_, &status, WNOHANG);
+      if (w == child_pid_ || w < 0) {
+        exited = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (!exited) {
+      ::kill(-child_pid_, SIGTERM);
+      ::kill(child_pid_, SIGTERM);
+      for (int i = 0; i < 20; ++i) {
+        const pid_t w = ::waitpid(child_pid_, &status, WNOHANG);
+        if (w == child_pid_ || w < 0) {
+          exited = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    }
+    if (!exited) {
+      ::kill(-child_pid_, SIGKILL);
+      ::kill(child_pid_, SIGKILL);
+      ::waitpid(child_pid_, &status, 0);
+    }
+    child_pid_ = -1;
+  }
+}
+
+AflShowmapStreamResult AflShowmapStream::evaluate_bytes(
+    const std::vector<std::uint8_t>& payload) {
+  AflShowmapStreamResult res;
+  if (!is_running() && !start()) {
+    return res;
+  }
+
+  const int io_timeout_ms = std::max(timeout_ms_ * 3, 15000);
+  const std::uint32_t len = static_cast<std::uint32_t>(payload.size());
+  if (!write_all_fd(write_fd_, &len, sizeof(len), io_timeout_ms) ||
+      (len > 0 && !write_all_fd(write_fd_, payload.data(), payload.size(), io_timeout_ms))) {
+    stop();
+    return res;
+  }
+
+  std::uint16_t status_word = 0;
+  std::uint32_t num_edges = 0;
+  if (!read_all_fd(read_fd_, &status_word, sizeof(status_word), io_timeout_ms) ||
+      !read_all_fd(read_fd_, &num_edges, sizeof(num_edges), io_timeout_ms)) {
+    stop();
+    return res;
+  }
+  if (num_edges > (1u << 24)) {
+    stop();
+    return res;
+  }
+
+  if (num_edges > 0) {
+    std::vector<std::uint8_t> raw_edges(static_cast<std::size_t>(num_edges) * 5u);
+    if (!read_all_fd(read_fd_, raw_edges.data(), raw_edges.size(), io_timeout_ms)) {
+      stop();
+      return res;
+    }
+    res.edges.reserve(num_edges);
+    for (std::uint32_t i = 0; i < num_edges; ++i) {
+      std::uint32_t edge_id = 0;
+      std::memcpy(&edge_id, raw_edges.data() + static_cast<std::size_t>(i) * 5u, 4u);
+      const std::uint8_t hit = raw_edges[static_cast<std::size_t>(i) * 5u + 4u];
+      res.edges.emplace_back(edge_id, hit);
+    }
+  }
+
+  std::uint32_t stdout_len = 0;
+  if (!read_all_fd(read_fd_, &stdout_len, sizeof(stdout_len), io_timeout_ms) ||
+      (stdout_len > 0 && !skip_all_fd(read_fd_, stdout_len, io_timeout_ms))) {
+    stop();
+    return res;
+  }
+  std::uint32_t stderr_len = 0;
+  if (!read_all_fd(read_fd_, &stderr_len, sizeof(stderr_len), io_timeout_ms) ||
+      (stderr_len > 0 && !skip_all_fd(read_fd_, stderr_len, io_timeout_ms))) {
+    stop();
+    return res;
+  }
+
+  const std::uint16_t exit_kind = static_cast<std::uint16_t>(status_word & 0x03u);
+  if (exit_kind == 0) {
+    res.kind = AflShowmapResult::Kind::Success;
+  } else if (exit_kind == 1) {
+    res.kind = AflShowmapResult::Kind::Hang;
+  } else {
+    res.kind = AflShowmapResult::Kind::Crash;
+  }
+  res.stream_healthy = true;
+  return res;
+}
+
+AflShowmapStreamResult AflShowmapStream::evaluate_file(
+    const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return AflShowmapStreamResult{AflShowmapResult::Kind::Hang, {}, true};
+  }
+  std::vector<std::uint8_t> payload((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+  return evaluate_bytes(payload);
 }
 
 }  // namespace symcc_fuzzing

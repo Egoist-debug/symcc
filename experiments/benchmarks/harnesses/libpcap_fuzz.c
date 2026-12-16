@@ -1,8 +1,10 @@
+#define _GNU_SOURCE
 #include <pcap/pcap.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /*
  * Standard libpcap offline parser + BPF filter harness reading directly from
@@ -10,29 +12,25 @@
  * expressions propagate intact from fread() into libpcap packet buffers with
  * zero temporary-file boundary or race conditions.
  *
- * Selective configuration: SYMCC_SYMBOLIC_RANGES="40:" skips the 24-byte PCAP
- * global header + 16-byte first packet record header [0, 40) while symbolizing
- * packet payload bytes [40, EOF).
+ * AFL/CmpLog builds use shared-memory persistent mode (__AFL_LOOP(10000)) with
+ * fmemopen() over __AFL_FUZZ_TESTCASE_BUF; SymCC builds keep single-shot stdin.
+ *
+ * Selective configuration: SYMCC_SYMBOLIC_RANGES="20:24,40:" keeps pcap magic,
+ * version, snaplen [0, 20) and first packet record header [24, 40) concrete
+ * while symbolizing linktype [20, 24) and packet payload bytes [40, EOF).
  */
-int main(int argc, char **argv) {
+#ifdef __AFL_FUZZ_TESTCASE_LEN
+__AFL_FUZZ_INIT();
+#endif
+
+static void process_pcap_stream(FILE *fp, int should_close) {
   char errbuf[PCAP_ERRBUF_SIZE];
-  FILE *fp = stdin;
-  int should_close = 0;
-
-  if (argc > 1 && argv[1][0] != '\0') {
-    fp = fopen(argv[1], "rb");
-    if (!fp) {
-      return 1;
-    }
-    should_close = 1;
-  }
-
   pcap_t *pkts = pcap_fopen_offline(fp, errbuf);
   if (pkts == NULL) {
     if (should_close) {
       fclose(fp);
     }
-    return 0;
+    return;
   }
 
   struct bpf_program prog_ip;
@@ -102,5 +100,36 @@ int main(int argc, char **argv) {
   (void)pcap_stats(pkts, &stats);
   pcap_close(pkts);
   (void)acc;
+}
+
+int main(int argc, char **argv) {
+#ifdef __AFL_FUZZ_TESTCASE_LEN
+  if (argc <= 1 || argv[1][0] == '\0') {
+    unsigned char *afl_buf;
+    __AFL_INIT();
+    afl_buf = __AFL_FUZZ_TESTCASE_BUF;
+    while (__AFL_LOOP(10000)) {
+      int afl_len = __AFL_FUZZ_TESTCASE_LEN;
+      if (afl_len > 0) {
+        FILE *memfp = fmemopen(afl_buf, (size_t)afl_len, "rb");
+        if (memfp != NULL) {
+          process_pcap_stream(memfp, 1);
+        }
+      }
+    }
+    return 0;
+  }
+#endif
+
+  FILE *fp = stdin;
+  int should_close = 0;
+  if (argc > 1 && argv[1][0] != '\0') {
+    fp = fopen(argv[1], "rb");
+    if (!fp) {
+      return 1;
+    }
+    should_close = 1;
+  }
+  process_pcap_stream(fp, should_close);
   return 0;
 }

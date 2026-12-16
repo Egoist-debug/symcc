@@ -2149,10 +2149,13 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         }
       }
     }
-    if (Groups.count({Target, "selective_symcc"}) != 0U) {
-      for (const auto &Arm : ArmsForTarget) {
-        if (Arm != "selective_symcc") {
-          Pairs.insert({Arm, "selective_symcc"});
+    for (const std::string &SelectiveArm :
+         {std::string("selective_symcc_afl"), std::string("selective_symcc")}) {
+      if (Groups.count({Target, SelectiveArm}) != 0U) {
+        for (const auto &Arm : ArmsForTarget) {
+          if (Arm != SelectiveArm) {
+            Pairs.insert({Arm, SelectiveArm});
+          }
         }
       }
     }

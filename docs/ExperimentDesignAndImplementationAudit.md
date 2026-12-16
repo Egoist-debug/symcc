@@ -21,7 +21,7 @@ Release 附件已通过各自 `SHA256SUMS.txt` 校验。RQ2 的 Solver 时间异
 | P1 | 运行期间的覆盖采样开销不计入 `total_cpu_sec` | [`run_equal_wall_benchmark.sh`](../scripts/run_equal_wall_benchmark.sh) 用 `/usr/bin/time` 计量 AFL 与 helper 两个 worker。每次时间序列采样时，campaign 父脚本另行复制语料并运行三次 `afl-showmap`，该进程不在 `master.time` 或 `worker2.time` 的计量范围内。 | 有采样的轮次会额外消耗 CPU 并与 fuzzing 抢资源，报告的 CPU 秒低估实验总消耗。采样间隔和语料大小还会令不同 arm 的干扰程度不同。 | 将采样进程纳入同一 CPU 配额和 CPU 计量，或在独立同配置复现实验中测量采样开销。汇总同时报告 worker CPU、采样 CPU、总 CPU。 |
 | P1 | “2 核同墙钟”由运行两个 worker 实现，没有代码层 CPU 配额或亲和性约束 | [`run_equal_wall_benchmark.sh`](../scripts/run_equal_wall_benchmark.sh) 启动两个 worker，但没有设置 `taskset`、cpuset 或 cgroup `cpu.max`。`--parallel-slots` 只控制同时启动的轮次数量。 | 这提供了相近的并行 worker 数和墙钟时间，不保证每轮获得完全相同的 CPU 时间。BIND9 自身线程、host 争用及并发 slot 都可能改变实际算力。 | 用 cgroup v2 为每个 arm 固定 CPU quota，并记录 throttled time、CPU pressure、CPU 秒和主机负载。采样工作计入同一配额。资源不足时串行排队，不通过超额并发“填满”矩阵。 |
 | P1 | 同一 repeat 的随机种子跨 arm 复用，但汇总使用独立样本 Mann–Whitney 检验 | [`run_server_24h_campaigns.sh`](../scripts/run_server_24h_campaigns.sh) 对每个 repeat 固定 `seed = 1337 + repeat × 101`，所有 arm 都使用相同 repeat seed。统计引擎 [`aggregation.cpp`](../dnslab_core/src/aggregation.cpp) 按两组独立样本调用 Mann–Whitney U。 | 实验设计实际形成按 seed 配对/分块的结果，当前检验没有利用配对关系。每组 n=3 时，两侧精确检验的最小 p 值为 0.1，因此当前样本量不可能达到 0.05 显著性阈值。 | 保留共同 seed 作为配对区组，采用配对随机化检验或相应的配对方法，并报告每个 seed 的 arm 间差值。增加重复数，预先指定主比较和多重比较处理。不能把边集合相交去噪次数当作独立 fuzzing 重复。 |
-| P1 | RQ1 超时扫描是每个设置各跑 5 个不同种子类各一次，不是每设置的独立重复 | [`run_rq1_solver_timeout_sensitivity.sh`](../scripts/run_rq1_solver_timeout_sensitivity.sh) 对五个 seed class 各运行一次。随机种子固定为 11，timeout 依 `{100,250,500,1000,10000}` 升序执行。 | timeout 效果与 seed class 和执行先后顺序混合，无法估计同一 seed 上的随机波动。五类 seed 不代表一个 timeout 设置下有 5 次同分布独立重复。 | 以 seed class × 随机种子为区组，每个区组运行全部 timeout。区组内随机化设置顺序，保留逐轮原始结果，按配对差值分析。 |
+| P1 | RQ1 超时扫描已升级为多随机种子配对区组（`--seeds <csv>`），但旧 Release 数据仍为单随机种子 | [`run_rq1_solver_timeout_sensitivity.sh`](../scripts/run_rq1_solver_timeout_sensitivity.sh) 现已支持 `--seeds <csv>` 的 `seed_class × random_seed` 配对区组、区组内随机化 timeout 顺序以及 C++ 批量去重校验（`--validate-batch`）；旧 `exp-rq1-rq2-6h-20261213` 归档仍为单随机种子。 | 旧 Release 无法估计同种子随机波动，需以多随机种子配对区组重测生成新数据。 | 运行 `run_rq1_solver_timeout_sensitivity.sh --seeds 11,23,37` 复测，按配对区组差值分析，不与旧 Release 拼接。 |
 | P1 | ARM64 LLVM 21 存在未被 QSYM 符号化的 IR | 本次 ARM64 构建在 c-ares、zlib、libpng 中报告 `freeze` 及 `umin/umax/smin/smax` 等 LLVM IR 被具体化。原始 SymCC 运行方式允许具体执行继续，实验冒烟检查不测量输入相关表达式是否在这些指令处断链。 | 覆盖仍是实际执行结果，但这些路径的符号探索能力可能不足。该现象不阻止按原始 SymCC fallback 方式运行，结果应注明检查状态。 | 保留 strict IR 作为独立诊断与编译器回归测试。只有运行时证据表明不支持的操作位于核心 fuzz 路径并影响研究结论时，再实现针对性符号语义。 |
 
 ## 功能已经实现，但其效果没有被单独验证
@@ -90,6 +90,27 @@ Release RQ1 扫描中 250 ms 得到 926 条新增边，墙钟平均 7.8 秒。10
 - 本轮尝试关闭 strict IR 后，Unbound 构建越过 strict 检查，但 Clang 21 AArch64 在带 SymCC pass 的 `-O1` / `-O2` 编译中于 LLVM `InstCombinePass` 崩溃，位置为 `services/mesh.c` 的 `mesh_send_reply`。同一文件由普通 Clang `-O2` 编译成功，SymCC pass 在 `-O0` 下编译成功。这个编译器/优化流水线问题仍会阻止当前 ARM64 Unbound 二进制生成，需与 strict IR 门禁分开追踪。
 
 strict IR 测试继续用于编译器诊断与回归。常规正式构建不启用该门禁，smoke 和 campaign 仍校验二进制摘要、种子、符号化字节、候选回流与覆盖结果。后续正式长跑使用新 campaign 目录，以免与旧指纹混合。旧 Release 结果继续按原始 SymCC fallback 配置解释。
+
+### 2026-12-15/16 OpenSpec `optimize-selective-dse-experiments` 优化实施与验证状态
+
+围绕既有 Release（`exp-rq1-rq2-6h-20261213` 与 `exp-rq3-partial-3h-20261214`）暴露的编排、计量、吞吐、稳定性与统计归因瓶颈，全部 17 项优化任务均已完成并验证（零新增 Python 依赖）：
+
+- **P0 编排、聚合与资源计量**：
+  - 修复 `run_server_24h_campaigns.sh` 未绑定 `LOCK_FILE` 与 `paired_slot` 并发瓶颈（改为 `wait_for_any_slot`），统一架构感知路径发现（`scripts/lib/experiment_paths.sh`），透传 `run_campaigns.sh --include-producer-ablation`，解耦 BIND9 `afl_cmplog` 副 worker 二进制（`test/test_campaign_orchestration.sh` 通过）。
+  - `dnslab_core/src/aggregation.cpp` 已为 `selective_symcc_afl` 与 `selective_symcc` 对同目标全部 peer arm 生成 Mann–Whitney U、Vargha–Delaney $\hat{A}_{12}$ 与配对 sign-flip 检验（`dnslab_core_input_model_and_matrix_test` 通过）。
+  - `scripts/lib/experiment_cpu_accounting.sh` 实现 cgroup v2 `cpu.stat` 主计量（子 shell `exec` 前挂载 `$BASHPID`，无竞态）与 `/proc` 进程树回退；`run_equal_wall_benchmark.sh` 实现关停尾中断 `solver_time_sec` 保留（`completed_only_tail_interrupted`）以及默认 `--timeseries-mode offline`（运行期零 `afl-showmap` 抢占，后置 3-pass 逐文件回放 + `-C` 自动降级；`test/test_equal_wall_accounting.sh` 与 `test/test_equal_wall_run_manifest.sh` 通过）。
+  - `run_rq1_solver_timeout_sensitivity.sh` 升级为 `--seeds <csv>` 多随机种子配对区组与 C++ 批量去重校验（`curated_dst1_corpus_builder --validate-batch`；`test/test_rq1_timeout_sweep.sh` 通过）。
+  - `dnslabctl` 新增原生 C++ `backfill-helper-metrics` 与 `rq4-attribute` 子命令（`dnslab_core_release_analysis_test` 通过，已在归档 BIND9 Selective r1 上只读回填验证 `1,294.041s` 求解耗时）。
+- **P1 混合 Producer 效率与预算控制**：
+  - `symcc_fuzzing_helper` 实现持久化流式 `afl-showmap -S` 候选过滤（`AflShowmapStream`）与自动降级、`--min-expand-yield` 滑动窗口低收益节流与紧凑种子优先打分、以及 `--opportunistic-worker2` 空闲核心复用（`SIGSTOP`/`SIGCONT` 进程组调度与无死锁关停）；QSYM 后端新增 `SYMCC_MAX_TOTAL_SOLVER_TIME_MS` 累计预算、`SYMCC_QSYM_CONTEXT_SENSITIVE` 开关与双 64-bit FNV-1a 内存去重缓冲写入（`test/test_symcc_stream_filter.sh`、`test/test_qsym_budget_and_dedup.sh`、`test/test_symcc_yield_and_scoring.sh`、`test/test_opportunistic_worker2.sh` 全部通过）。
+- **P1 对齐预检与自适应选择性符号化**：
+  - `runtime/src/SelectiveInput.cpp` 新增可选 `SYMCC_SELECTIVE_FALLBACK_MODE=dst1_response_full` 降级（未设置时保持严格 fail-closed）；`symcc_fuzzing_helper` 对齐 DST1 section 预检并新增 `--escalate-zero-gen-mode` 有界重试；`benchmarks.lock.json` 与 `run_smoke_pregate.sh` 启用并验证多区间 `SYMCC_SYMBOLIC_RANGES`（`libpcap`: `20:24,40:`，`libpng`: `24:29,33:`；`test/test_runtime_selective_symbolization.sh` 与 `test/test_symcc_precheck_and_escalation.sh` 通过）。
+- **P2 目标 Harness 吞吐、稳定性与结构化变异器**：
+  - Unbound 补丁移除冗余 `/tmp` 写入与 200 ms `SO_RCVTIMEO` 关停阻塞，启用 `__AFL_LOOP(1000)` 持久化复用与每轮 cache 清理（实测 ARM64 AFL 达 `683.90 exec/s`、`98.08% stability`，117 项保真度检查全通过）。
+  - `stdin_driver_main.c` 与 `libpcap_fuzz.c` 启用 `__AFL_LOOP(10000)` 共享内存持久化，RQ3 四个目标实测 `13.3k–88.0k exec/s`、`100.00% stability`、三次 `afl-showmap` 100% 确定性。
+  - BIND9 补丁同步每轮冷 cache/ADB 刷新（默认开启，`NAMED_RESOLVER_AFL_SYMCC_FLUSH_CACHE=0` 可关闭）、保留记录级 `dns_master_dumptostream()` 导出、默认持久化批量收敛至 `1000` 并新增 `BIND9_AFL_ALLOWLIST=1` 构建选项（实测 AFL stability 从 `13.86%` 提升至 `29.69%`，0 crash/hang；注：ARM64 Ubuntu Clang 21.1.8 下 `bind9-symcc` 的 `lib/isc/netmgr/http.c` 与 `unbound-symcc` 的 `services/mesh.c` 均触发同源上游 `InstCombinePass` `-O2` 崩溃，需在 x86_64 完整构建 SymCC 目标）。
+  - `afl_dst1_mutator` 新增 `DST1_POST_PROCESS_MODE`（`strict` 默认 / `wire` / `passthrough`，基准脚本默认 `passthrough`）以及 RR 插入/复制、RDATA/TTL/Type 变异、压缩指针注入、多响应增长算子（`test/test_afl_dst1_custom_callbacks.sh`、`test/test_dst1_structured_splice.sh` 与 `test_dst1_mutator` 全通过）。
+- **全量集成验证**：18/18 `dnslab_core` C++ 单测、16 项 Shell 回归测试、全脚本语法校验、零新增 Python 核查以及 5 个 ARM64 可构建目标（`dnsmasq`、`c-ares`、`libpcap`、`libpng`、`zlib`）的 `run_smoke_pregate.sh` 污点/保真/实时回流/多臂聚合验证均通过。
 
 ## 证据位置
 

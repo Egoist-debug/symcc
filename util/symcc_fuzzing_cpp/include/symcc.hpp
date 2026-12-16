@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,7 +41,8 @@ struct SymCC {
                     const std::optional<std::string>& response_tail_env = std::nullopt);
 
   SymCCResult run(const SymCCInput& input,
-                  const std::filesystem::path& output_dir) const;
+                  const std::filesystem::path& output_dir,
+                  const std::map<std::string, std::string>& env_overrides = {}) const;
 };
 
 }  // namespace symcc_fuzzing

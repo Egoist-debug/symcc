@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -262,6 +263,45 @@ size_t storeOutput(AFLDST1MutatorState &State,
   return State.Output.size();
 }
 
+size_t storeRawOutput(AFLDST1MutatorState &State,
+                      const std::vector<uint8_t> &Bytes,
+                      unsigned char **OutBuf) {
+  if (OutBuf == nullptr) {
+    return 0;
+  }
+
+  *OutBuf = nullptr;
+  State.Output.clear();
+  if (Bytes.empty()) {
+    return 0;
+  }
+
+  State.Output.assign(Bytes.begin(), Bytes.end());
+  *OutBuf = State.Output.data();
+  return State.Output.size();
+}
+
+enum class PostProcessMode {
+  Strict,
+  Wire,
+  Passthrough,
+};
+
+PostProcessMode getPostProcessMode() {
+  const char *Value = std::getenv("DST1_POST_PROCESS_MODE");
+  if (Value == nullptr || *Value == '\0') {
+    return PostProcessMode::Strict;
+  }
+  const std::string Mode(Value);
+  if (Mode == "passthrough") {
+    return PostProcessMode::Passthrough;
+  }
+  if (Mode == "wire") {
+    return PostProcessMode::Wire;
+  }
+  return PostProcessMode::Strict;
+}
+
 bool isMutatorOnlyEnabled() {
   const char *Value = std::getenv("DST1_MUTATOR_ONLY");
   return Value != nullptr && std::string(Value) == "1";
@@ -334,6 +374,7 @@ void maybeAttachDonorFamily(DST1Mutator::MutationRequest &Request,
       return;
     }
 
+    Request.Transcript.reset();
     if (Request.ResponseIndex >= SharedResponses) {
       std::uniform_int_distribution<size_t> ResponseDist(0, SharedResponses - 1);
       Request.ResponseIndex = ResponseDist(Rng);
@@ -459,6 +500,305 @@ void refreshTrimState(AFLDST1MutatorState &State) {
   State.Trim.PendingCandidate.clear();
 }
 
+constexpr std::array<uint32_t, 7> RR_TTL_CHOICES = {
+    0U, 1U, 5U, 60U, 300U, 86400U, 0x7FFFFFFFU,
+};
+
+constexpr std::array<uint16_t, 7> RR_TYPE_CHOICES = {
+    1, 2, 5, 6, 15, 16, 28,
+};
+
+void appendBe16(std::vector<uint8_t> &Out, uint16_t Val) {
+  Out.push_back(static_cast<uint8_t>((Val >> 8) & 0xFFU));
+  Out.push_back(static_cast<uint8_t>(Val & 0xFFU));
+}
+
+void appendBe32(std::vector<uint8_t> &Out, uint32_t Val) {
+  Out.push_back(static_cast<uint8_t>((Val >> 24) & 0xFFU));
+  Out.push_back(static_cast<uint8_t>((Val >> 16) & 0xFFU));
+  Out.push_back(static_cast<uint8_t>((Val >> 8) & 0xFFU));
+  Out.push_back(static_cast<uint8_t>(Val & 0xFFU));
+}
+
+std::string parentZoneOf(const std::string &Name) {
+  const auto Labels = splitLabels(Name);
+  if (Labels.size() <= 1) {
+    return Labels.empty() ? "example.test" : Labels.front();
+  }
+  std::vector<std::string> Suffix(Labels.begin() + 1, Labels.end());
+  return joinLabels(Suffix);
+}
+
+std::vector<uint16_t> collectQuestionCompressionOffsets(
+    const std::vector<uint8_t> &QuestionBytes) {
+  std::vector<uint16_t> Offsets;
+  size_t Pos = 0;
+  while (Pos < QuestionBytes.size()) {
+    const uint8_t Len = QuestionBytes[Pos];
+    if (Len == 0) {
+      break;
+    }
+    if ((Len & 0xC0U) == 0xC0U || Len > 63 || Pos + 1 + Len > QuestionBytes.size()) {
+      break;
+    }
+    Offsets.push_back(static_cast<uint16_t>(12U + Pos));
+    Pos += 1U + Len;
+  }
+  if (Offsets.empty()) {
+    Offsets.push_back(12U);
+  }
+  return Offsets;
+}
+
+std::vector<uint8_t> buildRdataForType(uint16_t Type,
+                                       const std::string &ParentZone,
+                                       uint16_t SuffixPtr,
+                                       bool UseCompressionPtr,
+                                       std::mt19937 &Rng) {
+  std::uniform_int_distribution<int> ByteDist(1, 254);
+  std::vector<uint8_t> Rdata;
+  switch (Type) {
+  case 1: // A
+    Rdata = {192, 0, 2, static_cast<uint8_t>(ByteDist(Rng))};
+    break;
+  case 28: // AAAA
+    Rdata = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+             0,    0,    0,    0,    0, 0, 0, static_cast<uint8_t>(ByteDist(Rng))};
+    break;
+  case 2: // NS
+  case 5: // CNAME
+  case 12: // PTR
+  case 39: { // DNAME
+    if (UseCompressionPtr && SuffixPtr >= 12) {
+      const char *Prefix = (Type == 2) ? "ns1" : "alias";
+      const size_t PrefixLen = std::strlen(Prefix);
+      Rdata.push_back(static_cast<uint8_t>(PrefixLen));
+      Rdata.insert(Rdata.end(), Prefix, Prefix + PrefixLen);
+      appendBe16(Rdata, static_cast<uint16_t>(0xC000U | (SuffixPtr & 0x3FFFU)));
+    } else {
+      const std::string Target =
+          std::string(Type == 2 ? "ns" : "cname") +
+          std::to_string(ByteDist(Rng) % 9 + 1) + "." + ParentZone;
+      Rdata = DNSNameCodec::encode(Target);
+    }
+    break;
+  }
+  case 15: { // MX
+    appendBe16(Rdata, static_cast<uint16_t>((ByteDist(Rng) % 5 + 1) * 10));
+    if (UseCompressionPtr && SuffixPtr >= 12) {
+      Rdata.push_back(4);
+      Rdata.insert(Rdata.end(), {'m', 'a', 'i', 'l'});
+      appendBe16(Rdata, static_cast<uint16_t>(0xC000U | (SuffixPtr & 0x3FFFU)));
+    } else {
+      auto Exch = DNSNameCodec::encode("mail." + ParentZone);
+      Rdata.insert(Rdata.end(), Exch.begin(), Exch.end());
+    }
+    break;
+  }
+  case 6: { // SOA
+    auto Mname = DNSNameCodec::encode("ns1." + ParentZone);
+    auto Rname = DNSNameCodec::encode("hostmaster." + ParentZone);
+    Rdata.insert(Rdata.end(), Mname.begin(), Mname.end());
+    Rdata.insert(Rdata.end(), Rname.begin(), Rname.end());
+    appendBe32(Rdata, 2026121501U);
+    appendBe32(Rdata, 3600U);
+    appendBe32(Rdata, 600U);
+    appendBe32(Rdata, 86400U);
+    appendBe32(Rdata, 300U);
+    break;
+  }
+  case 16: { // TXT
+    const std::string Payload = "v=spf1 a:" + ParentZone + " -all";
+    const uint8_t ChunkLen =
+        static_cast<uint8_t>(std::min<size_t>(Payload.size(), 60U));
+    Rdata.push_back(ChunkLen);
+    Rdata.insert(Rdata.end(), Payload.begin(), Payload.begin() + ChunkLen);
+    break;
+  }
+  default:
+    Rdata = {198, 51, 100, static_cast<uint8_t>(ByteDist(Rng))};
+    break;
+  }
+  return Rdata;
+}
+
+std::vector<uint8_t> buildSyntheticRR(const std::string &QName,
+                                      uint16_t PreferredType,
+                                      const std::vector<uint8_t> &QuestionBytes,
+                                      int SectionKind, // 0=Ans, 1=Auth, 2=Add
+                                      bool UseCompressionPtr,
+                                      std::mt19937 &Rng) {
+  std::vector<uint8_t> RR;
+  const std::string ParentZone = parentZoneOf(QName);
+  const auto PtrOffsets = collectQuestionCompressionOffsets(QuestionBytes);
+  const uint16_t QNamePtr = PtrOffsets.front();
+  const uint16_t SuffixPtr =
+      PtrOffsets.size() > 1 ? PtrOffsets[1] : PtrOffsets.front();
+
+  if (SectionKind == 2 && std::uniform_int_distribution<int>(0, 2)(Rng) == 0) {
+    // EDNS0 OPT pseudo-RR in Additional section
+    RR.push_back(0); // root owner
+    appendBe16(RR, 41); // OPT
+    appendBe16(RR, 1232); // UDP payload size
+    appendBe32(RR, 0x00008000U); // DO bit
+    appendBe16(RR, 0); // RDLENGTH=0
+    return RR;
+  }
+
+  uint16_t Type = PreferredType;
+  if (SectionKind == 1) {
+    Type = (std::uniform_int_distribution<int>(0, 2)(Rng) == 0) ? 6 : 2; // SOA or NS
+  } else if (SectionKind == 2) {
+    Type = (std::uniform_int_distribution<int>(0, 1)(Rng) == 0) ? 1 : 28; // Glue A/AAAA
+  } else if (std::uniform_int_distribution<int>(0, 2)(Rng) == 0) {
+    std::uniform_int_distribution<size_t> TypeDist(0, RR_TYPE_CHOICES.size() - 1);
+    Type = RR_TYPE_CHOICES[TypeDist(Rng)];
+  }
+
+  if (UseCompressionPtr) {
+    const uint16_t OwnerPtr = (SectionKind == 1) ? SuffixPtr : QNamePtr;
+    if (SectionKind == 2) {
+      RR.push_back(3);
+      RR.insert(RR.end(), {'n', 's', '1'});
+      appendBe16(RR, static_cast<uint16_t>(0xC000U | (SuffixPtr & 0x3FFFU)));
+    } else {
+      appendBe16(RR, static_cast<uint16_t>(0xC000U | (OwnerPtr & 0x3FFFU)));
+    }
+  } else {
+    std::string Owner = QName;
+    if (SectionKind == 1) {
+      Owner = ParentZone;
+    } else if (SectionKind == 2) {
+      Owner = "ns1." + ParentZone;
+    }
+    auto EncodedOwner = DNSNameCodec::encode(Owner);
+    RR.insert(RR.end(), EncodedOwner.begin(), EncodedOwner.end());
+  }
+
+  const uint32_t Ttl =
+      RR_TTL_CHOICES[std::uniform_int_distribution<size_t>(
+          0, RR_TTL_CHOICES.size() - 1)(Rng)];
+  auto Rdata = buildRdataForType(Type, ParentZone, SuffixPtr, UseCompressionPtr, Rng);
+  appendBe16(RR, Type);
+  appendBe16(RR, 1); // IN
+  appendBe32(RR, Ttl);
+  appendBe16(RR, static_cast<uint16_t>(Rdata.size()));
+  RR.insert(RR.end(), Rdata.begin(), Rdata.end());
+  return RR;
+}
+
+std::optional<size_t> findRRFixedHeaderOffset(const std::vector<uint8_t> &RR) {
+  size_t Pos = 0;
+  while (Pos < RR.size()) {
+    const uint8_t Len = RR[Pos];
+    if ((Len & 0xC0U) == 0xC0U) {
+      if (Pos + 1 >= RR.size()) {
+        return std::nullopt;
+      }
+      Pos += 2;
+      break;
+    }
+    if (Len == 0) {
+      Pos += 1;
+      break;
+    }
+    if (Len > 63 || Pos + 1 + Len > RR.size()) {
+      return std::nullopt;
+    }
+    Pos += 1 + Len;
+  }
+  if (Pos + 10 > RR.size()) {
+    return std::nullopt;
+  }
+  return Pos;
+}
+
+std::optional<std::vector<uint8_t>>
+mutateExistingRR(const std::vector<uint8_t> &RR,
+                 const std::string &QName,
+                 const std::vector<uint8_t> &QuestionBytes,
+                 bool ForceCompression,
+                 std::mt19937 &Rng) {
+  auto FixedOff = findRRFixedHeaderOffset(RR);
+  if (!FixedOff) {
+    return std::nullopt;
+  }
+  const size_t Hdr = *FixedOff;
+  const uint16_t Type = readBe16(RR, Hdr);
+  const uint16_t DnsClass = readBe16(RR, Hdr + 2);
+  const uint16_t RdLen = readBe16(RR, Hdr + 8);
+  const size_t RdataOff = Hdr + 10;
+  if (RdataOff + RdLen != RR.size()) {
+    return std::nullopt;
+  }
+
+  const auto PtrOffsets = collectQuestionCompressionOffsets(QuestionBytes);
+  const uint16_t TargetPtr =
+      PtrOffsets[std::uniform_int_distribution<size_t>(0, PtrOffsets.size() - 1)(
+          Rng)];
+  const std::string ParentZone = parentZoneOf(QName);
+
+  const int SubOp =
+      ForceCompression ? 3 : std::uniform_int_distribution<int>(0, 3)(Rng);
+
+  std::vector<uint8_t> Out = RR;
+  switch (SubOp) {
+  case 0: { // TTL extreme mutation
+    const uint32_t NewTtl =
+        RR_TTL_CHOICES[std::uniform_int_distribution<size_t>(
+            0, RR_TTL_CHOICES.size() - 1)(Rng)];
+    Out[Hdr + 4] = static_cast<uint8_t>((NewTtl >> 24) & 0xFFU);
+    Out[Hdr + 5] = static_cast<uint8_t>((NewTtl >> 16) & 0xFFU);
+    Out[Hdr + 6] = static_cast<uint8_t>((NewTtl >> 8) & 0xFFU);
+    Out[Hdr + 7] = static_cast<uint8_t>(NewTtl & 0xFFU);
+    return Out;
+  }
+  case 1: { // RDATA byte mutation (preserves valid domain wire encoding for name types)
+    if (Type == 2 || Type == 5 || Type == 12 || Type == 39) {
+      auto NewRdata =
+          buildRdataForType(Type, ParentZone, TargetPtr, true, Rng);
+      Out.resize(RdataOff);
+      writeBe16(Out, Hdr + 8, static_cast<uint16_t>(NewRdata.size()));
+      Out.insert(Out.end(), NewRdata.begin(), NewRdata.end());
+      return Out;
+    }
+    if (RdLen == 0) {
+      return std::nullopt;
+    }
+    std::uniform_int_distribution<size_t> PosDist(0, RdLen - 1);
+    const size_t Delta = PosDist(Rng);
+    Out[RdataOff + Delta] ^= static_cast<uint8_t>(
+        std::uniform_int_distribution<int>(1, 255)(Rng));
+    return Out;
+  }
+  case 2: { // RR type + matching valid RDATA transition
+    std::uniform_int_distribution<size_t> TypeDist(0, RR_TYPE_CHOICES.size() - 1);
+    uint16_t NewType = RR_TYPE_CHOICES[TypeDist(Rng)];
+    if (NewType == Type) {
+      NewType = (Type == 1) ? 28 : 1;
+    }
+    auto NewRdata = buildRdataForType(
+        NewType, ParentZone, TargetPtr,
+        std::uniform_int_distribution<int>(0, 1)(Rng) == 1, Rng);
+    std::vector<uint8_t> Rebuilt(RR.begin(), RR.begin() + static_cast<std::ptrdiff_t>(Hdr));
+    appendBe16(Rebuilt, NewType);
+    appendBe16(Rebuilt, DnsClass == 0 ? 1 : DnsClass);
+    Rebuilt.insert(Rebuilt.end(), RR.begin() + static_cast<std::ptrdiff_t>(Hdr + 4),
+                   RR.begin() + static_cast<std::ptrdiff_t>(Hdr + 8));
+    appendBe16(Rebuilt, static_cast<uint16_t>(NewRdata.size()));
+    Rebuilt.insert(Rebuilt.end(), NewRdata.begin(), NewRdata.end());
+    return Rebuilt;
+  }
+  default: { // Compression-pointer injection into RR owner name (or domain RDATA)
+    std::vector<uint8_t> Rebuilt;
+    appendBe16(Rebuilt, static_cast<uint16_t>(0xC000U | (TargetPtr & 0x3FFFU)));
+    Rebuilt.insert(Rebuilt.end(), RR.begin() + static_cast<std::ptrdiff_t>(Hdr),
+                   RR.end());
+    return Rebuilt;
+  }
+  }
+}
+
 std::optional<DST1Mutator::MutationRequest>
 buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rng) {
   auto Question = parseSingleQuestion(Transcript.ClientQuery);
@@ -466,7 +806,7 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
     return std::nullopt;
   }
 
-  std::uniform_int_distribution<int> OperationDist(0, 4);
+  std::uniform_int_distribution<int> OperationDist(0, 6);
   DST1Mutator::MutationRequest Request;
 
   switch (OperationDist(Rng)) {
@@ -512,7 +852,9 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
     Request.Transcript = TranscriptMutation;
     return Request;
   }
-  case 3: {
+  case 3:
+  case 4:
+  case 5: {
     if (Transcript.Responses.empty()) {
       return std::nullopt;
     }
@@ -528,7 +870,7 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
 
     DST1Mutator::ResponseMutation Mutation;
     const uint16_t Flags = readBe16(Layout->Header, 2);
-    std::uniform_int_distribution<int> ResponseOpDist(0, 4);
+    std::uniform_int_distribution<int> ResponseOpDist(0, 9);
 
     switch (ResponseOpDist(Rng)) {
     case 0:
@@ -549,7 +891,7 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
       Mutation.ANCOUNT = static_cast<uint16_t>(CountDist(Rng));
       break;
     }
-    default: {
+    case 4: {
       const bool HasAuthority = !Layout->AuthorityRRs.empty();
       const bool HasAdditional = !Layout->AdditionalRRs.empty();
       if (!HasAuthority && !HasAdditional) {
@@ -578,20 +920,179 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
       }
       break;
     }
+    case 5: { // RR insertion into Answer / Authority / Additional
+      const int SectionKind = std::uniform_int_distribution<int>(0, 2)(Rng);
+      const bool UsePtr = std::uniform_int_distribution<int>(0, 1)(Rng) == 1;
+      auto NewRR = buildSyntheticRR(Question->Name, Question->Type,
+                                    Layout->QuestionBytes, SectionKind, UsePtr, Rng);
+      if (SectionKind == 0) {
+        if (Layout->AnswerRRs.size() >= 8) {
+          return std::nullopt;
+        }
+        auto RRs = Layout->AnswerRRs;
+        RRs.push_back(std::move(NewRR));
+        Mutation.AnswerRRs = std::move(RRs);
+      } else if (SectionKind == 1) {
+        if (Layout->AuthorityRRs.size() >= 8) {
+          return std::nullopt;
+        }
+        auto RRs = Layout->AuthorityRRs;
+        RRs.push_back(std::move(NewRR));
+        Mutation.AuthorityRRs = std::move(RRs);
+      } else {
+        if (Layout->AdditionalRRs.size() >= 8) {
+          return std::nullopt;
+        }
+        auto RRs = Layout->AdditionalRRs;
+        RRs.push_back(std::move(NewRR));
+        Mutation.AdditionalRRs = std::move(RRs);
+      }
+      break;
+    }
+    case 6: { // RR duplication (with optional TTL/RDATA mutation)
+      std::vector<int> NonEmptySections;
+      if (!Layout->AnswerRRs.empty() && Layout->AnswerRRs.size() < 8) {
+        NonEmptySections.push_back(0);
+      }
+      if (!Layout->AuthorityRRs.empty() && Layout->AuthorityRRs.size() < 8) {
+        NonEmptySections.push_back(1);
+      }
+      if (!Layout->AdditionalRRs.empty() && Layout->AdditionalRRs.size() < 8) {
+        NonEmptySections.push_back(2);
+      }
+      if (NonEmptySections.empty()) {
+        return std::nullopt;
+      }
+      const int Sec = NonEmptySections[std::uniform_int_distribution<size_t>(
+          0, NonEmptySections.size() - 1)(Rng)];
+      auto &Src = (Sec == 0) ? Layout->AnswerRRs
+                             : (Sec == 1 ? Layout->AuthorityRRs : Layout->AdditionalRRs);
+      const size_t Pick =
+          std::uniform_int_distribution<size_t>(0, Src.size() - 1)(Rng);
+      std::vector<uint8_t> Dup = Src[Pick];
+      if (std::uniform_int_distribution<int>(0, 1)(Rng) == 1) {
+        if (auto Tweaked = mutateExistingRR(Dup, Question->Name,
+                                            Layout->QuestionBytes, false, Rng)) {
+          Dup = std::move(*Tweaked);
+        }
+      }
+      auto Updated = Src;
+      Updated.push_back(std::move(Dup));
+      if (Sec == 0) {
+        Mutation.AnswerRRs = std::move(Updated);
+      } else if (Sec == 1) {
+        Mutation.AuthorityRRs = std::move(Updated);
+      } else {
+        Mutation.AdditionalRRs = std::move(Updated);
+      }
+      break;
+    }
+    case 7:   // RDATA / TTL / Type mutation on an existing RR
+    case 8: { // Compression-pointer injection on an existing RR
+      const bool ForceCompression = (ResponseOpDist(Rng) >= 5);
+      std::vector<int> NonEmptySections;
+      if (!Layout->AnswerRRs.empty()) {
+        NonEmptySections.push_back(0);
+      }
+      if (!Layout->AuthorityRRs.empty()) {
+        NonEmptySections.push_back(1);
+      }
+      if (!Layout->AdditionalRRs.empty()) {
+        NonEmptySections.push_back(2);
+      }
+      if (NonEmptySections.empty()) {
+        // Fallback: insert a compressed synthetic RR
+        auto RRs = Layout->AnswerRRs;
+        RRs.push_back(buildSyntheticRR(Question->Name, Question->Type,
+                                       Layout->QuestionBytes, 0, true, Rng));
+        Mutation.AnswerRRs = std::move(RRs);
+        break;
+      }
+      const int Sec = NonEmptySections[std::uniform_int_distribution<size_t>(
+          0, NonEmptySections.size() - 1)(Rng)];
+      auto Updated =
+          (Sec == 0) ? Layout->AnswerRRs
+                     : (Sec == 1 ? Layout->AuthorityRRs : Layout->AdditionalRRs);
+      const size_t Pick =
+          std::uniform_int_distribution<size_t>(0, Updated.size() - 1)(Rng);
+      auto MutatedRR = mutateExistingRR(Updated[Pick], Question->Name,
+                                        Layout->QuestionBytes, ForceCompression, Rng);
+      if (!MutatedRR) {
+        return std::nullopt;
+      }
+      Updated[Pick] = std::move(*MutatedRR);
+      if (Sec == 0) {
+        Mutation.AnswerRRs = std::move(Updated);
+      } else if (Sec == 1) {
+        Mutation.AuthorityRRs = std::move(Updated);
+      } else {
+        Mutation.AdditionalRRs = std::move(Updated);
+      }
+      break;
+    }
+    default: { // Delegation + glue pair injection (NS in Authority + A/AAAA in Additional)
+      if (Layout->AuthorityRRs.size() >= 8 || Layout->AdditionalRRs.size() >= 8) {
+        return std::nullopt;
+      }
+      auto Auth = Layout->AuthorityRRs;
+      auto Add = Layout->AdditionalRRs;
+      Auth.push_back(buildSyntheticRR(Question->Name, 2, Layout->QuestionBytes,
+                                      1, true, Rng));
+      Add.push_back(buildSyntheticRR(Question->Name, 1, Layout->QuestionBytes,
+                                     2, true, Rng));
+      Mutation.AuthorityRRs = std::move(Auth);
+      Mutation.AdditionalRRs = std::move(Add);
+      break;
+    }
     }
 
     Request.Response = Mutation;
     return Request;
   }
-  default: {
-    if (Transcript.Responses.size() <= 1) {
+  default: { // Multi-response growth or shrink
+    constexpr size_t MAX_GROW_RESPONSES = 6;
+    const bool CanGrow =
+        !Transcript.Responses.empty() &&
+        Transcript.Responses.size() <
+            std::min<size_t>(dst1::MAX_RESPONSES, MAX_GROW_RESPONSES);
+    const bool CanShrink = Transcript.Responses.size() > 1;
+    if (!CanGrow && !CanShrink) {
       return std::nullopt;
     }
 
+    const bool DoGrow =
+        CanGrow && (!CanShrink || std::uniform_int_distribution<int>(0, 2)(Rng) != 0);
     DST1Mutator::TranscriptMutation Mutation;
-    std::uniform_int_distribution<size_t> CountDist(1,
-                                                    Transcript.Responses.size() - 1);
-    Mutation.ResponseCount = static_cast<uint8_t>(CountDist(Rng));
+    if (DoGrow) {
+      auto Responses = Transcript.Responses;
+      const size_t SrcIdx = std::uniform_int_distribution<size_t>(
+          0, Responses.size() - 1)(Rng);
+      std::vector<uint8_t> Cloned = Responses[SrcIdx];
+      // Mutate cloned response (e.g. add an RR or flip AA/RCODE) so it adds semantic diversity
+      if (auto Layout = parseResponseLayout(Cloned)) {
+        DST1Mutator::ResponseMutation CloneMut;
+        const uint16_t Flags = readBe16(Layout->Header, 2);
+        if (std::uniform_int_distribution<int>(0, 1)(Rng) == 0 &&
+            Layout->AnswerRRs.size() < 8) {
+          auto RRs = Layout->AnswerRRs;
+          RRs.push_back(buildSyntheticRR(Question->Name, Question->Type,
+                                         Layout->QuestionBytes, 0, true, Rng));
+          CloneMut.AnswerRRs = std::move(RRs);
+        } else {
+          CloneMut.AA = (Flags & DNS_FLAG_AA) == 0;
+        }
+        if (auto MutClone = applyResponseMutation(Cloned, CloneMut)) {
+          Cloned = std::move(*MutClone);
+        }
+      }
+      Responses.push_back(std::move(Cloned));
+      Mutation.ResponseCount = static_cast<uint8_t>(Responses.size());
+      Mutation.Responses = std::move(Responses);
+    } else {
+      std::uniform_int_distribution<size_t> CountDist(
+          1, Transcript.Responses.size() - 1);
+      Mutation.ResponseCount = static_cast<uint8_t>(CountDist(Rng));
+    }
     Request.Transcript = Mutation;
     return Request;
   }
@@ -739,6 +1240,24 @@ extern "C" __attribute__((visibility("default"))) size_t afl_custom_post_process
   auto Canonical = geninput::canonicalizeTranscript(Input);
   if (Canonical && !Canonical->empty()) {
     return geninput::storeOutput(*State, *Canonical, OutBuf);
+  }
+
+  const auto Mode = geninput::getPostProcessMode();
+  if (Mode == geninput::PostProcessMode::Wire) {
+    if (geninput::DST1Mutator::validateWire(Input).ok()) {
+      auto Parsed = geninput::DST1Mutator::parse(Input);
+      if (Parsed) {
+        auto Serialized = geninput::DST1Mutator::serialize(*Parsed);
+        if (Serialized && !Serialized->empty()) {
+          return geninput::storeRawOutput(*State, *Serialized, OutBuf);
+        }
+      }
+      return geninput::storeRawOutput(*State, Input, OutBuf);
+    }
+  } else if (Mode == geninput::PostProcessMode::Passthrough) {
+    if (!Input.empty()) {
+      return geninput::storeRawOutput(*State, Input, OutBuf);
+    }
   }
 
   *OutBuf = nullptr;

@@ -3,11 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/lib/experiment_cpu_affinity.sh"
+source "$ROOT_DIR/scripts/lib/experiment_cpu_accounting.sh"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
 log() { printf '[eq-bench][%s][%s][r%s] %s\n' "$TARGET" "$ARM" "$REPEAT_INDEX" "$*"; }
 die() { printf '[eq-bench][ERROR] %s\n' "$*" >&2; exit 1; }
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
-RELEASE_DIR="$ROOT_DIR/build/linux/x86_64/release"
+RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 HELPER_BIN="${HELPER_BIN:-$RELEASE_DIR/symcc_fuzzing_helper}"
 MUTATOR_LIB="${MUTATOR_LIB:-$RELEASE_DIR/libafl_dst1_mutator.so}"
 AFL_FUZZ_BIN="${AFL_FUZZ_BIN:-$(command -v afl-fuzz || echo /usr/local/bin/afl-fuzz)}"
@@ -25,6 +27,9 @@ RANDOM_SEED=1337
 AFL_TIMEOUT_MS=2000
 SOLVER_TIMEOUT_MS=500
 PRODUCER_PROFILE=""
+TIMESERIES_MODE="offline"
+OPPORTUNISTIC_WORKER2="${OPPORTUNISTIC_WORKER2:-0}"
+OPPORTUNISTIC_IDLE_RESUME_MS="${OPPORTUNISTIC_IDLE_RESUME_MS:-2000}"
 MANIFEST_ONLY=0
 CPU_SET=""
 
@@ -41,6 +46,8 @@ Usage: scripts/run_equal_wall_benchmark.sh --target <name> --arm <arm> --wall-se
   --seed <S>                AFL++ deterministic random seed (default: 1337)
   --solver-timeout-ms <MS>  SymCC per-query solver timeout ms (default: 500)
   --producer-profile <P>    legacy | optimized (default: optimized)
+  --timeseries-mode <M>     offline | online (default: offline; zero in-run showmap interference)
+  --opportunistic-worker2   Opt-in: share Worker 2 with a SIGSTOP/SIGCONT companion AFL secondary during SymCC idle
   --cpu-set <CPU,CPU>       Two CPU IDs inherited by workers and coverage scoring
   --manifest-only           Write the expected run manifest and exit
 EOF
@@ -58,6 +65,8 @@ while [ "$#" -gt 0 ]; do
 		--seed) RANDOM_SEED="$2"; shift 2 ;;
 		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
 		--producer-profile) PRODUCER_PROFILE="$2"; shift 2 ;;
+		--timeseries-mode) TIMESERIES_MODE="$2"; shift 2 ;;
+		--opportunistic-worker2) OPPORTUNISTIC_WORKER2=1; shift ;;
 		--cpu-set) CPU_SET="$2"; shift 2 ;;
 		--manifest-only) MANIFEST_ONLY=1; shift ;;
 		-h|--help) usage; exit 0 ;;
@@ -86,6 +95,8 @@ if [ -z "$PRODUCER_PROFILE" ]; then
 fi
 [ "$PRODUCER_PROFILE" = "legacy" ] || [ "$PRODUCER_PROFILE" = "optimized" ] ||
 	die "unsupported producer profile: $PRODUCER_PROFILE"
+[ "$TIMESERIES_MODE" = "offline" ] || [ "$TIMESERIES_MODE" = "online" ] ||
+	die "unsupported timeseries mode: $TIMESERIES_MODE"
 
 if [ "$ARM" = "symqemu_afl" ]; then
 	if [ "$MANIFEST_ONLY" -eq 1 ]; then
@@ -240,8 +251,11 @@ jq -n \
 	--arg mutator_binary_sha256 "$mutator_binary_sha256" \
 	--arg runner_sha256 "$(sha256sum "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" | awk '{print $1}')" \
 	--arg affinity_library_sha256 "$(sha256sum "$ROOT_DIR/scripts/lib/experiment_cpu_affinity.sh" | awk '{print $1}')" \
-		--arg manifest_library_sha256 "$(sha256sum "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh" | awk '{print $1}')" \
-		--arg campaign_controller_sha256 "$(sha256sum "$ROOT_DIR/scripts/run_server_24h_campaigns.sh" | awk '{print $1}')" \
+	--arg cpu_accounting_library_sha256 "$(sha256sum "$ROOT_DIR/scripts/lib/experiment_cpu_accounting.sh" | awk '{print $1}')" \
+	--arg manifest_library_sha256 "$(sha256sum "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh" | awk '{print $1}')" \
+	--arg campaign_controller_sha256 "$(sha256sum "$ROOT_DIR/scripts/run_server_24h_campaigns.sh" | awk '{print $1}')" \
+	--arg timeseries_mode "$TIMESERIES_MODE" \
+	--argjson opportunistic_worker2 "$OPPORTUNISTIC_WORKER2" \
 	--arg target_source_commit "$(lock_get '.commit_sha')" \
 	--arg selective_mode "$SEL_MODE" \
 	--arg selective_ranges "$SEL_RANGES" \
@@ -257,6 +271,8 @@ jq -n \
 		repeat_index: $repeat_index,
 		wall_sec: $wall_sec,
 		sample_interval_sec: $sample_interval_sec,
+		timeseries_mode: $timeseries_mode,
+		opportunistic_worker2: ($opportunistic_worker2 == 1),
 		random_seed: $random_seed,
 		cpu_set: $cpu_set,
 		solver_timeout_ms: $solver_timeout_ms,
@@ -281,6 +297,7 @@ jq -n \
 		},
 		runner_sha256: $runner_sha256,
 		affinity_library_sha256: $affinity_library_sha256,
+		cpu_accounting_library_sha256: $cpu_accounting_library_sha256,
 		manifest_library_sha256: $manifest_library_sha256,
 		campaign_controller_sha256: $campaign_controller_sha256,
 		producer_switches: {
@@ -416,13 +433,16 @@ snapshot_queues() {
 		rm -rf "$snap_dir"
 		mkdir -p "$snap_dir"
 		idx=0
-		for qd in "$afl_out/master/queue" "$afl_out/secondary/queue"; do
+		for qname in master secondary; do
+			qd="$afl_out/$qname/queue"
 			[ -d "$qd" ] || continue
 			for f in "$qd"/*; do
 				[ -f "$f" ] || continue
-				[ "$(basename "$f")" = "README.txt" ] && continue
+				base="$(basename "$f")"
+				[ "$base" = "README.txt" ] && continue
 				idx=$((idx + 1))
-				cp -f "$f" "$snap_dir/$(printf "%06d" "$idx")_$(basename "$f")" 2>/dev/null || true
+				dst="$snap_dir/${qname}_${base}"
+				ln -f "$f" "$dst" 2>/dev/null || cp -f "$f" "$dst" 2>/dev/null || true
 			done
 		done
 		printf "%s\n" "$idx"
@@ -435,13 +455,125 @@ snapshot_queues() {
 	fi
 }
 
+replay_offline_snapshots() {
+	local manifest_tsv="$1"
+	local snaps_root="$2"
+	local score_port_base="$3"
+	[ -s "$manifest_tsv" ] || return 0
+
+	local snap_count
+	snap_count="$(wc -l <"$manifest_tsv")"
+	if [ "$snap_count" -ge 2 ]; then
+		# Fast path: 3-pass per-file afl-showmap over the union of all snapshot files,
+		# then exact per-snapshot 3-run intersection over each snapshot's file list.
+		local union_dir="$snaps_root/union_corpus"
+		local perfile_root="$snaps_root/perfile"
+		mkdir -p "$union_dir" "$perfile_root"
+		local s_elapsed s_imp s_cnt s_dir f base
+		while IFS=$'\t' read -r s_elapsed s_imp s_cnt s_dir; do
+			[ -d "$s_dir" ] || continue
+			for f in "$s_dir"/*; do
+				[ -f "$f" ] || continue
+				base="$(basename "$f")"
+				[ -e "$union_dir/$base" ] || ln -f "$f" "$union_dir/$base" 2>/dev/null || cp -f "$f" "$union_dir/$base" 2>/dev/null || true
+			done
+		done <"$manifest_tsv"
+
+		local union_files
+		union_files="$(find "$union_dir" -maxdepth 1 -type f | wc -l)"
+		if [ "$union_files" -gt 0 ]; then
+			local perfile_ok=1 r
+			for r in 1 2 3; do
+				local out_r="$perfile_root/r${r}"
+				mkdir -p "$out_r"
+				local -a showmap_env=(env)
+				local -a showmap_cmd=()
+				if [ "$TARGET" = "bind9" ]; then
+					local lport=$((score_port_base + 1))
+					local fport=$((score_port_base))
+					render_bind9_conf "$lport" "$fport" "$perfile_root/named_r${r}.conf"
+					[ -z "$AFL_LD" ] || showmap_env+=(LD_LIBRARY_PATH="$AFL_LD")
+					showmap_env+=(
+						NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$lport"
+						NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80
+					)
+					showmap_cmd=(
+						"$AFL_SHOWMAP_BIN" -q -e -m none -t "$AFL_TIMEOUT_MS"
+						-i "$union_dir" -o "$out_r" --
+						"$AFL_BIN" -n 1 -g -c "$perfile_root/named_r${r}.conf"
+						-A "resolver-afl-symcc:127.0.0.1:$fport"
+					)
+				else
+					[ -z "$AFL_LD" ] || showmap_env+=(LD_LIBRARY_PATH="$AFL_LD")
+					showmap_cmd=(
+						"$AFL_SHOWMAP_BIN" -q -e -m none -t "$AFL_TIMEOUT_MS"
+						-i "$union_dir" -o "$out_r" -- "$AFL_BIN"
+					)
+				fi
+				"$TIME_BIN" -f '%U %S %e' -o "$OUTPUT_DIR/sample_offline_perfile_r${r}.time" \
+					taskset -c "$CPU_SET" "${showmap_env[@]}" "${showmap_cmd[@]}" \
+					>/dev/null 2>&1 || true
+				# Verify real per-file traces were actually produced inside $out_r
+				local produced
+				produced="$(find "$out_r" -maxdepth 1 -type f 2>/dev/null | wc -l)"
+				if [ "$produced" -eq 0 ]; then
+					perfile_ok=0
+					break
+				fi
+			done
+
+			if [ "$perfile_ok" -eq 1 ]; then
+				local offline_cpu
+				offline_cpu="$(sum_sample_cpu "$OUTPUT_DIR/sample")"
+				SAMPLE_CPU_SEC="$(awk -v a="$SAMPLE_CPU_SEC" -v b="$offline_cpu" 'BEGIN { printf "%.3f", a+b }')"
+				while IFS=$'\t' read -r s_elapsed s_imp s_cnt s_dir; do
+					local tmp_s="$perfile_root/eval_${s_elapsed}"
+					mkdir -p "$tmp_s"
+					for r in 1 2 3; do
+						: >"$tmp_s/r${r}.raw"
+						if [ -d "$s_dir" ]; then
+							for f in "$s_dir"/*; do
+								[ -f "$f" ] || continue
+								base="$(basename "$f")"
+								[ -f "$perfile_root/r${r}/$base" ] && cut -d: -f1 "$perfile_root/r${r}/$base" >>"$tmp_s/r${r}.raw"
+							done
+						fi
+						sort -u "$tmp_s/r${r}.raw" >"$tmp_s/r${r}.edges"
+					done
+					local snap_edges
+					snap_edges="$(comm -12 "$tmp_s/r1.edges" "$tmp_s/r2.edges" | comm -12 - "$tmp_s/r3.edges" | wc -l)"
+					printf '%s\t%s\t%s\t%s\t%s\n' "$s_elapsed" "$snap_edges" "$s_imp" "$s_cnt" "$SAMPLE_CPU_SEC" >>"$TS_FILE"
+					rm -rf "$tmp_s"
+				done <"$manifest_tsv"
+				return 0
+			fi
+			rm -f "$OUTPUT_DIR"/sample_offline_perfile_*.time
+		fi
+	fi
+
+	# Fallback path: 3-pass afl-showmap -C per snapshot offline (works with any showmap binary/stub)
+	local s_elapsed s_imp s_cnt s_dir sample_time_prefix snap_edges sample_cpu_increment
+	while IFS=$'\t' read -r s_elapsed s_imp s_cnt s_dir; do
+		sample_time_prefix="$OUTPUT_DIR/sample_${s_elapsed}"
+		snap_edges="$(score_corpus_3run_denoised "$s_dir" "$OUTPUT_DIR/snap_edges.tmp" "$score_port_base" "$sample_time_prefix")"
+		sample_cpu_increment="$(sum_sample_cpu "$sample_time_prefix")"
+		SAMPLE_CPU_SEC="$(awk -v a="$SAMPLE_CPU_SEC" -v b="$sample_cpu_increment" 'BEGIN { printf "%.3f", a+b }')"
+		printf '%s\t%s\t%s\t%s\t%s\n' "$s_elapsed" "$snap_edges" "$s_imp" "$s_cnt" "$SAMPLE_CPU_SEC" >>"$TS_FILE"
+		rm -f "$OUTPUT_DIR/snap_edges.tmp"
+	done <"$manifest_tsv"
+}
+
 stop_time_wrapped_pid() {
 	local wrapper_pid="$1"
 	[ -n "$wrapper_pid" ] || return 0
 	kill -0 "$wrapper_pid" 2>/dev/null || return 0
+	# Resume first in case this process group was SIGSTOP'd by opportunistic Worker-2 sharing.
+	kill -CONT -"$wrapper_pid" 2>/dev/null || true
+	kill -CONT "$wrapper_pid" 2>/dev/null || true
 	local child_pids
 	child_pids="$(pgrep -P "$wrapper_pid" 2>/dev/null || true)"
 	if [ -n "$child_pids" ]; then
+		kill -CONT $child_pids 2>/dev/null || true
 		kill -TERM $child_pids 2>/dev/null || true
 	else
 		kill -TERM "$wrapper_pid" 2>/dev/null || true
@@ -454,6 +586,7 @@ stop_time_wrapped_pid() {
 	if kill -0 "$wrapper_pid" 2>/dev/null; then
 		child_pids="$(pgrep -P "$wrapper_pid" 2>/dev/null || true)"
 		[ -n "$child_pids" ] && kill -KILL $child_pids 2>/dev/null || true
+		kill -KILL -"$wrapper_pid" 2>/dev/null || true
 		kill -KILL "$wrapper_pid" 2>/dev/null || true
 	fi
 	wait "$wrapper_pid" 2>/dev/null || true
@@ -476,16 +609,19 @@ CMPLOG_ARGS=()
 FOREIGN_ARGS=()
 SYNC_ENV=()
 HELPER_SEL_ENV=(SYMCC_SOLVER_TIMEOUT_MS="$SOLVER_TIMEOUT_MS")
-RUN_AFL_BIN="$AFL_BIN"
-RUN_AFL_LD="$AFL_LD"
+MASTER_AFL_BIN="$AFL_BIN"
+MASTER_AFL_LD="$AFL_LD"
+SECONDARY_AFL_BIN="$AFL_BIN"
+SECONDARY_AFL_LD="$AFL_LD"
 
 case "$ARM" in
 	afl_pp) ;;
 	afl_cmplog)
 		if [ "$TARGET" = "bind9" ]; then
-			# BIND9 uses shared libs in build tree: -c 0 keeps CmpLog libdns.so consistent.
-			RUN_AFL_BIN="$CMPLOG_BIN"
-			RUN_AFL_LD="$CMPLOG_LD"
+			# BIND9 uses shared libs in build tree: -c 0 keeps CmpLog libdns.so consistent on master,
+			# while secondary runs the plain AFL binary to avoid unnecessary CmpLog instrumentation overhead.
+			MASTER_AFL_BIN="$CMPLOG_BIN"
+			MASTER_AFL_LD="$CMPLOG_LD"
 			CMPLOG_ARGS=(-c 0)
 		else
 			CMPLOG_ARGS=(-c "$CMPLOG_BIN")
@@ -493,7 +629,10 @@ case "$ARM" in
 		;;
 	afl_dst1_mutator)
 		[ -f "$MUTATOR_LIB" ] || die "missing $MUTATOR_LIB"
-		MUT_ENV=(AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_LIB")
+		MUT_ENV=(
+			AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_LIB"
+			DST1_POST_PROCESS_MODE="${DST1_POST_PROCESS_MODE:-passthrough}"
+		)
 		;;
 	full_symcc_afl|full_symcc_afl_legacy)
 		IS_HYBRID=1
@@ -550,40 +689,83 @@ if [ "$TARGET" = "bind9" ]; then
 		SYMCC_TARGET_REPLY_TIMEOUT_MS=5000
 		SYMCC_RANDOM_SEED="$RANDOM_SEED"
 	)
-	MASTER_TARGET_CMD=("$RUN_AFL_BIN" -n 1 -g -c "$M_CONF" -A "resolver-afl-symcc:127.0.0.1:$M_FWD")
-	SECONDARY_TARGET_CMD=("$RUN_AFL_BIN" -n 1 -g -c "$S_CONF" -A "resolver-afl-symcc:127.0.0.1:$S_FWD")
+	MASTER_TARGET_CMD=("$MASTER_AFL_BIN" -n 1 -g -c "$M_CONF" -A "resolver-afl-symcc:127.0.0.1:$M_FWD")
+	SECONDARY_TARGET_CMD=("$SECONDARY_AFL_BIN" -n 1 -g -c "$S_CONF" -A "resolver-afl-symcc:127.0.0.1:$S_FWD")
 	SYMCC_TARGET_CMD=("$SYMCC_BIN" -n 1 -g -c "$H_CONF" -A "resolver-afl-symcc:127.0.0.1:$H_FWD")
-	HELPER_SHOWMAP_TARGET_CSV="${RUN_AFL_BIN},-n,1,-g,-c,${H_CONF},-A,resolver-afl-symcc:127.0.0.1:${H_FWD}"
+	HELPER_SHOWMAP_TARGET_CSV="${SECONDARY_AFL_BIN},-n,1,-g,-c,${H_CONF},-A,resolver-afl-symcc:127.0.0.1:${H_FWD}"
 else
-	MASTER_TARGET_CMD=("$RUN_AFL_BIN")
-	SECONDARY_TARGET_CMD=("$RUN_AFL_BIN")
+	MASTER_TARGET_CMD=("$MASTER_AFL_BIN")
+	SECONDARY_TARGET_CMD=("$SECONDARY_AFL_BIN")
 	SYMCC_TARGET_CMD=("$SYMCC_BIN")
 	HELPER_EXTRA_ENV=(SYMCC_RANDOM_SEED="$RANDOM_SEED")
 fi
 
 MASTER_TIME="$OUTPUT_DIR/master.time"
 WORKER2_TIME="$OUTPUT_DIR/worker2.time"
+COMPANION_TIME="$OUTPUT_DIR/companion.time"
 MASTER_PID=""
 WORKER2_PID=""
+COMPANION_PID=""
+CPU_ACCOUNTING_METHOD="$(experiment_cpu_accounting_detect_backend)"
+MASTER_CG=""
+WORKER2_CG=""
+MASTER_PROC_PEAK_CPU="0.000"
+WORKER2_PROC_PEAK_CPU="0.000"
+COMPANION_PROC_PEAK_CPU="0.000"
+
+if [ "$CPU_ACCOUNTING_METHOD" = "cgroup_v2" ]; then
+	MASTER_CG="$(experiment_cpu_cgroup_create "w1_${TARGET}_${ARM}_r${REPEAT_INDEX}" || true)"
+	WORKER2_CG="$(experiment_cpu_cgroup_create "w2_${TARGET}_${ARM}_r${REPEAT_INDEX}" || true)"
+	if [ -z "$MASTER_CG" ] || [ -z "$WORKER2_CG" ]; then
+		experiment_cpu_cgroup_cleanup "$MASTER_CG"
+		experiment_cpu_cgroup_cleanup "$WORKER2_CG"
+		MASTER_CG=""
+		WORKER2_CG=""
+		CPU_ACCOUNTING_METHOD="proc_tree_rusage"
+	fi
+fi
+
+sample_worker_proc_cpu() {
+	local cur
+	if [ -n "$MASTER_PID" ] && kill -0 "$MASTER_PID" 2>/dev/null; then
+		cur="$(experiment_proc_tree_cpu_sec "$MASTER_PID")"
+		MASTER_PROC_PEAK_CPU="$(experiment_float_max "$MASTER_PROC_PEAK_CPU" "$cur")"
+	fi
+	if [ -n "$WORKER2_PID" ] && kill -0 "$WORKER2_PID" 2>/dev/null; then
+		cur="$(experiment_proc_tree_cpu_sec "$WORKER2_PID")"
+		WORKER2_PROC_PEAK_CPU="$(experiment_float_max "$WORKER2_PROC_PEAK_CPU" "$cur")"
+	fi
+	if [ -n "$COMPANION_PID" ] && kill -0 "$COMPANION_PID" 2>/dev/null; then
+		cur="$(experiment_proc_tree_cpu_sec "$COMPANION_PID")"
+		COMPANION_PROC_PEAK_CPU="$(experiment_float_max "$COMPANION_PROC_PEAK_CPU" "$cur")"
+	fi
+}
 
 cleanup_workers() {
+	sample_worker_proc_cpu
 	stop_time_wrapped_pid "$MASTER_PID"
 	stop_time_wrapped_pid "$WORKER2_PID"
+	stop_time_wrapped_pid "$COMPANION_PID"
+	experiment_cpu_cgroup_cleanup "$MASTER_CG"
+	experiment_cpu_cgroup_cleanup "$WORKER2_CG"
 }
 trap cleanup_workers EXIT
 
 WALL_START_S="$(date +%s)"
-log "starting $TARGET ($ARM) for ${WALL_SEC}s (2-core equal-wall)"
+log "starting $TARGET ($ARM) for ${WALL_SEC}s (2-core equal-wall, cpu_accounting=$CPU_ACCOUNTING_METHOD, timeseries=$TIMESERIES_MODE)"
 
-	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
-		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
+(
+	[ -z "$MASTER_CG" ] || experiment_cpu_cgroup_attach "$MASTER_CG" "$BASHPID" || true
+	exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+		${MASTER_AFL_LD:+LD_LIBRARY_PATH="$MASTER_AFL_LD"} \
 		AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
 		"${MASTER_EXTRA_ENV[@]}" "${MUT_ENV[@]}" "${SYNC_ENV[@]}" \
 		"$TIME_BIN" -f '%U %S %e' -o "$MASTER_TIME" \
 		taskset -c "$CPU_SET" "$AFL_FUZZ_BIN" -M master "${CMPLOG_ARGS[@]}" "${FOREIGN_ARGS[@]}" \
 		-V "$WALL_SEC" -s "$RANDOM_SEED" -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
-		"${MASTER_TARGET_CMD[@]}" >"$OUTPUT_DIR/master.log" 2>&1 &
-	MASTER_PID=$!
+		"${MASTER_TARGET_CMD[@]}" >"$OUTPUT_DIR/master.log" 2>&1
+) &
+MASTER_PID=$!
 
 wait_s=0
 while [ ! -f "$AFL_OUT_DIR/master/fuzzer_stats" ] && [ "$wait_s" -lt 60 ]; do
@@ -604,50 +786,90 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 	if [ "$PRODUCER_PROFILE" = "optimized" ]; then
 		helper_t_args+=(--fast-afl-bitmap --batch-filter-outputs --edge-only-filter --expand-symcc-queue)
 	fi
-	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
-		-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_SELECTIVE_RESPONSE_INDEX \
-		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
-		${SYMCC_LD:+SYMCC_TARGET_LD_LIBRARY_PATH="$SYMCC_LD"} \
-		"${HELPER_EXTRA_ENV[@]}" "${HELPER_SEL_ENV[@]}" \
-		"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
-		taskset -c "$CPU_SET" "$HELPER_BIN" -o "$OUTPUT_DIR" -n "$(basename "$AFL_OUT_DIR")" -a master -v \
-		--foreign-sync-only --symcc-dir "$SYMCC_SYNC_DIR" "${helper_t_args[@]}" -- \
-		"${SYMCC_TARGET_CMD[@]}" >"$OUTPUT_DIR/helper.log" 2>&1 &
+	if [ "$OPPORTUNISTIC_WORKER2" -eq 1 ]; then
+		(
+			[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
+			exec setsid env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+				${SECONDARY_AFL_LD:+LD_LIBRARY_PATH="$SECONDARY_AFL_LD"} \
+				AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+				"${SECONDARY_EXTRA_ENV[@]}" "${MUT_ENV[@]}" \
+				"$TIME_BIN" -f '%U %S %e' -o "$COMPANION_TIME" \
+				taskset -c "$CPU_SET" "$AFL_FUZZ_BIN" -S secondary \
+				-V "$WALL_SEC" -s $((RANDOM_SEED + 1)) -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
+				"${SECONDARY_TARGET_CMD[@]}" >"$OUTPUT_DIR/secondary.log" 2>&1
+		) &
+		COMPANION_PID=$!
+		helper_t_args+=(--opportunistic-secondary-pid "$COMPANION_PID" --idle-resume-ms "$OPPORTUNISTIC_IDLE_RESUME_MS")
+	fi
+	(
+		[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
+		exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+			-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_SELECTIVE_RESPONSE_INDEX \
+			${SECONDARY_AFL_LD:+LD_LIBRARY_PATH="$SECONDARY_AFL_LD"} \
+			${SYMCC_LD:+SYMCC_TARGET_LD_LIBRARY_PATH="$SYMCC_LD"} \
+			"${HELPER_EXTRA_ENV[@]}" "${HELPER_SEL_ENV[@]}" \
+			"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
+			taskset -c "$CPU_SET" "$HELPER_BIN" -o "$OUTPUT_DIR" -n "$(basename "$AFL_OUT_DIR")" -a master -v \
+			--foreign-sync-only --symcc-dir "$SYMCC_SYNC_DIR" "${helper_t_args[@]}" -- \
+			"${SYMCC_TARGET_CMD[@]}" >"$OUTPUT_DIR/helper.log" 2>&1
+	) &
 	WORKER2_PID=$!
 else
-	env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
-		${RUN_AFL_LD:+LD_LIBRARY_PATH="$RUN_AFL_LD"} \
-		AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
-		"${SECONDARY_EXTRA_ENV[@]}" "${MUT_ENV[@]}" \
-		"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
-		taskset -c "$CPU_SET" "$AFL_FUZZ_BIN" -S secondary \
-		-V "$WALL_SEC" -s $((RANDOM_SEED + 1)) -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
-		"${SECONDARY_TARGET_CMD[@]}" >"$OUTPUT_DIR/secondary.log" 2>&1 &
+	(
+		[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
+		exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+			${SECONDARY_AFL_LD:+LD_LIBRARY_PATH="$SECONDARY_AFL_LD"} \
+			AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+			"${SECONDARY_EXTRA_ENV[@]}" "${MUT_ENV[@]}" \
+			"$TIME_BIN" -f '%U %S %e' -o "$WORKER2_TIME" \
+			taskset -c "$CPU_SET" "$AFL_FUZZ_BIN" -S secondary \
+			-V "$WALL_SEC" -s $((RANDOM_SEED + 1)) -i "$SEED_DIR" -o "$AFL_OUT_DIR" -m none -t "$AFL_TIMEOUT_MS" -- \
+			"${SECONDARY_TARGET_CMD[@]}" >"$OUTPUT_DIR/secondary.log" 2>&1
+	) &
 	WORKER2_PID=$!
+fi
+
+OFFLINE_SNAPS_ROOT="$OUTPUT_DIR/offline_snaps"
+OFFLINE_SNAPS_MANIFEST="$OFFLINE_SNAPS_ROOT/manifest.tsv"
+if [ "$SAMPLE_INTERVAL_SEC" -gt 0 ] && [ "$TIMESERIES_MODE" = "offline" ]; then
+	rm -rf "$OFFLINE_SNAPS_ROOT"
+	mkdir -p "$OFFLINE_SNAPS_ROOT"
+	: >"$OFFLINE_SNAPS_MANIFEST"
 fi
 
 elapsed=0
 next_sample="$SAMPLE_INTERVAL_SEC"
 hard_limit=$((WALL_SEC + 90))
 while kill -0 "$MASTER_PID" 2>/dev/null; do
-	sleep 2
+	sleep 1
+	sample_worker_proc_cpu
 	elapsed=$(( $(date +%s) - WALL_START_S ))
 	if [ "$elapsed" -ge "$hard_limit" ]; then
 		break
 	fi
 	if [ "$SAMPLE_INTERVAL_SEC" -gt 0 ] && [ "$elapsed" -ge "$next_sample" ] && [ "$elapsed" -lt "$WALL_SEC" ]; then
-		snap_dir="$OUTPUT_DIR/snap_tmp"
-		sample_time_prefix="$OUTPUT_DIR/sample_${elapsed}"
-		snap_cnt="$(snapshot_queues "$AFL_OUT_DIR" "$snap_dir" "${sample_time_prefix}_copy.time")"
-		snap_edges="$(score_corpus_3run_denoised "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp" $((PORT_BASE + 80)) "$sample_time_prefix")"
-		sample_cpu_increment="$(sum_sample_cpu "$sample_time_prefix")"
-		SAMPLE_CPU_SEC="$(awk -v a="$SAMPLE_CPU_SEC" -v b="$sample_cpu_increment" 'BEGIN { printf "%.3f", a+b }')"
-		snap_imp="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "corpus_imported")"
-		printf '%s\t%s\t%s\t%s\t%s\n' "$elapsed" "$snap_edges" "$snap_imp" "$snap_cnt" "$SAMPLE_CPU_SEC" >>"$TS_FILE"
-		rm -rf "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp"
+		if [ "$TIMESERIES_MODE" = "offline" ]; then
+			snap_dir="$OFFLINE_SNAPS_ROOT/snap_${elapsed}"
+			snap_cnt="$(snapshot_queues "$AFL_OUT_DIR" "$snap_dir" "$OUTPUT_DIR/sample_${elapsed}_copy.time")"
+			snap_imp="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "corpus_imported")"
+			printf '%s\t%s\t%s\t%s\n' "$elapsed" "$snap_imp" "$snap_cnt" "$snap_dir" >>"$OFFLINE_SNAPS_MANIFEST"
+		else
+			snap_dir="$OUTPUT_DIR/snap_tmp"
+			sample_time_prefix="$OUTPUT_DIR/sample_${elapsed}"
+			snap_cnt="$(snapshot_queues "$AFL_OUT_DIR" "$snap_dir" "${sample_time_prefix}_copy.time")"
+			snap_edges="$(score_corpus_3run_denoised "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp" $((PORT_BASE + 80)) "$sample_time_prefix")"
+			sample_cpu_increment="$(sum_sample_cpu "$sample_time_prefix")"
+			SAMPLE_CPU_SEC="$(awk -v a="$SAMPLE_CPU_SEC" -v b="$sample_cpu_increment" 'BEGIN { printf "%.3f", a+b }')"
+			snap_imp="$(parse_fuzzer_stat "$AFL_OUT_DIR/master/fuzzer_stats" "corpus_imported")"
+			printf '%s\t%s\t%s\t%s\t%s\n' "$elapsed" "$snap_edges" "$snap_imp" "$snap_cnt" "$SAMPLE_CPU_SEC" >>"$TS_FILE"
+			rm -rf "$snap_dir" "$OUTPUT_DIR/snap_edges.tmp"
+		fi
 		next_sample=$((next_sample + SAMPLE_INTERVAL_SEC))
 	fi
 done
+
+# Sample final live process-tree CPU right before stopping workers (captures persistent children).
+sample_worker_proc_cpu
 
 # Wait for AFL master (-V) to complete its clean AFL_FINAL_SYNC=1 exit, then stop worker 2.
 if kill -0 "$MASTER_PID" 2>/dev/null; then
@@ -656,14 +878,40 @@ else
 	wait "$MASTER_PID" 2>/dev/null || true
 fi
 MASTER_PID=""
+sample_worker_proc_cpu
 stop_time_wrapped_pid "$WORKER2_PID"
 WORKER2_PID=""
+stop_time_wrapped_pid "$COMPANION_PID"
+COMPANION_PID=""
+
+M_TIME_CPU="$(parse_time_cpu "$MASTER_TIME")"
+W2_TIME_CPU="$(parse_time_cpu "$WORKER2_TIME")"
+COMP_TIME_CPU="$(parse_time_cpu "$COMPANION_TIME")"
+if [ "$CPU_ACCOUNTING_METHOD" = "cgroup_v2" ]; then
+	M_CG_CPU="$(experiment_cpu_cgroup_read_sec "$MASTER_CG")"
+	W2_CG_CPU="$(experiment_cpu_cgroup_read_sec "$WORKER2_CG")"
+	W2_TIME_SUM="$(awk -v a="$W2_TIME_CPU" -v b="$COMP_TIME_CPU" 'BEGIN { printf "%.3f", a+b }')"
+	M_CPU="$(experiment_float_max "$M_TIME_CPU" "$M_CG_CPU")"
+	W2_CPU="$(experiment_float_max "$W2_TIME_SUM" "$W2_CG_CPU")"
+	experiment_cpu_cgroup_cleanup "$MASTER_CG"
+	experiment_cpu_cgroup_cleanup "$WORKER2_CG"
+	MASTER_CG=""
+	WORKER2_CG=""
+else
+	M_CPU="$(experiment_float_max "$M_TIME_CPU" "$MASTER_PROC_PEAK_CPU")"
+	W2_SELF_CPU="$(experiment_float_max "$W2_TIME_CPU" "$WORKER2_PROC_PEAK_CPU")"
+	COMP_CPU="$(experiment_float_max "$COMP_TIME_CPU" "$COMPANION_PROC_PEAK_CPU")"
+	W2_CPU="$(awk -v a="$W2_SELF_CPU" -v b="$COMP_CPU" 'BEGIN { printf "%.3f", a+b }')"
+fi
 trap - EXIT
 
 WALL_ACTUAL_S=$(( $(date +%s) - WALL_START_S ))
-M_CPU="$(parse_time_cpu "$MASTER_TIME")"
-W2_CPU="$(parse_time_cpu "$WORKER2_TIME")"
 WORKER_CPU_SEC="$(awk -v a="$M_CPU" -v b="$W2_CPU" 'BEGIN { printf "%.3f", a+b }')"
+
+if [ "$SAMPLE_INTERVAL_SEC" -gt 0 ] && [ "$TIMESERIES_MODE" = "offline" ] && [ -s "$OFFLINE_SNAPS_MANIFEST" ]; then
+	replay_offline_snapshots "$OFFLINE_SNAPS_MANIFEST" "$OFFLINE_SNAPS_ROOT" $((PORT_BASE + 80))
+	rm -rf "$OFFLINE_SNAPS_ROOT"
+fi
 
 FINAL_CORPUS="$OUTPUT_DIR/final_corpus"
 DENOISED_EDGES_FILE="$OUTPUT_DIR/denoised_edges.txt"
@@ -691,6 +939,8 @@ SOLVER_METRICS_STATUS="not_applicable"
 SOLVER_QUERY_COUNT="null"
 SOLVER_QUERY_STATUS="not_applicable"
 SOLVER_OUTCOME_STATUS="not_applicable"
+INTERRUPTED_EXECUTIONS=0
+INTERRUPTED_WALL_SEC=0
 HELPER_METRICS_FILE="$SYMCC_SYNC_DIR/metrics.json"
 HELPER_METRICS_PAYLOAD="null"
 if [ "$IS_HYBRID" -eq 1 ]; then
@@ -702,20 +952,22 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 		[ "$(jq -r '.schema_version // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)" = "1" ] &&
 		[ "$(jq -r '.status // ""' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "stopped" ]; then
 		HELPER_METRICS_PAYLOAD="$(jq -c . "$HELPER_METRICS_FILE")"
+		INTERRUPTED_EXECUTIONS="$(jq -r '.interrupted_executions // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
+		INTERRUPTED_WALL_SEC="$(jq -r '(.interrupted_time_ms // 0) / 1000' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
 		if [ "$(jq -r '.solver_query_count | type' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "number" ]; then
 			SOLVER_QUERY_COUNT="$(jq -r '.solver_query_count' "$HELPER_METRICS_FILE")"
 			SOLVER_QUERY_STATUS="complete"
 		fi
 		SOLVER_OUTCOME_STATUS="$(jq -r '.solver_outcome_status // "not_emitted_by_qsym_backend"' "$HELPER_METRICS_FILE")"
-	fi
-	if [ -s "$HELPER_METRICS_FILE" ] &&
-		[ "$(jq -r '.schema_version // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)" = "1" ] &&
-		[ "$(jq -r '.status // ""' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "stopped" ] &&
-		[ "$(jq -r '.interrupted_executions // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)" = "0" ] &&
-		[ "$(jq -r '.solver_time_observations // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)" -gt 0 ] &&
-		[ "$(jq -r '.solver_time_us | type' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "number" ]; then
-		SOLVER_TIME_SEC="$(jq -r '.solver_time_us / 1000000' "$HELPER_METRICS_FILE")"
-		SOLVER_METRICS_STATUS="complete"
+		if [ "$(jq -r '.solver_time_observations // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)" -gt 0 ] &&
+			[ "$(jq -r '.solver_time_us | type' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "number" ]; then
+			SOLVER_TIME_SEC="$(jq -r '.solver_time_us / 1000000' "$HELPER_METRICS_FILE")"
+			if [ "$INTERRUPTED_EXECUTIONS" -eq 0 ]; then
+				SOLVER_METRICS_STATUS="complete"
+			else
+				SOLVER_METRICS_STATUS="completed_only_tail_interrupted"
+			fi
+		fi
 	fi
 fi
 
@@ -743,12 +995,17 @@ jq -n \
 	--argjson worker2_cpu_sec "$W2_CPU" \
 	--argjson solver_time_sec "$SOLVER_TIME_SEC" \
 	--argjson solver_query_count "$SOLVER_QUERY_COUNT" \
+	--argjson interrupted_executions "$INTERRUPTED_EXECUTIONS" \
+	--argjson interrupted_wall_sec "$INTERRUPTED_WALL_SEC" \
 	--arg solver_metrics_status "$SOLVER_METRICS_STATUS" \
 	--arg solver_query_status "$SOLVER_QUERY_STATUS" \
 	--arg solver_outcome_status "$SOLVER_OUTCOME_STATUS" \
 	--arg helper_metrics_file "$HELPER_METRICS_FILE" \
 	--argjson helper_metrics "$HELPER_METRICS_PAYLOAD" \
 	--arg cpu_set "$CPU_SET" \
+	--arg cpu_accounting_method "$CPU_ACCOUNTING_METHOD" \
+	--arg timeseries_mode "$TIMESERIES_MODE" \
+	--argjson opportunistic_worker2 "$OPPORTUNISTIC_WORKER2" \
 	--arg producer_profile "$PRODUCER_PROFILE" \
 	--arg manifest_fingerprint "$manifest_fingerprint" \
 	--argjson helper_fast_bitmap "$helper_fast_bitmap" \
@@ -764,6 +1021,8 @@ jq -n \
 		status: $status,
 		random_seed: $random_seed,
 		producer_profile: $producer_profile,
+		timeseries_mode: $timeseries_mode,
+		opportunistic_worker2: ($opportunistic_worker2 == 1),
 		run_fingerprint: $manifest_fingerprint,
 		metrics: {
 			stable_unique_edges: $stable_unique_edges,
@@ -778,7 +1037,9 @@ jq -n \
 			evaluation_cpu_sec: $evaluation_cpu_sec,
 			total_measured_cpu_sec: $total_measured_cpu_sec,
 			solver_time_sec: $solver_time_sec,
-			solver_query_count: $solver_query_count
+			solver_query_count: $solver_query_count,
+			interrupted_executions: $interrupted_executions,
+			interrupted_wall_sec: $interrupted_wall_sec
 		},
 		metric_status: {
 			solver_time: $solver_metrics_status,
@@ -800,7 +1061,8 @@ jq -n \
 			sampling_cpu_sec: $sampling_cpu_sec,
 			evaluation_cpu_sec: $evaluation_cpu_sec,
 			total_measured_cpu_sec: $total_measured_cpu_sec,
-			cpu_set: $cpu_set
+			cpu_set: $cpu_set,
+			accounting_method: $cpu_accounting_method
 		},
 		foreign_sync_files: $foreign_sync_files,
 		helper_queue_files: $helper_queue_files,

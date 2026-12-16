@@ -23,6 +23,7 @@ target("dnslab_core")
         "src/input_model_eval.cpp",
         "src/matrix_runner.cpp",
         "src/publication_audit.cpp",
+        "src/release_analysis.cpp",
         "../gen_input/src/DST1Mutator.cpp",
         "../gen_input/src/FormatAwareGenerator.cpp",
         "../gen_input/src/BinaryFormat.cpp",
@@ -172,6 +173,13 @@ configure_test_target(
     "test/test_publication_audit.cpp",
     {"dnslab_core"},
     {"include"}
+)
+
+configure_test_target(
+    "dnslab_core_release_analysis_test",
+    "test/test_release_analysis.cpp",
+    {"dnslab_core"},
+    {"include", "../gen_input/include"}
 )
 
 configure_test_target(

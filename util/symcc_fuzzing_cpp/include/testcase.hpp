@@ -25,14 +25,18 @@ std::filesystem::path copy_testcase(const std::filesystem::path& testcase,
 // Score function: higher is better.
 struct TestcaseScore {
   int semantic_tier = 0;
+  bool not_foreign_sync = true;   // Fresh native AFL seeds outrank sync:foreign* re-imports
+  bool compact_size = true;       // Inputs <= 4096 B outrank oversized blobs
   bool new_coverage = false;
   bool derived_from_seed = false;
   long long neg_file_size = -(1LL << 62);
   std::string base_name;
 
-  // Lexicographical comparison, matching Rust's derived Ord on the same fields.
+  // Lexicographical comparison.
   bool operator<(const TestcaseScore& o) const {
     if (semantic_tier != o.semantic_tier) return semantic_tier < o.semantic_tier;
+    if (not_foreign_sync != o.not_foreign_sync) return not_foreign_sync < o.not_foreign_sync;
+    if (compact_size != o.compact_size) return compact_size < o.compact_size;
     if (new_coverage != o.new_coverage) return new_coverage < o.new_coverage;
     if (derived_from_seed != o.derived_from_seed) return derived_from_seed < o.derived_from_seed;
     if (neg_file_size != o.neg_file_size) return neg_file_size < o.neg_file_size;

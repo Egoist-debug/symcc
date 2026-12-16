@@ -4,8 +4,10 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <sys/types.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace symcc_fuzzing {
@@ -43,6 +45,13 @@ class AflMap {
 
   // Merge raw bitmap, returning true only if at least one previously-unseen edge was hit.
   bool merge_edges_only(const std::vector<std::uint8_t>& other_raw);
+
+  // Sparse edge-list checks/merges used by persistent afl-showmap -S streaming proxy.
+  bool has_new_sparse(const std::vector<std::pair<std::uint32_t, std::uint8_t>>& edges,
+                      bool edge_only) const;
+  bool merge_sparse(const std::vector<std::pair<std::uint32_t, std::uint8_t>>& edges,
+                    bool edge_only,
+                    std::size_t min_map_size = 65536);
 
   const std::optional<std::vector<std::uint8_t>>& data() const { return data_; }
 
@@ -95,6 +104,38 @@ struct AflConfig {
   bool copy_to_afl_queue(const std::filesystem::path& testcase,
                          const std::string& src_id,
                          std::string* error_out = nullptr) const;
+};
+
+struct AflShowmapStreamResult {
+  AflShowmapResult::Kind kind = AflShowmapResult::Kind::Hang;
+  std::vector<std::pair<std::uint32_t, std::uint8_t>> edges;
+  bool stream_healthy = false;
+};
+
+class AflShowmapStream {
+ public:
+  AflShowmapStream(const AflConfig& config, bool edge_only, int timeout_ms = 5000);
+  ~AflShowmapStream();
+
+  AflShowmapStream(const AflShowmapStream&) = delete;
+  AflShowmapStream& operator=(const AflShowmapStream&) = delete;
+
+  static bool probe_support(const AflConfig& config);
+
+  bool start(std::string* error_out = nullptr);
+  void stop();
+  bool is_running() const { return child_pid_ > 0 && write_fd_ >= 0 && read_fd_ >= 0; }
+
+  AflShowmapStreamResult evaluate_bytes(const std::vector<std::uint8_t>& payload);
+  AflShowmapStreamResult evaluate_file(const std::filesystem::path& path);
+
+ private:
+  const AflConfig& config_;
+  bool edge_only_ = false;
+  int timeout_ms_ = 5000;
+  pid_t child_pid_ = -1;
+  int write_fd_ = -1;
+  int read_fd_ = -1;
 };
 
 }  // namespace symcc_fuzzing

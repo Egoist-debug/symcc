@@ -72,6 +72,7 @@ public:
     std::optional<uint16_t> ANCOUNT;
     std::optional<uint16_t> NSCOUNT;
     std::optional<uint16_t> ARCOUNT;
+    std::optional<std::vector<std::vector<uint8_t>>> AnswerRRs;
     std::optional<std::vector<std::vector<uint8_t>>> AuthorityRRs;
     std::optional<std::vector<std::vector<uint8_t>>> AdditionalRRs;
     std::optional<std::vector<std::vector<uint8_t>>> GlueRRs;

@@ -2,9 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib/experiment_paths.sh"
 source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
-RELEASE_DIR="$ROOT_DIR/build/linux/x86_64/release"
+RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 SYMCC_BIN="$RELEASE_DIR/symcc"
 SYMCXX_BIN="$RELEASE_DIR/sym++"
 AFL_CC_BIN="${AFL_CC_BIN:-$(command -v afl-clang-fast || echo /usr/local/bin/afl-clang-fast)}"
@@ -480,6 +481,24 @@ build_bind9() {
 		log "[bind9][$mode] building in $tree ..."
 		materialize_pristine_tree "$src_dir" "$tree"
 		apply_target_patches bind9 "$tree"
+		local -a allowlist_env=()
+		if [ "$mode" != "symcc" ]; then
+			local allowlist_file="${BIND9_AFL_ALLOWLIST_FILE:-${AFL_LLVM_ALLOWLIST:-}}"
+			if [ -z "$allowlist_file" ] && [ "${BIND9_AFL_ALLOWLIST:-0}" = "1" ]; then
+				allowlist_file="$tree/.afl-allowlist.txt"
+				cat >"$allowlist_file" <<'EOF'
+# Restrict AFL++ instrumentation to DNS resolver & named logic, excluding noisy lib/isc timers.
+src:*lib/dns/*
+src:*lib/ns/*
+src:*bin/named/*
+EOF
+			fi
+			if [ -n "$allowlist_file" ]; then
+				[ -f "$allowlist_file" ] || die "[bind9][$mode] AFL allowlist file not found: $allowlist_file"
+				allowlist_env=(AFL_LLVM_ALLOWLIST="$allowlist_file")
+				log "[bind9][$mode] using AFL_LLVM_ALLOWLIST=$allowlist_file"
+			fi
+		fi
 		(
 			cd "$tree"
 			autoreconf -fi >/dev/null 2>&1
@@ -489,13 +508,13 @@ build_bind9() {
 					CPPFLAGS='-DENABLE_AFL -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' \
 					./configure --without-libxml2 --without-json-c --without-libidn2 --without-lmdb >/dev/null
 			else
-				run_in_mode_env "$mode" env \
+				run_in_mode_env "$mode" env "${allowlist_env[@]}" \
 					CC="$AFL_CC_BIN" CPPFLAGS= \
 					./configure --enable-fuzzing=afl --without-libxml2 --without-json-c --without-libidn2 --without-lmdb >/dev/null
 			fi
-			run_in_mode_env "$mode" make bind.keys.h >/dev/null
-			run_in_mode_env "$mode" make -C lib -j"$JOBS" >/dev/null
-			run_in_mode_env "$mode" make -C bin/named -j"$JOBS" named >/dev/null
+			run_in_mode_env "$mode" env "${allowlist_env[@]}" make bind.keys.h >/dev/null
+			run_in_mode_env "$mode" env "${allowlist_env[@]}" make -C lib -j"$JOBS" >/dev/null
+			run_in_mode_env "$mode" env "${allowlist_env[@]}" make -C bin/named -j"$JOBS" named >/dev/null
 		)
 		[ -x "$bin" ] || die "[bind9][$mode] build failed: missing $bin"
 	done
