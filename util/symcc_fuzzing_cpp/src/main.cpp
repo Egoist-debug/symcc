@@ -2002,7 +2002,15 @@ static std::uint64_t test_input(const SymCCInput& input,
   }
 
   if (res.killed) {
-    log.info("The target process was killed (probably timeout/OOM); archiving to " + state.hangs.path.string());
+    if (res.exit_code == 124) {
+      log.info("The target process timed out (exit=124); archiving to " + state.hangs.path.string());
+    } else if (res.signaled) {
+      log.info("The target process was terminated by signal " + std::to_string(res.term_signal) +
+               "; archiving to " + state.hangs.path.string());
+    } else {
+      log.info("The target process was killed (exit=" + std::to_string(res.exit_code) +
+               ", probably timeout/OOM); archiving to " + state.hangs.path.string());
+    }
     try {
       copy_testcase(input.request_sample, state.hangs, input.request_sample);
     } catch (const std::exception& e) {
