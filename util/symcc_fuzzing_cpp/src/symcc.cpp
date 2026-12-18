@@ -197,6 +197,9 @@ SymCCResult SymCC::run(const SymCCInput& input,
   SymCCResult r;
   r.test_cases = std::move(tests);
   r.killed = killed;
+  r.exit_code = pr.exit_code;
+  r.signaled = pr.signaled;
+  r.term_signal = pr.term_signal;
   r.elapsed_ms = static_cast<std::uint64_t>(elapsed_ms);
   r.solver_time_us = parse_solver_time_us(pr.stderr_output);
   r.solver_query_count = count_solver_queries(pr.stderr_output);

@@ -12,6 +12,9 @@ namespace symcc_fuzzing {
 struct SymCCResult {
   std::vector<std::filesystem::path> test_cases;
   bool killed = false;
+  int exit_code = 0;
+  bool signaled = false;
+  int term_signal = 0;
   std::uint64_t elapsed_ms = 0;
   std::optional<std::uint64_t> solver_time_us;
   std::uint64_t solver_query_count = 0;

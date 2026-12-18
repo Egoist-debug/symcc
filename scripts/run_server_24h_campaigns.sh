@@ -236,6 +236,13 @@ for target in "${TARGETS[@]}"; do
 				rm -rf "$expected_dir"
 				continue
 			fi
+			if [ "$REUSE_COMPLETED" -eq 1 ] && [ "${REUSE_PURE_AFL_BASELINES:-0}" -eq 1 ] &&
+				experiment_pure_afl_baseline_matches "$run_dir" "$res_json" "$expected_dir/run_manifest.json"; then
+				prior_rev="$(jq -r '.source_revision // "unknown"' "$run_dir/run_manifest.json")"
+				log "reusing verified pure-AFL baseline (identical AFL/CmpLog/Mutator binaries & config; prior source_revision=$prior_rev): $res_json"
+				rm -rf "$expected_dir"
+				continue
+			fi
 			if [ -d "$run_dir" ]; then
 				stale_dir="$OUT_ROOT/stale_runs/${target}_${arm}_r${rep}_$(date -u +%Y%m%dT%H%M%SZ%N)_${SLOT_INDEX}"
 				mkdir -p "$(dirname "$stale_dir")"

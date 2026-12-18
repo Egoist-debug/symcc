@@ -13,6 +13,48 @@ experiment_run_manifest_matches() {
 		[ "$(jq -r '.run_fingerprint // ""' "$result_json" 2>/dev/null || true)" = "$expected_fingerprint" ]
 }
 
+experiment_pure_afl_baseline_matches() {
+	local run_dir="$1"
+	local result_json="$2"
+	local expected_manifest="$3"
+	local manifest_path="$run_dir/run_manifest.json"
+
+	[ -s "$manifest_path" ] && [ -s "$result_json" ] && [ -s "$expected_manifest" ] || return 1
+	[ "$(jq -r '.status // ""' "$result_json" 2>/dev/null || true)" = "ok" ] || return 1
+
+	local arm prior_fp result_fp
+	arm="$(jq -r '.arm // ""' "$expected_manifest" 2>/dev/null || true)"
+	case "$arm" in
+		afl_pp|afl_cmplog|afl_dst1_mutator) ;;
+		*) return 1 ;;
+	esac
+
+	prior_fp="$(jq -r '.fingerprint // ""' "$manifest_path" 2>/dev/null || true)"
+	result_fp="$(jq -r '.run_fingerprint // ""' "$result_json" 2>/dev/null || true)"
+	[ -n "$prior_fp" ] && [ "$prior_fp" = "$result_fp" ] || return 1
+
+	jq -en --slurpfile prev "$manifest_path" --slurpfile exp "$expected_manifest" '
+		($prev[0]) as $p | ($exp[0]) as $e |
+		($p.working_tree_diff_sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") and
+		($p.target == $e.target) and
+		($p.arm == $e.arm) and
+		($p.repeat_index == $e.repeat_index) and
+		($p.wall_sec == $e.wall_sec) and
+		($p.sample_interval_sec == $e.sample_interval_sec) and
+		($p.timeseries_mode == $e.timeseries_mode) and
+		($p.random_seed == $e.random_seed) and
+		($p.afl_timeout_ms == $e.afl_timeout_ms) and
+		($p.target_source_commit == $e.target_source_commit) and
+		($p.seed_corpus_sha256 == $e.seed_corpus_sha256) and
+		($p.benchmark_lock_sha256 == $e.benchmark_lock_sha256) and
+		($p.binaries.afl_sha256 == $e.binaries.afl_sha256) and
+		($p.binaries.afl_artifact_sha256 == $e.binaries.afl_artifact_sha256) and
+		($p.binaries.cmplog_sha256 == $e.binaries.cmplog_sha256) and
+		($p.binaries.cmplog_artifact_sha256 == $e.binaries.cmplog_artifact_sha256) and
+		($p.binaries.mutator_sha256 == $e.binaries.mutator_sha256)
+	' >/dev/null 2>&1
+}
+
 experiment_locked_binary_digest() {
 	local binary="$1"
 	local target="$2"
