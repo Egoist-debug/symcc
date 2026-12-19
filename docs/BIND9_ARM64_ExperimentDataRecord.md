@@ -74,7 +74,7 @@
 - **集合差与并集互补**：
   - `selective_symcc_afl \ full_symcc_afl = +238` 边（反向 `full \ selective = +57` 边），3 轮并集净胜 **+181 边**（`5,900 vs 5,719`）。
   - `selective_symcc_afl \ afl_dst1_mutator = +77` 边；`selective_symcc_afl \ (afl_pp ∪ afl_cmplog ∪ afl_dst1_mutator) = +30` 边（严格独占 `28` 边）；`mutator ∪ selective = 6,335`（对比 `mutator` 单独 `6,258`）。
-  - **跨轮次稳定性风险提醒**：要求“$\ge 2/3$ 轮次稳定命中且纯 AFL 0 次命中”时，当前 `selective_symcc_afl` 为 `0` 条（`full_symcc_afl` 为 `3` 条，其中 `3/3` 轮命中 `2` 条）。
+  - **跨轮次稳定性风险提醒**：要求“≥ 2/3 轮次稳定命中且纯 AFL 0 次命中”时，当前 `selective_symcc_afl` 为 `0` 条（`full_symcc_afl` 为 `3` 条，其中 `3/3` 轮命中 `2` 条）。
 - **两两 Jaccard 相似度（3 轮并集）**：`afl_dst1_mutator` 与 `selective_symcc_afl` 为 **`0.919`**（与 `full_symcc_afl` 为 `0.900`，与 `afl_pp` 为 `0.932`），表明协议变异器与选择性符号执行探索空间存在实质分化。
 
 ---
