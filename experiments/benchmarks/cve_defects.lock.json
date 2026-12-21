@@ -11,7 +11,7 @@
       "is_dns_target": false,
       "input_format": "png_file",
       "harness": "experiments/benchmarks/harnesses/libpng_cve_2025_66293_fuzz.c",
-      "build_recipe": "Clang 21 + AddressSanitizer oracle (-O1 -g -fsanitize=address) paired with AFL++, CmpLog, and SymCC builds of locked libpng v1.6.45 + zlib v1.3.1",
+      "build_recipe": "Clang 21 + AddressSanitizer oracle (-O1 -g -fsanitize=address) paired with AFL++, CmpLog, and SymCC builds of locked libpng v1.6.45 + zlib v1.3.1 using OSS-Fuzz standard checksum bypass (-DCVE_OSSFUZZ_CRC_SKIP -Wl,--wrap=png_create_info_struct -> PNG_CRC_QUIET_USE + PNG_IGNORE_ADLER32)",
       "seed_dir": "experiments/benchmarks/seeds/libpng",
       "seed_corpus_sha256": "6a4301c612bf40657dbb142181bb334abc8b3d8abb33d9c409b0cc8430a88bc1",
       "poc_path": "experiments/benchmarks/pocs/cve_2025_66293_libpng.png",
@@ -31,7 +31,7 @@
         "type": "sanitizer_or_crash",
         "regex": "AddressSanitizer: global-buffer-overflow.*png_image_read_composite|png_sRGB_base"
       },
-      "notes": "Real historical out-of-bounds read past global png_sRGB_base in png_image_read_composite (libpng <= 1.6.51, fixed in 1.6.52) triggered by palette PNGs with partial tRNS transparency and gAMA metadata."
+      "notes": "Real historical out-of-bounds read past global png_sRGB_base in png_image_read_composite (libpng <= 1.6.51, fixed in 1.6.52) triggered by palette PNGs with partial tRNS transparency and gAMA metadata; harness uses standard OSS-Fuzz PNG_CRC_QUIET_USE + PNG_IGNORE_ADLER32 bypass."
     }
   }
 }
