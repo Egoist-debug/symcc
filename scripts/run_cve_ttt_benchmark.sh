@@ -73,12 +73,20 @@ resolve_path() {
 }
 
 check_trigger_oracle() {
-	local oracle_bin="$1" oracle_ld="$2" predicate_type="$3" predicate_regex="$4" input_file="$5"
-	local err_file rc=0
-	err_file="$(mktemp)"
-	local -a env_cmd=(env)
-	[ -z "$oracle_ld" ] || env_cmd+=(LD_LIBRARY_PATH="$oracle_ld")
-	timeout -k 2 15 "${env_cmd[@]}" "$oracle_bin" <"$input_file" >/dev/null 2>"$err_file" || rc=$?
+	local oracle_bin="$1" oracle_ld="$2" predicate_type="$3" predicate_regex="$4" input_file="$5" reuse_err_file="${6:-}"
+	local err_file rc=0 cleanup_err=0
+	if [ -n "$reuse_err_file" ]; then
+		err_file="$reuse_err_file"
+		: >"$err_file"
+	else
+		err_file="$(mktemp)"
+		cleanup_err=1
+	fi
+	if [ -n "$oracle_ld" ]; then
+		timeout -k 2 15 env LD_LIBRARY_PATH="$oracle_ld" "$oracle_bin" <"$input_file" >/dev/null 2>"$err_file" || rc=$?
+	else
+		timeout -k 2 15 "$oracle_bin" <"$input_file" >/dev/null 2>"$err_file" || rc=$?
+	fi
 	local triggered=0
 	case "$predicate_type" in
 		crash_signal)
@@ -104,11 +112,11 @@ check_trigger_oracle() {
 			[ "$rc" -ne 0 ] && triggered=1
 			;;
 		*)
-			rm -f "$err_file"
+			[ "$cleanup_err" -eq 1 ] && rm -f "$err_file"
 			die "unsupported trigger_predicate.type: $predicate_type"
 			;;
 	esac
-	rm -f "$err_file"
+	[ "$cleanup_err" -eq 1 ] && rm -f "$err_file"
 	[ "$triggered" -eq 1 ]
 }
 
@@ -372,8 +380,9 @@ run_single_ttt() {
 	fi
 
 	local triggered=0 ttt_sec="null" hit_path="" hit_sha=""
-	local seen_file="$run_dir/.seen_candidates"
-	: >"$seen_file"
+	local oracle_err="$run_dir/.oracle_err"
+	local -A seen_map=()
+	: >"$oracle_err"
 
 	while true; do
 		local now elapsed
@@ -383,9 +392,9 @@ run_single_ttt() {
 		local cand
 		for cand in "$run_dir"/afl_out/*/crashes/id:* "$run_dir"/afl_out/*/queue/id:* "$run_dir"/symcc_sync/queue/*; do
 			[ -f "$cand" ] || continue
-			grep -Fxq "$cand" "$seen_file" && continue
-			printf '%s\n' "$cand" >>"$seen_file"
-			if check_trigger_oracle "$oracle_bin" "" "$pred_type" "$pred_regex" "$cand"; then
+			[[ -n "${seen_map[$cand]+x}" ]] && continue
+			seen_map["$cand"]=1
+			if check_trigger_oracle "$oracle_bin" "" "$pred_type" "$pred_regex" "$cand" "$oracle_err"; then
 				triggered=1
 				ttt_sec="$elapsed"
 				hit_path="$run_dir/triggering_poc"
@@ -400,6 +409,7 @@ run_single_ttt() {
 		fi
 		sleep "$POLL_INTERVAL_SEC"
 	done
+	rm -f "$oracle_err"
 
 	kill -TERM "$m_pid" "$w2_pid" 2>/dev/null || true
 	sleep 1
