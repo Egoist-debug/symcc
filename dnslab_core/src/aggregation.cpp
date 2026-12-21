@@ -2110,6 +2110,41 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
   }
 
   // 2. statistical_tests.json & delta_vs_baseline.tsv
+  auto computeBinomDouble = [](size_t N, size_t K) -> double {
+    if (K > N) {
+      return 0.0;
+    }
+    if (K > N - K) {
+      K = N - K;
+    }
+    double Result = 1.0;
+    for (size_t I = 1; I <= K; ++I) {
+      Result = Result * static_cast<double>(N - K + I) / static_cast<double>(I);
+    }
+    return Result;
+  };
+  auto minMannWhitneyTwoSidedP =
+      [&](size_t N1, size_t N2) -> std::optional<double> {
+    if (N1 == 0U || N2 == 0U) {
+      return std::nullopt;
+    }
+    const double Comb = computeBinomDouble(N1 + N2, N1);
+    if (!std::isfinite(Comb) || Comb <= 0.0) {
+      return std::nullopt;
+    }
+    return std::min(1.0, 2.0 / Comb);
+  };
+  auto minPairedSignFlipTwoSidedP = [](size_t PairN) -> std::optional<double> {
+    if (PairN == 0U) {
+      return std::nullopt;
+    }
+    const double Denom = std::ldexp(1.0, static_cast<int>(std::min<size_t>(PairN, 1000U)));
+    if (!std::isfinite(Denom) || Denom <= 0.0) {
+      return std::nullopt;
+    }
+    return std::min(1.0, 2.0 / Denom);
+  };
+
   const std::vector<std::string> DeltaHeaders = {
       "target",
       "baseline_arm",
@@ -2123,11 +2158,13 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
       "stat_test_method",
       "mann_whitney_u",
       "mann_whitney_p_two_sided",
+      "mann_whitney_min_p_two_sided",
       "vargha_delaney_a12",
       "a12_magnitude",
       "paired_n",
       "paired_mean_difference",
       "paired_randomization_p_two_sided",
+      "paired_min_p_two_sided",
       "paired_test_status",
       "paired_test_method",
   };
@@ -2150,7 +2187,8 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
       }
     }
     for (const std::string &SelectiveArm :
-         {std::string("selective_symcc_afl"), std::string("selective_symcc")}) {
+         {std::string("selective_symcc_afl"), std::string("selective_symcc"),
+          std::string("selective_symcc_afl_mutator")}) {
       if (Groups.count({Target, SelectiveArm}) != 0U) {
         for (const auto &Arm : ArmsForTarget) {
           if (Arm != SelectiveArm) {
@@ -2251,6 +2289,12 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
           PairedTest.PairCount = PairedDifferences.size();
         }
 
+        const auto MinMwP = minMannWhitneyTwoSidedP(TestRes.N1, TestRes.N2);
+        const auto MinPairedP = minPairedSignFlipTwoSidedP(PairedTest.PairCount);
+        const bool LowRepeatPower =
+            (std::min(TestRes.N1, TestRes.N2) < 5U) ||
+            (PairedTest.PairCount < 5U);
+
         std::map<std::string, std::string> Row;
         Row["target"] = Target;
         Row["baseline_arm"] = BaseArm;
@@ -2265,6 +2309,7 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
         Row["mann_whitney_u"] = formatStatOrNa(TestRes.U1);
         Row["mann_whitney_p_two_sided"] =
             formatStatOrNa(TestRes.PValueTwoSided);
+        Row["mann_whitney_min_p_two_sided"] = formatStatOrNa(MinMwP);
         Row["vargha_delaney_a12"] = formatStatOrNa(TestRes.VarghaDelaneyA12);
         Row["a12_magnitude"] = TestRes.VarghaDelaneyA12.has_value()
                                    ? TestRes.A12Magnitude
@@ -2274,6 +2319,7 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
             formatStatOrNa(PairedTest.MeanDifference);
         Row["paired_randomization_p_two_sided"] =
             formatStatOrNa(PairedTest.PValueTwoSided);
+        Row["paired_min_p_two_sided"] = formatStatOrNa(MinPairedP);
         Row["paired_test_status"] = PairedTest.Status;
         Row["paired_test_method"] = PairedTest.Method;
         DeltaRows.push_back(std::move(Row));
@@ -2290,6 +2336,22 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
             CandStatsOpt.has_value() ? toJson(*CandStatsOpt) : json::Value(nullptr);
         Comp["test"] = toJson(TestRes);
         Comp["paired_test"] = toJson(PairedTest);
+        Comp["mann_whitney_min_achievable_p_two_sided"] =
+            MinMwP.has_value() ? json::Value(round6(*MinMwP))
+                               : json::Value(nullptr);
+        Comp["paired_min_achievable_p_two_sided"] =
+            MinPairedP.has_value() ? json::Value(round6(*MinPairedP))
+                                   : json::Value(nullptr);
+        Comp["low_repeat_power_warning"] = LowRepeatPower;
+        if (LowRepeatPower) {
+          std::ostringstream Note;
+          Note << "n<5: min achievable two-sided exact Mann-Whitney p="
+               << formatStatOrNa(MinMwP)
+               << ", paired sign-flip p=" << formatStatOrNa(MinPairedP);
+          Comp["power_note"] = Note.str();
+        } else {
+          Comp["power_note"] = json::Value(nullptr);
+        }
         Comp["paired_blocks"] = std::move(PairedBlocks);
         StatComparisons.emplace_back(std::move(Comp));
       }

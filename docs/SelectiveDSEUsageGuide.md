@@ -329,6 +329,24 @@ bash scripts/run_third_party_baseline.sh \
 
 > **试点对照实证记录**：在本地 Docker + Podman 上完成的全部三套第三方基线对照结果已固化至 [`experiments/benchmarks/third_party_pilot_report.json`](../experiments/benchmarks/third_party_pilot_report.json)，完整分析与服务器 24h×3 扩展命令见 [`docs/ThirdPartyControlledComparisonReport.md`](ThirdPartyControlledComparisonReport.md)。
 
+### 4.8 RQ4 独占深层分支档案（`scripts/run_rq4_dossier.sh`）与投稿一致性校验
+
+完成 RQ2/RQ3 实验并可选构建 `*-cov` 覆盖率二进制后，可一键归因并 3 次重放验证 `selective_symcc_afl` 与 `selective_symcc_afl_mutator` 相对灰盒基线（`afl_pp ∪ afl_cmplog ∪ afl_dst1_mutator`）的独占边：
+
+```bash
+# 1) 可选构建独立 llvm-cov 覆盖率二进制（不改动 21 个锁定实验 ELF 的 SHA-256）
+bash scripts/build_structured_benchmarks.sh --targets bind9,unbound,libpng,libpcap --with-cov
+
+# 2) 生成并 3 次重放校验 RQ4 深层分支档案（输出 rq4_dossier.{json,tsv,md}）
+bash scripts/run_rq4_dossier.sh \
+  --campaign-root experiments/results/arm64_20261216 \
+  --verify-cases
+
+# 3) 论文数据与实验产物一致性的 fail-closed 校验门禁
+bash scripts/check_paper_claim_alignment.sh \
+  --campaign-root experiments/results/arm64_20261216
+```
+
 ---
 
 ## 5. 如何适配多种被测程序

@@ -18,9 +18,13 @@ SAMPLE_INTERVAL_SEC=1800
 PARALLEL_SLOTS=1
 OUT_ROOT=""
 SOLVER_TIMEOUT_MS=500
+MAX_TOTAL_SOLVER_TIME_MS="${SYMCC_MAX_TOTAL_SOLVER_TIME_MS:-}"
+SYMCC_RUN_TIMEOUT_SEC_VAL="${SYMCC_RUN_TIMEOUT_SEC:-}"
+OPPORTUNISTIC_WORKER2="${OPPORTUNISTIC_WORKER2:-0}"
 REUSE_COMPLETED=0
 INCLUDE_THIRD_PARTY=0
 INCLUDE_PRODUCER_ABLATION=0
+INCLUDE_COMBINED_MUTATOR_ARM=0
 RQ2_TARGETS_CSV="bind9,unbound"
 RQ3_TARGETS_CSV="c-ares,libpcap,libpng,zlib"
 SMOKE_PREGATE_REPORT="${SMOKE_PREGATE_REPORT:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
@@ -28,22 +32,27 @@ SMOKE_PREGATE_REPORT="${SMOKE_PREGATE_REPORT:-$ROOT_DIR/experiments/benchmarks/s
 usage() {
 	cat <<'EOF'
 Usage: scripts/run_server_24h_campaigns.sh --suite <rq2|rq3> [options]
-  --suite <rq2|rq3>          Campaign suite:
-                               rq2 -> bind9,unbound x {afl_pp,afl_cmplog,afl_dst1_mutator,full_symcc_afl,selective_symcc_afl}
-                                      (+ resolverfuzz, resolfuzz when --include-third-party is set and ready)
-                               rq3 -> c-ares,libpcap,libpng,zlib x {afl_pp,afl_cmplog,full_symcc_afl,selective_symcc_afl}
-                                      (+ symqemu_afl when --include-third-party is set and ready)
-  --wall-sec <sec>           Equal wall-clock budget per arm (default: 86400 = 24h)
-  --repeats <N>              Independent repeats per (target, arm) (default: 3; use 5 if cores permit)
-  --sample-interval-sec <S>  Periodic timeseries sampling interval (default: 1800 = 30m)
-  --parallel-slots <K>       Concurrent 2-core run slots (default: 1; requires >= 2*K free cores)
-  --output-dir <dir>         Output directory (default: experiments/results/<suite>)
-  --rq2-targets <csv>        Override RQ2 target list (default: bind9,unbound)
-  --rq3-targets <csv>        Override RQ3 target list (default: c-ares,libpcap,libpng,zlib)
-  --solver-timeout-ms <MS>   SymCC per-query solver timeout ms (default: 500)
-  --include-third-party      Execute ready third-party container baselines (SymQEMU / ResolverFuzz / ResolFuzz)
-  --include-producer-ablation Add Full/Selective legacy-profile arms for a paired 2x2 producer ablation
-  --reuse-completed          Skip (target, arm, repeat) runs with existing run_result.json
+  --suite <rq2|rq3>               Campaign suite:
+                                    rq2 -> bind9,unbound x {afl_pp,afl_cmplog,afl_dst1_mutator,full_symcc_afl,selective_symcc_afl}
+                                           (+ selective_symcc_afl_mutator when --include-combined-mutator-arm is set)
+                                           (+ resolverfuzz, resolfuzz when --include-third-party is set and ready)
+                                    rq3 -> c-ares,libpcap,libpng,zlib x {afl_pp,afl_cmplog,full_symcc_afl,selective_symcc_afl}
+                                           (+ symqemu_afl when --include-third-party is set and ready)
+  --wall-sec <sec>                Equal wall-clock budget per arm (default: 86400 = 24h)
+  --repeats <N>                   Independent repeats per (target, arm) (default: 3; use 5 if cores permit)
+  --sample-interval-sec <S>       Periodic timeseries sampling interval (default: 1800 = 30m)
+  --parallel-slots <K>            Concurrent 2-core run slots (default: 1; requires >= 2*K free cores)
+  --output-dir <dir>              Output directory (default: experiments/results/<suite>)
+  --rq2-targets <csv>             Override RQ2 target list (default: bind9,unbound)
+  --rq3-targets <csv>             Override RQ3 target list (default: c-ares,libpcap,libpng,zlib)
+  --solver-timeout-ms <MS>        SymCC per-query solver timeout ms (default: 500)
+  --max-total-solver-time-ms <MS> Optional per-seed cumulative SymCC solver budget ms
+  --symcc-run-timeout-sec <S>     Optional per-seed SymCC wall timeout sec
+  --opportunistic-worker2         Share Worker 2 with companion AFL secondary during SymCC idle
+  --include-combined-mutator-arm  Add the combined selective_symcc_afl_mutator 6th arm to RQ2
+  --include-third-party           Execute ready third-party container baselines (SymQEMU / ResolverFuzz / ResolFuzz)
+  --include-producer-ablation     Add Full/Selective legacy-profile arms for a paired 2x2 producer ablation
+  --reuse-completed               Skip (target, arm, repeat) runs with existing run_result.json
 EOF
 }
 
@@ -58,6 +67,10 @@ while [ "$#" -gt 0 ]; do
 		--rq2-targets) RQ2_TARGETS_CSV="$2"; shift 2 ;;
 		--rq3-targets) RQ3_TARGETS_CSV="$2"; shift 2 ;;
 		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
+		--max-total-solver-time-ms) MAX_TOTAL_SOLVER_TIME_MS="$2"; shift 2 ;;
+		--symcc-run-timeout-sec) SYMCC_RUN_TIMEOUT_SEC_VAL="$2"; shift 2 ;;
+		--opportunistic-worker2) OPPORTUNISTIC_WORKER2=1; shift ;;
+		--include-combined-mutator-arm) INCLUDE_COMBINED_MUTATOR_ARM=1; shift ;;
 		--include-third-party) INCLUDE_THIRD_PARTY=1; shift ;;
 		--include-producer-ablation) INCLUDE_PRODUCER_ABLATION=1; shift ;;
 		--reuse-completed) REUSE_COMPLETED=1; shift ;;
@@ -126,6 +139,9 @@ verify_symcc_pre_gates() {
 if [ "$SUITE" = "rq2" ]; then
 	IFS=',' read -r -a TARGETS <<< "$RQ2_TARGETS_CSV"
 	ARMS=(afl_pp afl_cmplog afl_dst1_mutator full_symcc_afl selective_symcc_afl)
+	if [ "$INCLUDE_COMBINED_MUTATOR_ARM" -eq 1 ]; then
+		ARMS+=(selective_symcc_afl_mutator)
+	fi
 else
 	IFS=',' read -r -a TARGETS <<< "$RQ3_TARGETS_CSV"
 	ARMS=(afl_pp afl_cmplog full_symcc_afl selective_symcc_afl)
@@ -216,6 +232,10 @@ for target in "${TARGETS[@]}"; do
 			[[ "$arm" == *_legacy ]] && producer_profile="legacy"
 			expected_dir="$OUT_ROOT/.expected_manifests/${target}_${arm}_r${rep}"
 			rm -rf "$expected_dir"
+			extra_runner_args=()
+			[ -n "$MAX_TOTAL_SOLVER_TIME_MS" ] && extra_runner_args+=(--max-total-solver-time-ms "$MAX_TOTAL_SOLVER_TIME_MS")
+			[ -n "$SYMCC_RUN_TIMEOUT_SEC_VAL" ] && extra_runner_args+=(--symcc-run-timeout-sec "$SYMCC_RUN_TIMEOUT_SEC_VAL")
+			[ "$OPPORTUNISTIC_WORKER2" -eq 1 ] && extra_runner_args+=(--opportunistic-worker2)
 			bash "$EQUAL_WALL_RUNNER" \
 				--target "$target" \
 				--arm "$arm" \
@@ -225,6 +245,7 @@ for target in "${TARGETS[@]}"; do
 				--port-base "$port_base" \
 				--seed "$seed" \
 				--solver-timeout-ms "$SOLVER_TIMEOUT_MS" \
+				"${extra_runner_args[@]}" \
 				--producer-profile "$producer_profile" \
 				--cpu-set "$cpu_set" \
 				--manifest-only \
@@ -261,6 +282,7 @@ for target in "${TARGETS[@]}"; do
 				--port-base "$port_base" \
 				--seed "$seed" \
 				--solver-timeout-ms "$SOLVER_TIMEOUT_MS" \
+				"${extra_runner_args[@]}" \
 				--producer-profile "$producer_profile" \
 				--cpu-set "$cpu_set" \
 				--output-dir "$run_dir" &
@@ -330,9 +352,11 @@ for target in "${TARGETS[@]}"; do
 		done
 		sort -u "$other_union" -o "$other_union"
 
-		# Also save Selective \ (Greybox U CmpLog U Mutator) union for RQ4 case studies
-		if [ "$arm" = "selective_symcc_afl" ]; then
-			sel_union="$OUT_ROOT/exclusive/${target}_selective_union.edges"
+		# Also save Selective \ (Greybox U CmpLog U Mutator) unions for RQ4 case studies
+		if [ "$arm" = "selective_symcc_afl" ] || [ "$arm" = "selective_symcc_afl_mutator" ]; then
+			sel_tag="selective"
+			[ "$arm" = "selective_symcc_afl_mutator" ] && sel_tag="selective_mutator"
+			sel_union="$OUT_ROOT/exclusive/${target}_${sel_tag}_union.edges"
 			: >"$sel_union"
 			for srep in $(seq 1 "$REPEATS"); do
 				sef="$OUT_ROOT/runs/${target}/${arm}/r${srep}/denoised_edges.txt"
@@ -353,7 +377,7 @@ for target in "${TARGETS[@]}"; do
 				done
 			done
 			sort -u "$non_sel_greybox" -o "$non_sel_greybox"
-			comm -23 "$sel_union" "$non_sel_greybox" >"$OUT_ROOT/exclusive/${target}_selective_exclusive_vs_greybox.edges"
+			comm -23 "$sel_union" "$non_sel_greybox" >"$OUT_ROOT/exclusive/${target}_${sel_tag}_exclusive_vs_greybox.edges"
 		fi
 
 		for rep in $(seq 1 "$REPEATS"); do

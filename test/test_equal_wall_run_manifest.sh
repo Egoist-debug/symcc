@@ -113,4 +113,38 @@ jq -n '{status:"ok"}' >"$RUN_DIR/run_result.json"
 	exit 1
 }
 
-printf 'PASS: canonical run fingerprints and producer-profile switches\n'
+# Verify solver budget, SymCC wall timeout, nonlinear defense provenance, and combined arm manifest
+LOCK_FILE="$LOCK_FILE" \
+SYMCC_MAX_EXPR_MIX_SCORE=24 \
+SYMCC_MAX_EXPR_DEPTH=64 \
+SYMCC_SITE_TIMEOUT_LIMIT=2 \
+SYMCC_MAX_CONSTRAINT_DEPS=32 \
+bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
+	--target libpcap \
+	--arm selective_symcc_afl_mutator \
+	--wall-sec 180 \
+	--repeat-index 1 \
+	--seed 1438 \
+	--solver-timeout-ms 500 \
+	--max-total-solver-time-ms 8000 \
+	--symcc-run-timeout-sec 20 \
+	--cpu-set "$CPU_SET" \
+	--manifest-only \
+	--output-dir "$TMP_ROOT/combined_budget"
+
+jq -e '
+	.arm == "selective_symcc_afl_mutator" and
+	.max_total_solver_time_ms == 8000 and
+	.symcc_run_timeout_sec == 20 and
+	.nonlinear_defense.max_expr_mix_score == 24 and
+	.nonlinear_defense.max_expr_depth == 64 and
+	.nonlinear_defense.site_timeout_limit == 2 and
+	.nonlinear_defense.max_constraint_deps == 32 and
+	(.binaries.helper_sha256 | length == 64) and
+	(.binaries.mutator_sha256 | length == 64)
+' "$TMP_ROOT/combined_budget/run_manifest.json" >/dev/null || {
+	printf 'ASSERT FAIL: combined arm or solver budget manifest fields invalid\n' >&2
+	exit 1
+}
+
+printf 'PASS: canonical run fingerprints, solver budgets, combined arm provenance, and producer-profile switches\n'

@@ -26,6 +26,8 @@ PORT_BASE=55600
 RANDOM_SEED=1337
 AFL_TIMEOUT_MS=2000
 SOLVER_TIMEOUT_MS=500
+MAX_TOTAL_SOLVER_TIME_MS="${SYMCC_MAX_TOTAL_SOLVER_TIME_MS:-}"
+SYMCC_RUN_TIMEOUT_SEC_VAL="${SYMCC_RUN_TIMEOUT_SEC:-}"
 PRODUCER_PROFILE=""
 TIMESERIES_MODE="offline"
 OPPORTUNISTIC_WORKER2="${OPPORTUNISTIC_WORKER2:-0}"
@@ -36,20 +38,22 @@ CPU_SET=""
 usage() {
 	cat <<'EOF'
 Usage: scripts/run_equal_wall_benchmark.sh --target <name> --arm <arm> --wall-sec <sec> --output-dir <dir> [options]
-  --target <name>           bind9 | unbound | dnsmasq | c-ares | libpcap | libpng | zlib
-  --arm <arm>               afl_pp | afl_cmplog | afl_dst1_mutator | full_symcc_afl | selective_symcc_afl | symqemu_afl
-  --wall-sec <sec>          Equal wall-clock budget in seconds (e.g. 60, 180, 86400)
-  --output-dir <dir>        Output directory for this run
-  --repeat-index <N>        Repeat index (default: 1)
-  --sample-interval-sec <S> Periodic timeseries sampling interval in sec (0 = final point only)
-  --port-base <P>           Base UDP port for BIND9 worker isolation (default: 55600)
-  --seed <S>                AFL++ deterministic random seed (default: 1337)
-  --solver-timeout-ms <MS>  SymCC per-query solver timeout ms (default: 500)
-  --producer-profile <P>    legacy | optimized (default: optimized)
-  --timeseries-mode <M>     offline | online (default: offline; zero in-run showmap interference)
-  --opportunistic-worker2   Opt-in: share Worker 2 with a SIGSTOP/SIGCONT companion AFL secondary during SymCC idle
-  --cpu-set <CPU,CPU>       Two CPU IDs inherited by workers and coverage scoring
-  --manifest-only           Write the expected run manifest and exit
+  --target <name>                 bind9 | unbound | dnsmasq | c-ares | libpcap | libpng | zlib
+  --arm <arm>                     afl_pp | afl_cmplog | afl_dst1_mutator | full_symcc_afl | selective_symcc_afl | selective_symcc_afl_mutator | symqemu_afl
+  --wall-sec <sec>                Equal wall-clock budget in seconds (e.g. 60, 180, 86400)
+  --output-dir <dir>              Output directory for this run
+  --repeat-index <N>              Repeat index (default: 1)
+  --sample-interval-sec <S>       Periodic timeseries sampling interval in sec (0 = final point only)
+  --port-base <P>                 Base UDP port for BIND9 worker isolation (default: 55600)
+  --seed <S>                      AFL++ deterministic random seed (default: 1337)
+  --solver-timeout-ms <MS>        SymCC per-query solver timeout ms (default: 500)
+  --max-total-solver-time-ms <MS> Optional per-seed cumulative SymCC solver budget ms (SYMCC_MAX_TOTAL_SOLVER_TIME_MS)
+  --symcc-run-timeout-sec <S>     Optional per-seed SymCC process timeout sec (SYMCC_RUN_TIMEOUT_SEC)
+  --producer-profile <P>          legacy | optimized (default: optimized)
+  --timeseries-mode <M>           offline | online (default: offline; zero in-run showmap interference)
+  --opportunistic-worker2         Opt-in: share Worker 2 with a SIGSTOP/SIGCONT companion AFL secondary during SymCC idle
+  --cpu-set <CPU,CPU>             Two CPU IDs inherited by workers and coverage scoring
+  --manifest-only                 Write the expected run manifest and exit
 EOF
 }
 
@@ -64,6 +68,8 @@ while [ "$#" -gt 0 ]; do
 		--port-base) PORT_BASE="$2"; shift 2 ;;
 		--seed) RANDOM_SEED="$2"; shift 2 ;;
 		--solver-timeout-ms) SOLVER_TIMEOUT_MS="$2"; shift 2 ;;
+		--max-total-solver-time-ms) MAX_TOTAL_SOLVER_TIME_MS="$2"; shift 2 ;;
+		--symcc-run-timeout-sec) SYMCC_RUN_TIMEOUT_SEC_VAL="$2"; shift 2 ;;
 		--producer-profile) PRODUCER_PROFILE="$2"; shift 2 ;;
 		--timeseries-mode) TIMESERIES_MODE="$2"; shift 2 ;;
 		--opportunistic-worker2) OPPORTUNISTIC_WORKER2=1; shift ;;
@@ -210,6 +216,16 @@ helper_expand_queue=0
 helper_binary_sha256="not_applicable"
 mutator_binary_sha256="not_applicable"
 case "$ARM" in
+	selective_symcc_afl_mutator*)
+	helper_binary_sha256="$(sha256sum "$HELPER_BIN" | awk '{print $1}')"
+	mutator_binary_sha256="$(sha256sum "$MUTATOR_LIB" | awk '{print $1}')"
+	if [ "$PRODUCER_PROFILE" = "optimized" ]; then
+		helper_fast_bitmap=1
+		helper_batch_filter=1
+		helper_edge_only_filter=1
+		helper_expand_queue=1
+	fi
+	;;
 	full_symcc_afl*|selective_symcc_afl*)
 	helper_binary_sha256="$(sha256sum "$HELPER_BIN" | awk '{print $1}')"
 	if [ "$PRODUCER_PROFILE" = "optimized" ]; then
@@ -224,6 +240,22 @@ afl_dst1_mutator)
 	;;
 esac
 
+optional_uint_json() {
+	local raw="$1"
+	if [ -n "$raw" ] && [[ "$raw" =~ ^[0-9]+$ ]]; then
+		printf '%s' "$raw"
+	else
+		printf 'null'
+	fi
+}
+
+max_total_solver_time_ms_json="$(optional_uint_json "$MAX_TOTAL_SOLVER_TIME_MS")"
+symcc_run_timeout_sec_json="$(optional_uint_json "$SYMCC_RUN_TIMEOUT_SEC_VAL")"
+max_expr_mix_score_json="$(optional_uint_json "${SYMCC_MAX_EXPR_MIX_SCORE:-}")"
+max_expr_depth_json="$(optional_uint_json "${SYMCC_MAX_EXPR_DEPTH:-}")"
+site_timeout_limit_json="$(optional_uint_json "${SYMCC_SITE_TIMEOUT_LIMIT:-}")"
+max_constraint_deps_json="$(optional_uint_json "${SYMCC_MAX_CONSTRAINT_DEPS:-}")"
+
 manifest_payload="$OUTPUT_DIR/.run_manifest_payload.json"
 jq -n \
 	--arg target "$TARGET" \
@@ -235,6 +267,12 @@ jq -n \
 	--argjson random_seed "$RANDOM_SEED" \
 	--arg cpu_set "$CPU_SET" \
 	--argjson solver_timeout_ms "$SOLVER_TIMEOUT_MS" \
+	--argjson max_total_solver_time_ms "$max_total_solver_time_ms_json" \
+	--argjson symcc_run_timeout_sec "$symcc_run_timeout_sec_json" \
+	--argjson max_expr_mix_score "$max_expr_mix_score_json" \
+	--argjson max_expr_depth "$max_expr_depth_json" \
+	--argjson site_timeout_limit "$site_timeout_limit_json" \
+	--argjson max_constraint_deps "$max_constraint_deps_json" \
 	--argjson afl_timeout_ms "$AFL_TIMEOUT_MS" \
 	--arg seed_corpus_sha256 "$seed_corpus_sha256" \
 	--arg benchmark_lock_sha256 "$lock_sha256" \
@@ -276,6 +314,14 @@ jq -n \
 		random_seed: $random_seed,
 		cpu_set: $cpu_set,
 		solver_timeout_ms: $solver_timeout_ms,
+		max_total_solver_time_ms: $max_total_solver_time_ms,
+		symcc_run_timeout_sec: $symcc_run_timeout_sec,
+		nonlinear_defense: {
+			max_expr_mix_score: $max_expr_mix_score,
+			max_expr_depth: $max_expr_depth,
+			site_timeout_limit: $site_timeout_limit,
+			max_constraint_deps: $max_constraint_deps
+		},
 		afl_timeout_ms: $afl_timeout_ms,
 		selective_mode: $selective_mode,
 		selective_ranges: $selective_ranges,
@@ -649,8 +695,30 @@ case "$ARM" in
 		[ -n "$SEL_MODE" ] && HELPER_SEL_ENV+=(SYMCC_SELECTIVE_MODE="$SEL_MODE")
 		[ -n "$SEL_RANGES" ] && HELPER_SEL_ENV+=(SYMCC_SYMBOLIC_RANGES="$SEL_RANGES")
 		;;
+	selective_symcc_afl_mutator|selective_symcc_afl_mutator_legacy)
+		[ -f "$MUTATOR_LIB" ] || die "missing $MUTATOR_LIB"
+		IS_HYBRID=1
+		mkdir -p "$SYMCC_SYNC_QUEUE"
+		MUT_ENV=(
+			AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_LIB"
+			DST1_POST_PROCESS_MODE="${DST1_POST_PROCESS_MODE:-passthrough}"
+		)
+		FOREIGN_ARGS=(-F "$SYMCC_SYNC_QUEUE")
+		SYNC_ENV=(AFL_SYNC_TIME=1 AFL_FINAL_SYNC=1)
+		[ -n "$SEL_MODE" ] && HELPER_SEL_ENV+=(SYMCC_SELECTIVE_MODE="$SEL_MODE")
+		[ -n "$SEL_RANGES" ] && HELPER_SEL_ENV+=(SYMCC_SYMBOLIC_RANGES="$SEL_RANGES")
+		;;
 	*) die "unsupported arm: $ARM" ;;
 esac
+
+if [ "$IS_HYBRID" -eq 1 ]; then
+	[ -n "$MAX_TOTAL_SOLVER_TIME_MS" ] && HELPER_SEL_ENV+=(SYMCC_MAX_TOTAL_SOLVER_TIME_MS="$MAX_TOTAL_SOLVER_TIME_MS")
+	[ -n "$SYMCC_RUN_TIMEOUT_SEC_VAL" ] && HELPER_SEL_ENV+=(SYMCC_RUN_TIMEOUT_SEC="$SYMCC_RUN_TIMEOUT_SEC_VAL")
+	[ -n "${SYMCC_MAX_EXPR_MIX_SCORE:-}" ] && HELPER_SEL_ENV+=(SYMCC_MAX_EXPR_MIX_SCORE="$SYMCC_MAX_EXPR_MIX_SCORE")
+	[ -n "${SYMCC_MAX_EXPR_DEPTH:-}" ] && HELPER_SEL_ENV+=(SYMCC_MAX_EXPR_DEPTH="$SYMCC_MAX_EXPR_DEPTH")
+	[ -n "${SYMCC_SITE_TIMEOUT_LIMIT:-}" ] && HELPER_SEL_ENV+=(SYMCC_SITE_TIMEOUT_LIMIT="$SYMCC_SITE_TIMEOUT_LIMIT")
+	[ -n "${SYMCC_MAX_CONSTRAINT_DEPS:-}" ] && HELPER_SEL_ENV+=(SYMCC_MAX_CONSTRAINT_DEPS="$SYMCC_MAX_CONSTRAINT_DEPS")
+fi
 
 MASTER_TARGET_CMD=()
 SECONDARY_TARGET_CMD=()
@@ -803,8 +871,11 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 	fi
 	(
 		[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
-		exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
+		exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE -u DST1_POST_PROCESS_MODE \
 			-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_SELECTIVE_RESPONSE_INDEX \
+			-u SYMCC_MAX_TOTAL_SOLVER_TIME_MS -u SYMCC_RUN_TIMEOUT_SEC \
+			-u SYMCC_MAX_EXPR_MIX_SCORE -u SYMCC_MAX_EXPR_DEPTH \
+			-u SYMCC_SITE_TIMEOUT_LIMIT -u SYMCC_MAX_CONSTRAINT_DEPS \
 			${SECONDARY_AFL_LD:+LD_LIBRARY_PATH="$SECONDARY_AFL_LD"} \
 			${SYMCC_LD:+SYMCC_TARGET_LD_LIBRARY_PATH="$SYMCC_LD"} \
 			"${HELPER_EXTRA_ENV[@]}" "${HELPER_SEL_ENV[@]}" \

@@ -9,9 +9,12 @@ RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 SYMCC_BIN="$RELEASE_DIR/symcc"
 SYMCXX_BIN="$RELEASE_DIR/sym++"
 AFL_CC_BIN="${AFL_CC_BIN:-$(command -v afl-clang-fast || echo /usr/local/bin/afl-clang-fast)}"
+COV_CC_BIN="${COV_CC_BIN:-$(command -v clang || echo /usr/lib/llvm-21/bin/clang)}"
+COV_CXX_BIN="${COV_CXX_BIN:-$(command -v clang++ || echo /usr/lib/llvm-21/bin/clang++)}"
 JOBS="${JOBS:-$(nproc)}"
 VERIFY_ONLY=0
 REBUILD=0
+WITH_COV=0
 TARGETS_CSV="zlib,libpng,c-ares,libpcap,dnsmasq,unbound,bind9"
 
 usage() {
@@ -21,6 +24,7 @@ Usage: scripts/build_structured_benchmarks.sh [options]
   --targets <csv>       Comma-separated subset of targets (default: zlib,libpng,c-ares,libpcap,dnsmasq,unbound,bind9).
   --jobs <N>            Parallel build jobs (default: nproc).
   --rebuild             Force clean rebuild of selected targets.
+  --with-cov            Opt-in: also build separate LLVM source-based coverage (*-cov) binaries for RQ4 attribution without altering locked campaign ELFs.
 
 SymCC targets use the original concrete fallback for unsupported IR by default.
 Use SYMCC_STRICT_IR=1 for direct compiler diagnostics and compiler regression tests.
@@ -31,6 +35,7 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--verify-only) VERIFY_ONLY=1; shift ;;
 		--rebuild) REBUILD=1; shift ;;
+		--with-cov) WITH_COV=1; shift ;;
 		--targets) TARGETS_CSV="$2"; shift 2 ;;
 		--jobs) JOBS="$2"; shift 2 ;;
 		-h|--help) usage; exit 0 ;;
@@ -174,6 +179,7 @@ mode_compiler() {
 	case "$mode" in
 		afl|cmplog) printf '%s\n' "$AFL_CC_BIN" ;;
 		symcc) printf '%s\n' "$SYMCC_BIN" ;;
+		cov) printf '%s\n' "$COV_CC_BIN" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
 }
@@ -183,6 +189,7 @@ mode_cflags() {
 	case "$mode" in
 		afl|cmplog) printf '%s\n' "-O2 -g" ;;
 		symcc) printf '%s\n' "-O2 -g -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" ;;
+		cov) printf '%s\n' "-O1 -g -fprofile-instr-generate -fcoverage-mapping" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
 }
@@ -192,6 +199,7 @@ mode_ldflags() {
 	case "$mode" in
 		afl|cmplog) printf '%s\n' "" ;;
 		symcc) printf '%s\n' "-Wl,-rpath,$RELEASE_DIR" ;;
+		cov) printf '%s\n' "-fprofile-instr-generate -fcoverage-mapping" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
 }
@@ -203,8 +211,20 @@ run_in_mode_env() {
 		afl) env -u AFL_LLVM_CMPLOG -u SYMCC_NO_SYMBOLIC_INPUT "$@" ;;
 		cmplog) env -u SYMCC_NO_SYMBOLIC_INPUT AFL_LLVM_CMPLOG=1 "$@" ;;
 		symcc) env -u AFL_LLVM_CMPLOG -u SYMCC_STRICT_IR SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_OUTPUT_DIR=/tmp "$@" ;;
+		cov) env -u AFL_LLVM_CMPLOG -u SYMCC_NO_SYMBOLIC_INPUT -u SYMCC_STRICT_IR "$@" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
+}
+
+active_modes_for_target() {
+	local target="$1"
+	printf 'afl cmplog symcc'
+	if [ "$WITH_COV" -eq 1 ]; then
+		case "$target" in
+			bind9|unbound|libpng|libpcap|zlib) printf ' cov' ;;
+		esac
+	fi
+	printf '\n'
 }
 
 prepare_patched_source_if_needed() {
@@ -226,7 +246,9 @@ build_zlib() {
 	local src_dir="$ROOT_DIR/$(lock_get zlib '.source_relpath')"
 	local out_root="$ROOT_DIR/experiments/subjects/zlib/v1.3.1-build"
 	mkdir -p "$out_root"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target zlib)"
+	for mode in "${modes[@]}"; do
 		local bin="$out_root/zlib-$mode"
 		local work="$out_root/$mode"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && [ -f "$work/libz.a" ]; then
@@ -258,7 +280,9 @@ build_libpng() {
 	local zlib_root="$ROOT_DIR/experiments/subjects/zlib/v1.3.1-build"
 	local out_root="$ROOT_DIR/experiments/subjects/libpng/v1.6.45-build"
 	mkdir -p "$out_root"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target libpng)"
+	for mode in "${modes[@]}"; do
 		local bin="$out_root/libpng-$mode"
 		local work="$out_root/$mode"
 		local zlib_work="$zlib_root/$mode"
@@ -344,7 +368,9 @@ build_libpcap() {
 	local src_dir="$ROOT_DIR/$(lock_get libpcap '.source_relpath')"
 	local out_root="$ROOT_DIR/experiments/subjects/libpcap/libpcap-1.10.5-build"
 	mkdir -p "$out_root"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target libpcap)"
+	for mode in "${modes[@]}"; do
 		local bin="$out_root/libpcap-$mode"
 		local work="$out_root/$mode"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
@@ -438,7 +464,9 @@ build_dnsmasq() {
 
 build_unbound() {
 	local src_dir="$ROOT_DIR/$(lock_get unbound '.source_relpath')"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target unbound)"
+	for mode in "${modes[@]}"; do
 		local tree="$ROOT_DIR/experiments/subjects/unbound/release-1.24.2-$mode"
 		local bin="$tree/unbound-fuzzme"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null; then
@@ -471,7 +499,9 @@ build_unbound() {
 
 build_bind9() {
 	local src_dir="$ROOT_DIR/$(lock_get bind9 '.source_relpath')"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target bind9)"
+	for mode in "${modes[@]}"; do
 		local tree="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-$mode"
 		local bin="$tree/bin/named/.libs/named"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ] && file "$bin" | grep -F 'ELF' >/dev/null; then
@@ -482,7 +512,7 @@ build_bind9() {
 		materialize_pristine_tree "$src_dir" "$tree"
 		apply_target_patches bind9 "$tree"
 		local -a allowlist_env=()
-		if [ "$mode" != "symcc" ]; then
+		if [ "$mode" = "afl" ] || [ "$mode" = "cmplog" ]; then
 			local allowlist_file="${BIND9_AFL_ALLOWLIST_FILE:-${AFL_LLVM_ALLOWLIST:-}}"
 			if [ -z "$allowlist_file" ] && [ "${BIND9_AFL_ALLOWLIST:-0}" = "1" ]; then
 				allowlist_file="$tree/.afl-allowlist.txt"
@@ -506,6 +536,13 @@ EOF
 				run_in_mode_env "$mode" env \
 					CC="$SYMCC_BIN" CXX="$SYMCXX_BIN" \
 					CPPFLAGS='-DENABLE_AFL -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0' \
+					./configure --without-libxml2 --without-json-c --without-libidn2 --without-lmdb >/dev/null
+			elif [ "$mode" = "cov" ]; then
+				run_in_mode_env "$mode" env \
+					CC="$COV_CC_BIN" CXX="$COV_CXX_BIN" \
+					CFLAGS='-O1 -g -fprofile-instr-generate -fcoverage-mapping' \
+					LDFLAGS='-fprofile-instr-generate -fcoverage-mapping' \
+					CPPFLAGS='-DENABLE_AFL' \
 					./configure --without-libxml2 --without-json-c --without-libidn2 --without-lmdb >/dev/null
 			else
 				run_in_mode_env "$mode" env "${allowlist_env[@]}" \

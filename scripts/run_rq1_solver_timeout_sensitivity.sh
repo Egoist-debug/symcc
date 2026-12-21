@@ -77,6 +77,11 @@ rq1_source_revision="$(git -C "$ROOT_DIR" rev-parse HEAD)"
 rq1_worktree_diff_sha256="$(git -C "$ROOT_DIR" diff --binary HEAD | sha256sum | awk '{print $1}')"
 rq1_afl_binary_sha256="$(sha256sum "$NAMED_AFL" | awk '{print $1}')"
 rq1_symcc_binary_sha256="$(sha256sum "$NAMED_SYM" | awk '{print $1}')"
+if [ -f "$RELEASE_DIR/libsymcc-rt.so" ]; then
+	rq1_runtime_library_sha256="$(sha256sum "$RELEASE_DIR/libsymcc-rt.so" | awk '{print $1}')"
+else
+	rq1_runtime_library_sha256="unavailable"
+fi
 rq1_validator_sha256="$(sha256sum "$VALIDATOR_BIN" | awk '{print $1}')"
 rq1_script_sha256="$(sha256sum "$ROOT_DIR/scripts/run_rq1_solver_timeout_sensitivity.sh" | awk '{print $1}')"
 rq1_randomization_library_sha256="$(sha256sum "$ROOT_DIR/scripts/lib/experiment_randomization.sh" | awk '{print $1}')"
@@ -102,6 +107,7 @@ rq1_run_fingerprint() {
 		--arg worktree_diff_sha256 "$rq1_worktree_diff_sha256" \
 		--arg afl_binary_sha256 "$rq1_afl_binary_sha256" \
 		--arg symcc_binary_sha256 "$rq1_symcc_binary_sha256" \
+		--arg runtime_library_sha256 "$rq1_runtime_library_sha256" \
 		--arg validator_sha256 "$rq1_validator_sha256" \
 		--arg script_sha256 "$rq1_script_sha256" \
 		--arg randomization_library_sha256 "$rq1_randomization_library_sha256" \
@@ -115,6 +121,7 @@ rq1_run_fingerprint() {
 		  phase2_report_sha256:$phase2_sha256, source_revision:$source_revision,
 		  worktree_diff_sha256:$worktree_diff_sha256,
 		  afl_binary_sha256:$afl_binary_sha256, symcc_binary_sha256:$symcc_binary_sha256,
+		  runtime_library_sha256:$runtime_library_sha256,
 		  validator_sha256:$validator_sha256, runner_sha256:$script_sha256,
 		  randomization_library_sha256:$randomization_library_sha256}' |
 		sha256sum | awk '{print $1}'
@@ -255,6 +262,11 @@ run_single_rq1_trial() {
 	alloc_port_pair pm pt
 	render_named_conf "$rdir/state" "$pt" "$pm" "$rdir/named.conf"
 
+	local runtime_sel_mode="$sel_mode"
+	if [ "$sel_mode" = "full" ]; then
+		runtime_sel_mode="all"
+	fi
+
 	local t0 t1 wall_ms rc=0 timed_out=0
 	t0="$(now_ms)"
 	timeout -k 3 "$SEED_TIMEOUT_SEC" \
@@ -262,7 +274,7 @@ run_single_rq1_trial() {
 		NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$pt" \
 		NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS="$REPLY_TIMEOUT_MS" \
 		SYMCC_OUTPUT_DIR="$cand_out" \
-		SYMCC_SELECTIVE_MODE="$sel_mode" \
+		SYMCC_SELECTIVE_MODE="$runtime_sel_mode" \
 		SYMCC_SOLVER_TIMEOUT_MS="$timeout_ms" \
 		SYMCC_RANDOM_SEED="$rseed" \
 		SYMCC_SELECTIVE_STATS_FILE="$stats_json" \
@@ -366,12 +378,19 @@ summarize_mode_timeout_runs() {
 		--arg mode "$sel_mode" \
 		--arg fingerprint "$fingerprint" \
 		--arg seed_order "$seed_order" \
+		--arg random_seeds_csv "$RANDOM_SEEDS_CSV" \
+		--arg afl_binary_sha256 "$rq1_afl_binary_sha256" \
+		--arg symcc_binary_sha256 "$rq1_symcc_binary_sha256" \
+		--arg runtime_library_sha256 "$rq1_runtime_library_sha256" \
+		--arg seed_corpus_sha256 "$seed_corpus_sha256" \
+		--arg source_revision "$rq1_source_revision" \
 		--argjson solver_timeout_ms "$timeout_ms" \
 		--slurpfile runs "$runs_ndjson" \
 		'
 		($runs | length) as $n |
 		([$runs[] | select(.solver_metric_observed == true) | .solver_ms]) as $solvers |
 		([$runs[] | select(.timed_out == true)] | length) as $to_cnt |
+		([$runs[] | select(.timed_out == false and .exit_code != 0)] | length) as $crash_cnt |
 		([$runs[] | .total_generated] | add // 0) as $tot_gen |
 		([$runs[] | .distinct_generated] | add // 0) as $tot_dist |
 		([$runs[] | .poison_eligible_count] | add // 0) as $tot_val |
@@ -387,6 +406,14 @@ summarize_mode_timeout_runs() {
 			mode: $mode,
 			solver_timeout_ms: $solver_timeout_ms,
 			seed_count: $n,
+			provenance: {
+				afl_binary_sha256: $afl_binary_sha256,
+				symcc_binary_sha256: $symcc_binary_sha256,
+				runtime_library_sha256: $runtime_library_sha256,
+				seed_corpus_sha256: $seed_corpus_sha256,
+				source_revision: $source_revision,
+				random_seeds: ($random_seeds_csv | split(",") | map(tonumber))
+			},
 			mean_symbolic_bytes: (if $n > 0 then (($sum_sym / $n) * 1000 | round / 1000) else 0 end),
 			mean_symbolic_ratio: (if $sum_tot > 0 then (($sum_sym / $sum_tot) * 1000000 | round / 1000000) else 0 end),
 			mean_wall_ms: (if $n > 0 then (($sum_wall / $n) * 1000 | round / 1000) else 0 end),
@@ -395,11 +422,16 @@ summarize_mode_timeout_runs() {
 			solver_observed_count: ($solvers | length),
 			timeout_count: $to_cnt,
 			timeout_rate: (if $n > 0 then (($to_cnt / $n) * 10000 | round / 10000) else 0 end),
+			non_timeout_crash_count: $crash_cnt,
 			total_generated: $tot_gen,
+			mean_generated_per_seed: (if $n > 0 then (($tot_gen / $n) * 1000 | round / 1000) else 0 end),
 			total_distinct_generated: $tot_dist,
+			mean_distinct_per_seed: (if $n > 0 then (($tot_dist / $n) * 1000 | round / 1000) else 0 end),
 			total_poison_eligible: $tot_val,
+			mean_valid_per_seed: (if $n > 0 then (($tot_val / $n) * 1000 | round / 1000) else 0 end),
 			overall_poison_eligible_rate: (if $tot_gen > 0 then (($tot_val / $tot_gen) * 1000000 | round / 1000000) else 0 end),
 			total_stable_new_concrete_edges: $tot_edges,
+			mean_stable_new_edges_per_seed: (if $n > 0 then (($tot_edges / $n) * 1000 | round / 1000) else 0 end),
 			classes_with_effective_candidates: $eff_classes,
 			runs: $runs
 		}' >"$out_summary_json"
@@ -499,12 +531,54 @@ if [ "${#MISSING_TIMEOUTS[@]}" -gt 0 ]; then
 	done
 fi
 
+run_or_reuse_granularity_500ms() {
+	local gran_mode="$1"
+	local out_runs="$2"
+	local out_summary="$3"
+	local out_manifest="$4"
+	local fingerprint
+	fingerprint="$(rq1_run_fingerprint "$gran_mode" 500)"
+	if [ "$REUSE_COMPLETED" -eq 1 ] &&
+		[ -s "$out_summary" ] &&
+		[ "$(jq -r '.run_fingerprint // ""' "$out_summary")" = "$fingerprint" ] &&
+		[ -s "$out_manifest" ] &&
+		[ "$(jq -r '.fingerprint // ""' "$out_manifest")" = "$fingerprint" ]; then
+		log "Reusing matching completed granularity summary for ${gran_mode} at 500ms: $out_summary"
+		return 0
+	fi
+	run_one_mode_timeout "$gran_mode" 500 "$out_runs" "$out_summary" "$fingerprint"
+	jq -n --arg fingerprint "$fingerprint" \
+		--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+		'{schema_version:1, fingerprint:$fingerprint, generated_utc:$generated_utc}' \
+		>"$out_manifest"
+}
+
+GRAN_SECTIONS_SUMMARY="$WORK_DIR/sweep_summary_500.json"
+GRAN_SECTIONS_SOURCE="measured_rq1_post_fix_reused_500ms"
 if [ "$SKIP_GRANULARITY" -eq 0 ]; then
-	log "Step 3/3: Measuring dst1_response_full at 500ms to complete 4-granularity Table 2 comparison with frozen Phase 2 report"
-	gran_full_fingerprint="$(rq1_run_fingerprint "dst1_response_full" 500)"
-	run_one_mode_timeout "dst1_response_full" 500 "$WORK_DIR/gran_response_full_runs.ndjson" "$WORK_DIR/gran_response_full_summary.json" "$gran_full_fingerprint"
+	log "Step 3/3: Measuring all four granularities (full, dst1_response_full, dst1_response_sections, dst1_response_rdata) at 500ms across paired seeds {$RANDOM_SEEDS_CSV}"
+	run_or_reuse_granularity_500ms "full" \
+		"$WORK_DIR/gran_full_runs.ndjson" \
+		"$WORK_DIR/gran_full_summary.json" \
+		"$WORK_DIR/gran_full_manifest.json"
+	run_or_reuse_granularity_500ms "dst1_response_full" \
+		"$WORK_DIR/gran_dst1_response_full_runs.ndjson" \
+		"$WORK_DIR/gran_dst1_response_full_summary.json" \
+		"$WORK_DIR/gran_dst1_response_full_manifest.json"
+	if [ ! -s "$GRAN_SECTIONS_SUMMARY" ]; then
+		GRAN_SECTIONS_SUMMARY="$WORK_DIR/gran_dst1_response_sections_summary.json"
+		GRAN_SECTIONS_SOURCE="measured_rq1_post_fix"
+		run_or_reuse_granularity_500ms "dst1_response_sections" \
+			"$WORK_DIR/gran_dst1_response_sections_runs.ndjson" \
+			"$GRAN_SECTIONS_SUMMARY" \
+			"$WORK_DIR/gran_dst1_response_sections_manifest.json"
+	fi
+	run_or_reuse_granularity_500ms "dst1_response_rdata" \
+		"$WORK_DIR/gran_dst1_response_rdata_runs.ndjson" \
+		"$WORK_DIR/gran_dst1_response_rdata_summary.json" \
+		"$WORK_DIR/gran_dst1_response_rdata_manifest.json"
 else
-	log "Step 3/3: Skipping dst1_response_full granularity comparison (--skip-granularity)"
+	log "Step 3/3: Skipping four-granularity comparison (--skip-granularity)"
 fi
 
 cat "${SWEEP_SUMMARY_FILES[@]}" >"$WORK_DIR/all_sweep_summaries.ndjson"
@@ -586,40 +660,79 @@ jq -n \
 	' "$SENS_JSON"
 } >"$SENS_TSV"
 
-if [ "$SKIP_GRANULARITY" -eq 0 ] && [ -s "$WORK_DIR/gran_response_full_summary.json" ] && [ -s "$WORK_DIR/sweep_summary_500.json" ]; then
-	# Combine frozen Phase 2 (full, dst1_response_sections, dst1_response_rdata) + newly measured dst1_response_full (all at 500ms)
+if [ "$SKIP_GRANULARITY" -eq 0 ] &&
+	[ -s "$WORK_DIR/gran_full_summary.json" ] &&
+	[ -s "$WORK_DIR/gran_dst1_response_full_summary.json" ] &&
+	[ -s "$GRAN_SECTIONS_SUMMARY" ] &&
+	[ -s "$WORK_DIR/gran_dst1_response_rdata_summary.json" ]; then
+	# Emit unified same-environment 4-granularity comparison (zero frozen rows mixed into .granularities[])
 	jq -n \
-		--arg schema_version "rq1-granularity-comparison/v1" \
+		--arg schema_version "rq1-granularity-comparison/v2" \
 		--arg generated_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+		--arg target "bind9" \
+		--arg tag "v9.20.22" \
+		--arg random_seeds_csv "$RANDOM_SEEDS_CSV" \
+		--arg sections_source "$GRAN_SECTIONS_SOURCE" \
+		--arg afl_binary_sha256 "$rq1_afl_binary_sha256" \
+		--arg symcc_binary_sha256 "$rq1_symcc_binary_sha256" \
+		--arg runtime_library_sha256 "$rq1_runtime_library_sha256" \
+		--arg seed_corpus_sha256 "$seed_corpus_sha256" \
+		--arg source_revision "$rq1_source_revision" \
+		--arg worktree_diff_sha256 "$rq1_worktree_diff_sha256" \
+		--arg phase2_report_ref "docs/phase2_go_no_go.json" \
 		--arg phase2_report_sha256 "$(sha256sum "$PHASE2_JSON" | awk '{print $1}')" \
 		--argjson negative_control_max_noise "$MAX_NEG_NOISE" \
 		--slurpfile p2 "$PHASE2_JSON" \
-		--slurpfile rf "$WORK_DIR/gran_response_full_summary.json" \
-		--slurpfile rs500 "$WORK_DIR/sweep_summary_500.json" \
-		'{
+		--slurpfile gfull "$WORK_DIR/gran_full_summary.json" \
+		--slurpfile grf "$WORK_DIR/gran_dst1_response_full_summary.json" \
+		--slurpfile grs "$GRAN_SECTIONS_SUMMARY" \
+		--slurpfile grd "$WORK_DIR/gran_dst1_response_rdata_summary.json" \
+		'
+		[
+			($gfull[0] | del(.runs) + {source: "measured_rq1_post_fix"}),
+			($grf[0] | del(.runs) + {source: "measured_rq1_post_fix"}),
+			($grs[0] | del(.runs) + {source: $sections_source}),
+			($grd[0] | del(.runs) + {source: "measured_rq1_post_fix"})
+		] as $grans |
+		{
 			schema_version: $schema_version,
 			generated_utc: $generated_utc,
+			target: $target,
+			tag: $tag,
 			solver_timeout_ms: 500,
+			seed_count: ($grans[0].seed_count // 0),
+			random_seeds: ($random_seeds_csv | split(",") | map(tonumber)),
 			negative_control_max_noise: $negative_control_max_noise,
+			non_timeout_crash_count: ([$grans[].non_timeout_crash_count] | add // 0),
+			provenance: {
+				afl_binary_sha256: $afl_binary_sha256,
+				symcc_binary_sha256: $symcc_binary_sha256,
+				runtime_library_sha256: $runtime_library_sha256,
+				seed_corpus_sha256: $seed_corpus_sha256,
+				source_revision: $source_revision,
+				worktree_diff_sha256: $worktree_diff_sha256
+			},
 			phase2_frozen_reference_sha256: $phase2_report_sha256,
-			granularities: [
-				($p2[0].task51_full_vs_selective.summary_by_mode.full + {source: "frozen_phase2_go_no_go.json"}),
-				($rf[0] | del(.runs) + {source: "measured_rq1_task51"}),
-				($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_sections + {source: "frozen_phase2_go_no_go.json"}),
-				($rs500[0] | del(.runs) + {source: "measured_rq1_task51_recheck"}),
-				($p2[0].task51_full_vs_selective.summary_by_mode.dst1_response_rdata + {source: "frozen_phase2_go_no_go.json"})
-			]
+			phase2_frozen_reference: {
+				path: $phase2_report_ref,
+				sha256: $phase2_report_sha256,
+				note: "Historical pre-fix Phase 2 snapshot (n=5); retained strictly as audit metadata and excluded from .granularities[]",
+				summary_by_mode: ($p2[0].task51_full_vs_selective.summary_by_mode // {})
+			},
+			granularities: $grans
 		}' >"$GRAN_JSON"
 
 	{
-		printf 'mode\tsource\tmean_symbolic_bytes\tmean_symbolic_ratio\tmean_wall_ms\tmax_wall_ms\tmean_solver_ms\ttimeout_rate\ttotal_generated\ttotal_poison_eligible\toverall_poison_eligible_rate\ttotal_stable_new_concrete_edges\tclasses_with_effective_candidates\n'
+		printf 'mode\tsource\tseed_count\tmean_symbolic_bytes\tmean_symbolic_ratio\tmean_wall_ms\tmax_wall_ms\tmean_solver_ms\ttimeout_rate\tnon_timeout_crash_count\ttotal_generated\tmean_generated_per_seed\ttotal_poison_eligible\tmean_valid_per_seed\toverall_poison_eligible_rate\ttotal_stable_new_concrete_edges\tmean_stable_new_edges_per_seed\tclasses_with_effective_candidates\n'
 		jq -r '
 			.granularities[] |
 			[
-				.mode, .source, .mean_symbolic_bytes, .mean_symbolic_ratio,
+				.mode, .source, .seed_count, .mean_symbolic_bytes, .mean_symbolic_ratio,
 				.mean_wall_ms, .max_wall_ms, .mean_solver_ms, .timeout_rate,
-				.total_generated, .total_poison_eligible, .overall_poison_eligible_rate,
-				.total_stable_new_concrete_edges, .classes_with_effective_candidates
+				.non_timeout_crash_count, .total_generated, .mean_generated_per_seed,
+				.total_poison_eligible, .mean_valid_per_seed, .overall_poison_eligible_rate,
+				.total_stable_new_concrete_edges, .mean_stable_new_edges_per_seed,
+				.classes_with_effective_candidates
 			] | @tsv
 		' "$GRAN_JSON"
 	} >"$GRAN_TSV"

@@ -264,55 +264,307 @@ json::Value dst1SummaryToJson(const Dst1SemanticSummary &Summary) {
   return Obj;
 }
 
-std::vector<std::string> parseCoveredFunctionsFromLlvmCovJson(
-    const std::string &JsonText) {
-  std::set<std::string> Functions;
-  const auto Parsed = json::parse(JsonText);
-  const auto *RootObj = std::get_if<json::Value::Object>(&Parsed.storage());
-  if (!RootObj) {
-    return {};
+namespace {
+
+void skipJsonWs(std::string_view S, size_t &Pos) {
+  while (Pos < S.size() &&
+         (S[Pos] == ' ' || S[Pos] == '\t' || S[Pos] == '\n' || S[Pos] == '\r')) {
+    ++Pos;
   }
-  const auto *DataVal = json::findField(*RootObj, "data");
-  if (!DataVal) {
-    return {};
+}
+
+bool parseJsonStringToken(std::string_view S, size_t &Pos, std::string &Out) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '"') {
+    return false;
   }
-  const auto *DataArr = std::get_if<json::Value::Array>(&DataVal->storage());
-  if (!DataArr) {
-    return {};
-  }
-  for (const auto &Entry : *DataArr) {
-    const auto *EntryObj = std::get_if<json::Value::Object>(&Entry.storage());
-    if (!EntryObj) {
-      continue;
+  ++Pos;
+  Out.clear();
+  while (Pos < S.size()) {
+    const char C = S[Pos++];
+    if (C == '"') {
+      return true;
     }
-    const auto *FuncsVal = json::findField(*EntryObj, "functions");
-    if (!FuncsVal) {
-      continue;
-    }
-    const auto *FuncsArr = std::get_if<json::Value::Array>(&FuncsVal->storage());
-    if (!FuncsArr) {
-      continue;
-    }
-    for (const auto &FuncVal : *FuncsArr) {
-      const auto *FuncObj = std::get_if<json::Value::Object>(&FuncVal.storage());
-      if (!FuncObj) {
-        continue;
+    if (C == '\\') {
+      if (Pos >= S.size()) {
+        return false;
       }
-      const auto Count = json::getStrictInt64(json::findField(*FuncObj, "count"));
-      const auto Name = json::getNonEmptyString(json::findField(*FuncObj, "name"));
-      if (Count.has_value() && *Count > 0 && Name.has_value()) {
-        std::string Label = *Name;
-        if (const auto *FilesVal = json::findField(*FuncObj, "filenames")) {
-          if (const auto *FilesArr =
-                  std::get_if<json::Value::Array>(&FilesVal->storage());
-              FilesArr && !FilesArr->empty()) {
-            if (const auto FileStr = json::getNonEmptyString(&(*FilesArr)[0])) {
-              Label = std::filesystem::path(*FileStr).filename().string() + ":" +
-                      *Name;
-            }
+      const char Esc = S[Pos++];
+      switch (Esc) {
+      case '"': Out.push_back('"'); break;
+      case '\\': Out.push_back('\\'); break;
+      case '/': Out.push_back('/'); break;
+      case 'b': Out.push_back('\b'); break;
+      case 'f': Out.push_back('\f'); break;
+      case 'n': Out.push_back('\n'); break;
+      case 'r': Out.push_back('\r'); break;
+      case 't': Out.push_back('\t'); break;
+      case 'u':
+        if (Pos + 4 <= S.size()) {
+          Pos += 4;
+          Out.push_back('?');
+        }
+        break;
+      default:
+        Out.push_back(Esc);
+        break;
+      }
+    } else {
+      Out.push_back(C);
+    }
+  }
+  return false;
+}
+
+bool skipJsonValueStreaming(std::string_view S, size_t &Pos) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size()) {
+    return false;
+  }
+  const char C = S[Pos];
+  if (C == '"') {
+    ++Pos;
+    while (Pos < S.size()) {
+      const char Ch = S[Pos++];
+      if (Ch == '\\') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+      } else if (Ch == '"') {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (C == '{' || C == '[') {
+    int Depth = 0;
+    bool InStr = false;
+    while (Pos < S.size()) {
+      const char Ch = S[Pos++];
+      if (InStr) {
+        if (Ch == '\\') {
+          if (Pos < S.size()) {
+            ++Pos;
+          }
+        } else if (Ch == '"') {
+          InStr = false;
+        }
+      } else {
+        if (Ch == '"') {
+          InStr = true;
+        } else if (Ch == '{' || Ch == '[') {
+          ++Depth;
+        } else if (Ch == '}' || Ch == ']') {
+          --Depth;
+          if (Depth == 0) {
+            return true;
           }
         }
-        Functions.insert(Label);
+      }
+    }
+    return false;
+  }
+  while (Pos < S.size()) {
+    const char Ch = S[Pos];
+    if (Ch == ',' || Ch == '}' || Ch == ']' || Ch == ' ' || Ch == '\t' ||
+        Ch == '\n' || Ch == '\r') {
+      break;
+    }
+    ++Pos;
+  }
+  return true;
+}
+
+std::optional<std::int64_t> parseJsonInt64Token(std::string_view S, size_t &Pos) {
+  skipJsonWs(S, Pos);
+  const size_t Start = Pos;
+  if (Pos < S.size() && S[Pos] == '-') {
+    ++Pos;
+  }
+  const size_t DigitsStart = Pos;
+  while (Pos < S.size() && S[Pos] >= '0' && S[Pos] <= '9') {
+    ++Pos;
+  }
+  if (Pos == DigitsStart) {
+    return std::nullopt;
+  }
+  std::int64_t Val = 0;
+  try {
+    Val = std::stoll(std::string(S.substr(Start, Pos - Start)));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+  return Val;
+}
+
+void parseLlvmCovFunctionsArray(std::string_view S, size_t &Pos,
+                                std::set<std::string> &Functions) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '[') {
+    (void)skipJsonValueStreaming(S, Pos);
+    return;
+  }
+  ++Pos;
+  while (Pos < S.size()) {
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] == ']') {
+      if (Pos < S.size()) {
+        ++Pos;
+      }
+      return;
+    }
+    if (S[Pos] == ',') {
+      ++Pos;
+      continue;
+    }
+    if (S[Pos] != '{') {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    ++Pos;
+    std::int64_t Count = 0;
+    bool HasCount = false;
+    std::string Name;
+    std::string FirstFile;
+    std::string Key;
+    while (Pos < S.size()) {
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] == '}') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+        break;
+      }
+      if (S[Pos] == ',') {
+        ++Pos;
+        continue;
+      }
+      if (!parseJsonStringToken(S, Pos, Key)) {
+        break;
+      }
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] != ':') {
+        break;
+      }
+      ++Pos;
+      if (Key == "count") {
+        if (auto V = parseJsonInt64Token(S, Pos)) {
+          Count = *V;
+          HasCount = true;
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else if (Key == "name") {
+        (void)parseJsonStringToken(S, Pos, Name);
+      } else if (Key == "filenames") {
+        skipJsonWs(S, Pos);
+        if (Pos < S.size() && S[Pos] == '[') {
+          size_t ArrPos = Pos + 1;
+          skipJsonWs(S, ArrPos);
+          if (ArrPos < S.size() && S[ArrPos] == '"') {
+            (void)parseJsonStringToken(S, ArrPos, FirstFile);
+          }
+        }
+        (void)skipJsonValueStreaming(S, Pos);
+      } else {
+        (void)skipJsonValueStreaming(S, Pos);
+      }
+    }
+    if (HasCount && Count > 0 && !Name.empty()) {
+      std::string Label = Name;
+      if (!FirstFile.empty()) {
+        Label = std::filesystem::path(FirstFile).filename().string() + ":" + Name;
+      }
+      Functions.insert(std::move(Label));
+    }
+  }
+}
+
+} // namespace
+
+std::vector<std::string> parseCoveredFunctionsFromLlvmCovJson(
+    const std::string &JsonText) {
+  // Streaming O(1)-memory parser over llvm-cov export JSON. Avoids allocating
+  // gigabytes of DOM nodes for macro expansions/regions/segments on large ELFs.
+  std::set<std::string> Functions;
+  const std::string_view S(JsonText);
+  size_t Pos = 0;
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '{') {
+    return {};
+  }
+  ++Pos;
+  std::string Key;
+  while (Pos < S.size()) {
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] == '}') {
+      break;
+    }
+    if (S[Pos] == ',') {
+      ++Pos;
+      continue;
+    }
+    if (!parseJsonStringToken(S, Pos, Key)) {
+      break;
+    }
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] != ':') {
+      break;
+    }
+    ++Pos;
+    if (Key != "data") {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] != '[') {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    ++Pos;
+    while (Pos < S.size()) {
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] == ']') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+        break;
+      }
+      if (S[Pos] == ',') {
+        ++Pos;
+        continue;
+      }
+      if (S[Pos] != '{') {
+        (void)skipJsonValueStreaming(S, Pos);
+        continue;
+      }
+      ++Pos;
+      std::string EntryKey;
+      while (Pos < S.size()) {
+        skipJsonWs(S, Pos);
+        if (Pos >= S.size() || S[Pos] == '}') {
+          if (Pos < S.size()) {
+            ++Pos;
+          }
+          break;
+        }
+        if (S[Pos] == ',') {
+          ++Pos;
+          continue;
+        }
+        if (!parseJsonStringToken(S, Pos, EntryKey)) {
+          break;
+        }
+        skipJsonWs(S, Pos);
+        if (Pos >= S.size() || S[Pos] != ':') {
+          break;
+        }
+        ++Pos;
+        if (EntryKey == "functions") {
+          parseLlvmCovFunctionsArray(S, Pos, Functions);
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
       }
     }
   }
@@ -744,6 +996,7 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
             if (MRes.ExitCode == 0 && std::filesystem::is_regular_file(SingleData)) {
               ProcessRequest ExpOne;
               ExpOne.Arguments = {Options.LlvmCovBin, "export",
+                                  "--skip-expansions", "--skip-branches",
                                   Options.CovBin->string(),
                                   "-instr-profile=" + SingleData.string()};
               const auto ERes = runProcess(ExpOne);
@@ -774,6 +1027,7 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
         } else {
           ProcessRequest ExpAll;
           ExpAll.Arguments = {Options.LlvmCovBin, "export",
+                              "--skip-expansions", "--skip-branches",
                               Options.CovBin->string(),
                               "-instr-profile=" + MergedData.string()};
           const auto ERes = runProcess(ExpAll);

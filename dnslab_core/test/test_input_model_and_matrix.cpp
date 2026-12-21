@@ -937,9 +937,10 @@ void testQueueDigestAndProducerManifestAndMatrix() {
     const std::vector<std::pair<std::string, int>> ArmBases = {
         {"afl_pp", 1000},
         {"afl_cmplog", 1050},
-        {"afl_dst1_mutator", 900},
+        {"afl_dst1_mutator", 1150},
         {"full_symcc_afl", 1100},
         {"selective_symcc_afl", 1200},
+        {"selective_symcc_afl_mutator", 1300},
     };
     for (const auto &[Arm, BaseEdges] : ArmBases) {
       for (int Repeat = 1; Repeat <= 3; ++Repeat) {
@@ -966,19 +967,68 @@ void testQueueDigestAndProducerManifestAndMatrix() {
     const auto SelPairsDelta =
         dnslab::parseTsvFile(SelPairsOut / "delta_vs_baseline.tsv");
     std::set<std::string> ComparedAgainstSelective;
+    std::set<std::string> ComparedAgainstCombined;
     for (const auto &Row : SelPairsDelta.Rows) {
-      if (Row.at("candidate_arm") == "selective_symcc_afl" &&
-          Row.at("metric") == "stable_unique_edges") {
+      if (Row.at("metric") != "stable_unique_edges") {
+        continue;
+      }
+      if (Row.at("candidate_arm") == "selective_symcc_afl") {
         ComparedAgainstSelective.insert(Row.at("baseline_arm"));
         assert(Row.at("stat_test_status") == "ok");
         assert(Row.at("paired_n") == "3");
         assert(Row.at("paired_test_status") == "ok");
+        assert(Row.at("mann_whitney_min_p_two_sided") == "0.100000");
+        assert(Row.at("paired_min_p_two_sided") == "0.250000");
+      } else if (Row.at("candidate_arm") == "selective_symcc_afl_mutator") {
+        ComparedAgainstCombined.insert(Row.at("baseline_arm"));
+        assert(Row.at("stat_test_status") == "ok");
+        assert(Row.at("paired_n") == "3");
+        assert(Row.at("paired_test_status") == "ok");
+        assert(Row.at("mann_whitney_min_p_two_sided") == "0.100000");
+        assert(Row.at("paired_min_p_two_sided") == "0.250000");
       }
     }
     assert(ComparedAgainstSelective.count("afl_pp") == 1U);
     assert(ComparedAgainstSelective.count("afl_cmplog") == 1U);
     assert(ComparedAgainstSelective.count("afl_dst1_mutator") == 1U);
     assert(ComparedAgainstSelective.count("full_symcc_afl") == 1U);
+    assert(ComparedAgainstCombined.count("afl_pp") == 1U);
+    assert(ComparedAgainstCombined.count("afl_cmplog") == 1U);
+    assert(ComparedAgainstCombined.count("afl_dst1_mutator") == 1U);
+    assert(ComparedAgainstCombined.count("full_symcc_afl") == 1U);
+    assert(ComparedAgainstCombined.count("selective_symcc_afl") == 1U);
+
+    const auto StatJson = dnslab::json::loadRequiredJsonObject(
+        SelPairsOut / "statistical_tests.json");
+    const auto *Comps = std::get_if<dnslab::json::Value::Array>(
+        &dnslab::json::findField(StatJson, "comparisons")->storage());
+    assert(Comps != nullptr);
+    bool CheckedCombinedPowerWarning = false;
+    for (const auto &CompVal : *Comps) {
+      const auto &CompObj =
+          std::get<dnslab::json::Value::Object>(CompVal.storage());
+      if (*dnslab::json::getNonEmptyString(
+              dnslab::json::findField(CompObj, "baseline_arm")) ==
+              "afl_dst1_mutator" &&
+          *dnslab::json::getNonEmptyString(
+              dnslab::json::findField(CompObj, "candidate_arm")) ==
+              "selective_symcc_afl_mutator" &&
+          *dnslab::json::getNonEmptyString(
+              dnslab::json::findField(CompObj, "metric")) ==
+              "stable_unique_edges") {
+        CheckedCombinedPowerWarning = true;
+        assert(*dnslab::json::getStrictBool(
+                   dnslab::json::findField(CompObj,
+                                           "low_repeat_power_warning")) ==
+               true);
+        assert(*dnslab::json::getStrictDouble(dnslab::json::findField(
+                   CompObj, "mann_whitney_min_achievable_p_two_sided")) ==
+               0.1);
+        assert(*dnslab::json::getStrictDouble(dnslab::json::findField(
+                   CompObj, "paired_min_achievable_p_two_sided")) == 0.25);
+      }
+    }
+    assert(CheckedCombinedPowerWarning);
   }
 }
 

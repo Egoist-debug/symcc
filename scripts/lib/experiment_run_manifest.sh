@@ -33,6 +33,10 @@ experiment_pure_afl_baseline_matches() {
 	result_fp="$(jq -r '.run_fingerprint // ""' "$result_json" 2>/dev/null || true)"
 	[ -n "$prior_fp" ] && [ "$prior_fp" = "$result_fp" ] || return 1
 
+	# Pure-AFL baseline reuse validates identical target commit, seed corpus,
+	# AFL/CmpLog/Mutator binary digests, and fuzzing configuration (deliberately
+	# omitting whole-file benchmark_lock_sha256 because benchmarks.lock.json also
+	# records SymCC-only patch hashes that do not alter pure-AFL/CmpLog binaries).
 	jq -en --slurpfile prev "$manifest_path" --slurpfile exp "$expected_manifest" '
 		($prev[0]) as $p | ($exp[0]) as $e |
 		($p.working_tree_diff_sha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") and
@@ -46,7 +50,6 @@ experiment_pure_afl_baseline_matches() {
 		($p.afl_timeout_ms == $e.afl_timeout_ms) and
 		($p.target_source_commit == $e.target_source_commit) and
 		($p.seed_corpus_sha256 == $e.seed_corpus_sha256) and
-		($p.benchmark_lock_sha256 == $e.benchmark_lock_sha256) and
 		($p.binaries.afl_sha256 == $e.binaries.afl_sha256) and
 		($p.binaries.afl_artifact_sha256 == $e.binaries.afl_artifact_sha256) and
 		($p.binaries.cmplog_sha256 == $e.binaries.cmplog_sha256) and

@@ -124,7 +124,7 @@
         },
         {
           "path": "experiments/benchmarks/patches/unbound/0002-unbound-1.24.2-symcc-shadow-reinject-and-localzone.patch",
-          "sha256": "09e0b1954e25ecbe6b1ba344bc6ab6d4f5bc7107f9bb2c5fd775640d9b6b9ec8",
+          "sha256": "ff4c17e0df348af3339851089f6d67cf2cd60977fc0ebca84c249eb41ac70773",
           "purpose": "Reinject SymCC shadows on reply wire bytes [2..len) in libworker_handle_service_reply and remove built-in RFC 6761 local-zones for curated .test/.example/.invalid seeds."
         }
       ],

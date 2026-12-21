@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cve-ttt-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+mkdir -p "$TMP_ROOT/seeds" "$TMP_ROOT/bin"
+printf 'BENIGN_SEED\n' >"$TMP_ROOT/seeds/seed_01.bin"
+printf 'TRIGGER_CVE_MAGIC\n' >"$TMP_ROOT/poc.bin"
+
+cat >"$TMP_ROOT/bin/mock_oracle" <<'EOF'
+#!/usr/bin/env bash
+if grep -q 'TRIGGER_CVE_MAGIC'; then
+	printf 'ERROR: AddressSanitizer: heap-buffer-overflow\n' >&2
+	exit 1
+fi
+exit 0
+EOF
+chmod +x "$TMP_ROOT/bin/mock_oracle"
+
+seed_sha="$(cd "$TMP_ROOT/seeds" && LC_ALL=C sha256sum * | sha256sum | awk '{print $1}')"
+poc_sha="$(sha256sum "$TMP_ROOT/poc.bin" | awk '{print $1}')"
+GOOD_SHA="0123456789abcdef0123456789abcdef01234567"
+
+write_lock() {
+	local out="$1" commit="$2" ssha="$3" psha="$4" pocp="$5"
+	jq -n \
+		--arg commit "$commit" \
+		--arg sdir "$TMP_ROOT/seeds" \
+		--arg ssha "$ssha" \
+		--arg poc "$pocp" \
+		--arg psha "$psha" \
+		--arg obin "$TMP_ROOT/bin/mock_oracle" \
+		'{
+			schema_version: "cve-defects-lock/v1",
+			defects: {
+				"cve_demo": {
+					commit_sha: $commit,
+					is_dns_target: false,
+					seed_dir: $sdir,
+					seed_corpus_sha256: $ssha,
+					poc_path: $poc,
+					poc_sha256: $psha,
+					oracle_binary_relpath: $obin,
+					trigger_predicate: {
+						type: "sanitizer_or_crash",
+						regex: "AddressSanitizer: heap-buffer-overflow"
+					}
+				}
+			}
+		}' >"$out"
+}
+
+# 1. Valid manifest MUST pass --verify-only
+write_lock "$TMP_ROOT/good.lock.json" "$GOOD_SHA" "$seed_sha" "$poc_sha" "$TMP_ROOT/poc.bin"
+bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --lock-file "$TMP_ROOT/good.lock.json" --verify-only >/dev/null
+
+# 2. Short (non-40-char) commit SHA MUST fail closed
+write_lock "$TMP_ROOT/bad_commit.lock.json" "deadbeef" "$seed_sha" "$poc_sha" "$TMP_ROOT/poc.bin"
+if bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --lock-file "$TMP_ROOT/bad_commit.lock.json" --verify-only >/dev/null 2>&1; then
+	printf 'FAIL: accepted non-40-char commit SHA\n' >&2; exit 1
+fi
+
+# 3. PoC that does NOT trigger MUST fail closed
+write_lock "$TMP_ROOT/bad_poc.lock.json" "$GOOD_SHA" "$seed_sha" "$(sha256sum "$TMP_ROOT/seeds/seed_01.bin" | awk '{print $1}')" "$TMP_ROOT/seeds/seed_01.bin"
+if bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --lock-file "$TMP_ROOT/bad_poc.lock.json" --verify-only >/dev/null 2>&1; then
+	printf 'FAIL: accepted non-triggering PoC\n' >&2; exit 1
+fi
+
+# 4. Initial seed that triggers unexpectedly MUST fail closed
+mkdir -p "$TMP_ROOT/bad_seeds"
+cp "$TMP_ROOT/poc.bin" "$TMP_ROOT/bad_seeds/seed_01.bin"
+bad_seed_sha="$(cd "$TMP_ROOT/bad_seeds" && LC_ALL=C sha256sum * | sha256sum | awk '{print $1}')"
+jq --arg sdir "$TMP_ROOT/bad_seeds" --arg ssha "$bad_seed_sha" \
+	'.defects.cve_demo.seed_dir = $sdir | .defects.cve_demo.seed_corpus_sha256 = $ssha' \
+	"$TMP_ROOT/good.lock.json" >"$TMP_ROOT/dirty_seed.lock.json"
+if bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --lock-file "$TMP_ROOT/dirty_seed.lock.json" --verify-only >/dev/null 2>&1; then
+	printf 'FAIL: accepted initial seed that triggers oracle\n' >&2; exit 1
+fi
+
+# 5. Test right-censored survival summary calculation (zero Python)
+RES="$TMP_ROOT/ttt_out"
+emit_run() {
+	local arm="$1" rep="$2" trig="$3" ttt="$4" sha="$5"
+	mkdir -p "$RES/runs/cve_demo/$arm/r$rep"
+	jq -n --arg arm "$arm" --argjson rep "$rep" --argjson trig "$trig" --argjson ttt "$ttt" --arg sha "$sha" \
+		'{defect_id:"cve_demo", arm:$arm, repeat_index:$rep, wall_budget_sec:3600, triggered:$trig, ttt_sec:$ttt, triggering_input_sha256:(if $trig then $sha else null end)}' \
+		>"$RES/runs/cve_demo/$arm/r$rep/ttt_result.json"
+}
+# Arm A: 3/3 triggered (100, 200, 600) -> median = 200
+emit_run "selective_symcc_afl" 1 true 600 "aaa1"
+emit_run "selective_symcc_afl" 2 true 100 "aaa2"
+emit_run "selective_symcc_afl" 3 true 200 "aaa3"
+# Arm B: 2/3 triggered (120, 480, censored) -> sorted [120, 480, >3600], median = 480
+emit_run "full_symcc_afl" 1 true 480 "bbb1"
+emit_run "full_symcc_afl" 2 false null ""
+emit_run "full_symcc_afl" 3 true 120 "bbb3"
+# Arm C: 1/3 triggered (300, censored, censored) -> sorted [300, >3600, >3600], median = ">3600"
+emit_run "afl_cmplog" 1 true 300 "ccc1"
+emit_run "afl_cmplog" 2 false null ""
+emit_run "afl_cmplog" 3 false null ""
+# Arm D: 0/3 triggered -> median = ">3600", min = ">3600"
+emit_run "afl_pp" 1 false null ""
+emit_run "afl_pp" 2 false null ""
+emit_run "afl_pp" 3 false null ""
+
+bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --summarize-only --output-dir "$RES" >/dev/null
+jq -e '
+	.schema_version == "cve-ttt-summary/v1" and
+	(.groups[] | select(.arm == "selective_symcc_afl") | .triggered_count == 3 and .total_repeats == 3 and .median_ttt_sec == 200 and .min_ttt_sec == 100 and (.triggering_input_sha256s | length == 3)) and
+	(.groups[] | select(.arm == "full_symcc_afl") | .triggered_count == 2 and .total_repeats == 3 and .median_ttt_sec == 480 and .min_ttt_sec == 120) and
+	(.groups[] | select(.arm == "afl_cmplog") | .triggered_count == 1 and .total_repeats == 3 and .median_ttt_sec == ">3600" and .min_ttt_sec == 300) and
+	(.groups[] | select(.arm == "afl_pp") | .triggered_count == 0 and .total_repeats == 3 and .median_ttt_sec == ">3600" and .min_ttt_sec == ">3600")
+' "$RES/cve_ttt_summary.json" >/dev/null || {
+	printf 'FAIL: censored survival summary assertions failed\n' >&2
+	cat "$RES/cve_ttt_summary.json" >&2
+	exit 1
+}
+[ "$(wc -l <"$RES/cve_ttt_summary.tsv")" -eq 5 ]
+
+printf 'PASS: CVE TTT manifest validation and right-censored survival summary verified\n'

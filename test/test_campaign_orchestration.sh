@@ -11,11 +11,12 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 # 1. Verify bash syntax across all scripts
 bash -n "$ROOT_DIR"/scripts/*.sh "$ROOT_DIR"/scripts/lib/*.sh
 
-# 2. Verify run_campaigns.sh passes --include-producer-ablation in dry-run
+# 2. Verify run_campaigns.sh passes --include-producer-ablation and --include-combined-mutator-arm in dry-run
 dry_out="$(bash "$ROOT_DIR/scripts/run_campaigns.sh" \
 	--suites rq2,rq3 --duration 10m --repeats 3 --parallel-slots 2 \
-	--include-producer-ablation --dry-run)"
+	--include-producer-ablation --include-combined-mutator-arm --dry-run)"
 grep -Fq -- '--include-producer-ablation' <<<"$dry_out"
+grep -Fq -- '--include-combined-mutator-arm' <<<"$dry_out"
 
 # 3. Verify architecture-aware release dir resolution
 rel_dir="$(experiment_release_dir "$ROOT_DIR")"
@@ -254,4 +255,68 @@ secondary_target="$(awk -F'\t' '$1=="secondary"{print $2}' "$AFL_CALL_LOG")"
 	exit 1
 }
 
-printf 'PASS: campaign orchestration LOCK_FILE, multi-slot concurrency (%s slots), producer ablation pass-through, and BIND9 secondary decoupling\n' "$max_active"
+# 6. Verify --include-combined-mutator-arm runs selective_symcc_afl_mutator and emits its exclusive edge file
+RQ2_COMB_OUT="$TMP_ROOT/rq2_combined"
+BIND_SMOKE="$TMP_ROOT/bind_smoke.json"
+bind_sym_sha="$(sha256sum "$BIND_SYM/named" | awk '{print $1}')"
+bind_sym_art="$(source "$ROOT_DIR/scripts/lib/experiment_run_manifest.sh"; experiment_locked_binary_digest "$BIND_SYM/named" bind9)"
+jq -n --arg sha "$bind_sym_sha" --arg art "$bind_sym_art" \
+	'{all_targets_passed:true, targets:[{target:"bind9", passed:true, symcc_binary_sha256:$sha, symcc_artifact_sha256:$art}]}' \
+	>"$BIND_SMOKE"
+cat >"$TMP_ROOT/mock_equal_wall_rq2.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+target=""; arm=""; rep=1; out=""; manifest_only=0
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--target) target="$2"; shift 2 ;;
+		--arm) arm="$2"; shift 2 ;;
+		--repeat-index) rep="$2"; shift 2 ;;
+		--output-dir) out="$2"; shift 2 ;;
+		--manifest-only) manifest_only=1; shift ;;
+		*) shift ;;
+	esac
+done
+mkdir -p "$out"
+fp="fp_${target}_${arm}_r${rep}"
+printf '{"fingerprint":"%s"}\n' "$fp" >"$out/run_manifest.json"
+[ "$manifest_only" -eq 1 ] && exit 0
+case "$arm" in
+	selective_symcc_afl) printf '1\n2\n30\n' >"$out/denoised_edges.txt" ;;
+	selective_symcc_afl_mutator) printf '1\n2\n40\n41\n' >"$out/denoised_edges.txt" ;;
+	*) printf '1\n2\n' >"$out/denoised_edges.txt" ;;
+esac
+jq -n --arg t "$target" --arg a "$arm" --argjson r "$rep" --arg fp "$fp" \
+	'{target:$t, arm:$a, repeat_index:$r, status:"ok", random_seed:1438, run_fingerprint:$fp, metrics:{stable_unique_edges:2, exclusive_edges:0, valid_corpus_size:1, corpus_imported:0, execs_done:10, wall_sec:1, total_cpu_sec:1, worker_cpu_sec:1, sampling_cpu_sec:0, evaluation_cpu_sec:0, total_measured_cpu_sec:1, solver_time_sec:0}}' \
+	>"$out/run_result.json"
+EOF
+chmod +x "$TMP_ROOT/mock_equal_wall_rq2.sh"
+
+LOCK_FILE="$BIND_LOCK" \
+SMOKE_PREGATE_REPORT="$BIND_SMOKE" \
+EQUAL_WALL_RUNNER="$TMP_ROOT/mock_equal_wall_rq2.sh" \
+THIRD_PARTY_RUNNER="$TMP_ROOT/mock_third_party.sh" \
+DNSLABCTL_BIN="$TMP_ROOT/mock_dnslabctl" \
+bash "$ROOT_DIR/scripts/run_server_24h_campaigns.sh" \
+	--suite rq2 \
+	--rq2-targets bind9 \
+	--wall-sec 1 \
+	--repeats 1 \
+	--parallel-slots 2 \
+	--include-combined-mutator-arm \
+	--output-dir "$RQ2_COMB_OUT" >/dev/null
+
+[ -f "$RQ2_COMB_OUT/exclusive/bind9_selective_exclusive_vs_greybox.edges" ] || {
+	printf 'ASSERT FAIL: missing selective_exclusive_vs_greybox.edges\n' >&2
+	exit 1
+}
+[ -f "$RQ2_COMB_OUT/exclusive/bind9_selective_mutator_exclusive_vs_greybox.edges" ] || {
+	printf 'ASSERT FAIL: missing selective_mutator_exclusive_vs_greybox.edges\n' >&2
+	exit 1
+}
+[ "$(wc -l <"$RQ2_COMB_OUT/exclusive/bind9_selective_mutator_exclusive_vs_greybox.edges")" -eq 2 ] || {
+	printf 'ASSERT FAIL: expected 2 exclusive edges for selective_symcc_afl_mutator\n' >&2
+	exit 1
+}
+
+printf 'PASS: campaign orchestration LOCK_FILE, multi-slot concurrency (%s slots), producer ablation & combined-arm pass-through, and BIND9 secondary decoupling\n' "$max_active"

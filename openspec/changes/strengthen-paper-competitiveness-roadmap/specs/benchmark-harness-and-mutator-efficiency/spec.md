@@ -19,3 +19,14 @@ The equal-wall runner and campaign controller SHALL support the combined `select
 #### Scenario: Coverage binaries build alongside locked campaign binaries without mutating digests
 - **WHEN** `scripts/build_structured_benchmarks.sh --targets bind9,unbound,libpng,libpcap --with-cov` runs
 - **THEN** separate `*-cov` binaries SHALL be produced for `dnslabctl rq4-attribute`, and `scripts/build_structured_benchmarks.sh --verify-only` SHALL continue to verify identical SHA-256 hashes for all 21 locked campaign ELFs
+
+### Requirement: Bounded per-seed SymCC solver budgeting and Unbound SymCC retry isolation
+The equal-wall benchmark runner SHALL support configurable per-seed cumulative solver time budgets (`SYMCC_MAX_TOTAL_SOLVER_TIME_MS`) and SymCC process wall timeouts (`SYMCC_RUN_TIMEOUT_SEC`) recorded in `run_manifest.json`, and the Unbound harness SHALL relax internal RTT/retry timeouts and avoid duplicate shadow reinjection in SymCC mode without altering pure AFL binaries.
+
+#### Scenario: Equal-wall hybrid runs enforce graceful per-seed solver budgets with manifest provenance
+- **WHEN** `run_equal_wall_benchmark.sh` runs any SymCC hybrid arm with per-seed solver budget and timeout configured
+- **THEN** the helper SHALL pass `SYMCC_MAX_TOTAL_SOLVER_TIME_MS` and `SYMCC_RUN_TIMEOUT_SEC` to SymCC executions identically across `full` and `selective` arms, record both values in `run_manifest.json`, and allow executions reaching the solver budget to exit cleanly and flush telemetry
+
+#### Scenario: Unbound SymCC mode prevents retry amplification while keeping AFL binary digests unchanged
+- **WHEN** `unbound-fuzzme` executes under a SymCC runtime environment (`SYMCC_INPUT_FILE` or `SYMCC_OUTPUT_DIR` set)
+- **THEN** it SHALL relax `infra-cache-max-rtt` and `jostle-timeout` to SymCC-safe bounds, disable upstream retries, avoid re-symbolizing duplicate replies during retries or post-check fallbacks, and use short mutator-thread stop latency without changing behavior or SHA-256 digests of the pure AFL/CmpLog binaries
