@@ -82,35 +82,35 @@ fi
 # 5. Test right-censored survival summary calculation (zero Python)
 RES="$TMP_ROOT/ttt_out"
 emit_run() {
-	local arm="$1" rep="$2" trig="$3" ttt="$4" sha="$5"
+	local arm="$1" rep="$2" trig="$3" ttt="$4" sha="$5" lineage="${6:-}"
 	mkdir -p "$RES/runs/cve_demo/$arm/r$rep"
-	jq -n --arg arm "$arm" --argjson rep "$rep" --argjson trig "$trig" --argjson ttt "$ttt" --arg sha "$sha" \
-		'{defect_id:"cve_demo", arm:$arm, repeat_index:$rep, wall_budget_sec:3600, triggered:$trig, ttt_sec:$ttt, triggering_input_sha256:(if $trig then $sha else null end)}' \
+	jq -n --arg arm "$arm" --argjson rep "$rep" --argjson trig "$trig" --argjson ttt "$ttt" --arg sha "$sha" --arg lin "$lineage" \
+		'{defect_id:"cve_demo", arm:$arm, repeat_index:$rep, wall_budget_sec:3600, triggered:$trig, ttt_sec:$ttt, trigger_lineage:(if $lin == "" then null else $lin end), triggering_input_sha256:(if $trig then $sha else null end)}' \
 		>"$RES/runs/cve_demo/$arm/r$rep/ttt_result.json"
 }
-# Arm A: 3/3 triggered (100, 200, 600) -> median = 200
-emit_run "selective_symcc_afl" 1 true 600 "aaa1"
-emit_run "selective_symcc_afl" 2 true 100 "aaa2"
-emit_run "selective_symcc_afl" 3 true 200 "aaa3"
+# Arm A: 3/3 triggered (100, 200, 600) -> median = 200 (1 direct, 1 derived, 1 native)
+emit_run "selective_symcc_afl" 1 true 600 "aaa1" "direct_symcc"
+emit_run "selective_symcc_afl" 2 true 100 "aaa2" "symcc_derived"
+emit_run "selective_symcc_afl" 3 true 200 "aaa3" "afl_native_only"
 # Arm B: 2/3 triggered (120, 480, censored) -> sorted [120, 480, >3600], median = 480
-emit_run "full_symcc_afl" 1 true 480 "bbb1"
-emit_run "full_symcc_afl" 2 false null ""
-emit_run "full_symcc_afl" 3 true 120 "bbb3"
+emit_run "full_symcc_afl" 1 true 480 "bbb1" "afl_native_only"
+emit_run "full_symcc_afl" 2 false null "" ""
+emit_run "full_symcc_afl" 3 true 120 "bbb3" "symcc_derived"
 # Arm C: 1/3 triggered (300, censored, censored) -> sorted [300, >3600, >3600], median = ">3600"
-emit_run "afl_cmplog" 1 true 300 "ccc1"
-emit_run "afl_cmplog" 2 false null ""
-emit_run "afl_cmplog" 3 false null ""
+emit_run "afl_cmplog" 1 true 300 "ccc1" "afl_native_only"
+emit_run "afl_cmplog" 2 false null "" ""
+emit_run "afl_cmplog" 3 false null "" ""
 # Arm D: 0/3 triggered -> median = ">3600", min = ">3600"
-emit_run "afl_pp" 1 false null ""
-emit_run "afl_pp" 2 false null ""
-emit_run "afl_pp" 3 false null ""
+emit_run "afl_pp" 1 false null "" ""
+emit_run "afl_pp" 2 false null "" ""
+emit_run "afl_pp" 3 false null "" ""
 
 bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --summarize-only --output-dir "$RES" >/dev/null
 jq -e '
 	.schema_version == "cve-ttt-summary/v1" and
-	(.groups[] | select(.arm == "selective_symcc_afl") | .triggered_count == 3 and .total_repeats == 3 and .median_ttt_sec == 200 and .min_ttt_sec == 100 and (.triggering_input_sha256s | length == 3)) and
-	(.groups[] | select(.arm == "full_symcc_afl") | .triggered_count == 2 and .total_repeats == 3 and .median_ttt_sec == 480 and .min_ttt_sec == 120) and
-	(.groups[] | select(.arm == "afl_cmplog") | .triggered_count == 1 and .total_repeats == 3 and .median_ttt_sec == ">3600" and .min_ttt_sec == 300) and
+	(.groups[] | select(.arm == "selective_symcc_afl") | .triggered_count == 3 and .total_repeats == 3 and .median_ttt_sec == 200 and .min_ttt_sec == 100 and .direct_symcc_count == 1 and .symcc_derived_count == 1 and .afl_native_only_count == 1 and (.triggering_input_sha256s | length == 3)) and
+	(.groups[] | select(.arm == "full_symcc_afl") | .triggered_count == 2 and .total_repeats == 3 and .median_ttt_sec == 480 and .min_ttt_sec == 120 and .symcc_derived_count == 1 and .afl_native_only_count == 1) and
+	(.groups[] | select(.arm == "afl_cmplog") | .triggered_count == 1 and .total_repeats == 3 and .median_ttt_sec == ">3600" and .min_ttt_sec == 300 and .afl_native_only_count == 1) and
 	(.groups[] | select(.arm == "afl_pp") | .triggered_count == 0 and .total_repeats == 3 and .median_ttt_sec == ">3600" and .min_ttt_sec == ">3600")
 ' "$RES/cve_ttt_summary.json" >/dev/null || {
 	printf 'FAIL: censored survival summary assertions failed\n' >&2
@@ -119,4 +119,27 @@ jq -e '
 }
 [ "$(wc -l <"$RES/cve_ttt_summary.tsv")" -eq 5 ]
 
-printf 'PASS: CVE TTT manifest validation and right-censored survival summary verified\n'
+# 6. Test automated AFL/SymCC queue ancestry lineage attribution (direct_symcc, symcc_derived, afl_native_only)
+LIN_RUN="$TMP_ROOT/lineage_run"
+mkdir -p "$LIN_RUN/afl_out/master/queue" "$LIN_RUN/afl_out/secondary/queue" "$LIN_RUN/symcc_sync/queue"
+: >"$LIN_RUN/afl_out/master/queue/id:000000,orig:seed0"
+: >"$LIN_RUN/afl_out/master/queue/id:000001,src:000000,op:havoc"
+: >"$LIN_RUN/afl_out/master/queue/id:000002,sync:foreign_0,src:id:000010,src:000001,+cov"
+: >"$LIN_RUN/afl_out/secondary/queue/id:000005,sync:master,src:000002,+cov"
+: >"$LIN_RUN/afl_out/master/queue/id:000009,src:000001+000005,sync:secondary,op:splice"
+: >"$LIN_RUN/afl_out/master/queue/id:000010,src:000001,op:havoc,rep:4"
+: >"$LIN_RUN/symcc_sync/queue/id:000010,src:000001"
+
+lin_direct="$(bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --trace-lineage "$LIN_RUN" "$LIN_RUN/afl_out/master/queue/id:000002,sync:foreign_0,src:id:000010,src:000001,+cov")"
+jq -e '.trigger_lineage == "direct_symcc" and .symcc_ancestor_count == 1' <<<"$lin_direct" >/dev/null || { echo "FAIL direct: $lin_direct" >&2; exit 1; }
+
+lin_symcc_q="$(bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --trace-lineage "$LIN_RUN" "$LIN_RUN/symcc_sync/queue/id:000010,src:000001")"
+jq -e '.trigger_lineage == "direct_symcc" and .symcc_ancestor_count == 1' <<<"$lin_symcc_q" >/dev/null || { echo "FAIL symcc_q: $lin_symcc_q" >&2; exit 1; }
+
+lin_derived="$(bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --trace-lineage "$LIN_RUN" "$LIN_RUN/afl_out/master/queue/id:000009,src:000001+000005,sync:secondary,op:splice")"
+jq -e '.trigger_lineage == "symcc_derived" and .symcc_ancestor_count >= 1' <<<"$lin_derived" >/dev/null || { echo "FAIL derived: $lin_derived" >&2; exit 1; }
+
+lin_native="$(bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --trace-lineage "$LIN_RUN" "$LIN_RUN/afl_out/master/queue/id:000010,src:000001,op:havoc,rep:4")"
+jq -e '.trigger_lineage == "afl_native_only" and .symcc_ancestor_count == 0' <<<"$lin_native" >/dev/null || { echo "FAIL native: $lin_native" >&2; exit 1; }
+
+printf 'PASS: CVE TTT manifest validation, right-censored survival summary, and 3-way lineage attribution verified\n'

@@ -21,6 +21,8 @@ SOLVER_TIMEOUT_MS=500
 MAX_TOTAL_SOLVER_TIME_MS="${SYMCC_MAX_TOTAL_SOLVER_TIME_MS:-}"
 SYMCC_RUN_TIMEOUT_SEC_VAL="${SYMCC_RUN_TIMEOUT_SEC:-}"
 OPPORTUNISTIC_WORKER2="${OPPORTUNISTIC_WORKER2:-0}"
+OPPORTUNISTIC_MIN_ACTIVE_MS="${OPPORTUNISTIC_MIN_ACTIVE_MS:-0}"
+MAX_SYMCC_INPUT_BYTES="${MAX_SYMCC_INPUT_BYTES:-0}"
 REUSE_COMPLETED=0
 INCLUDE_THIRD_PARTY=0
 INCLUDE_PRODUCER_ABLATION=0
@@ -49,6 +51,9 @@ Usage: scripts/run_server_24h_campaigns.sh --suite <rq2|rq3> [options]
   --max-total-solver-time-ms <MS> Optional per-seed cumulative SymCC solver budget ms
   --symcc-run-timeout-sec <S>     Optional per-seed SymCC wall timeout sec
   --opportunistic-worker2         Share Worker 2 with companion AFL secondary during SymCC idle
+  --opportunistic-min-active-ms <MS>
+                                  Optional minimum companion AFL active burst window in ms before pausing
+  --max-symcc-input-bytes <N>     Optional hard input-size cap in bytes for SymCC helper
   --include-combined-mutator-arm  Add the combined selective_symcc_afl_mutator 6th arm to RQ2
   --include-third-party           Execute ready third-party container baselines (SymQEMU / ResolverFuzz / ResolFuzz)
   --include-producer-ablation     Add Full/Selective legacy-profile arms for a paired 2x2 producer ablation
@@ -70,6 +75,8 @@ while [ "$#" -gt 0 ]; do
 		--max-total-solver-time-ms) MAX_TOTAL_SOLVER_TIME_MS="$2"; shift 2 ;;
 		--symcc-run-timeout-sec) SYMCC_RUN_TIMEOUT_SEC_VAL="$2"; shift 2 ;;
 		--opportunistic-worker2) OPPORTUNISTIC_WORKER2=1; shift ;;
+		--opportunistic-min-active-ms) OPPORTUNISTIC_MIN_ACTIVE_MS="$2"; shift 2 ;;
+		--max-symcc-input-bytes) MAX_SYMCC_INPUT_BYTES="$2"; shift 2 ;;
 		--include-combined-mutator-arm) INCLUDE_COMBINED_MUTATOR_ARM=1; shift ;;
 		--include-third-party) INCLUDE_THIRD_PARTY=1; shift ;;
 		--include-producer-ablation) INCLUDE_PRODUCER_ABLATION=1; shift ;;
@@ -236,6 +243,8 @@ for target in "${TARGETS[@]}"; do
 			[ -n "$MAX_TOTAL_SOLVER_TIME_MS" ] && extra_runner_args+=(--max-total-solver-time-ms "$MAX_TOTAL_SOLVER_TIME_MS")
 			[ -n "$SYMCC_RUN_TIMEOUT_SEC_VAL" ] && extra_runner_args+=(--symcc-run-timeout-sec "$SYMCC_RUN_TIMEOUT_SEC_VAL")
 			[ "$OPPORTUNISTIC_WORKER2" -eq 1 ] && extra_runner_args+=(--opportunistic-worker2)
+			[ "${OPPORTUNISTIC_MIN_ACTIVE_MS:-0}" -gt 0 ] && extra_runner_args+=(--opportunistic-min-active-ms "$OPPORTUNISTIC_MIN_ACTIVE_MS")
+			[ "${MAX_SYMCC_INPUT_BYTES:-0}" -gt 0 ] && extra_runner_args+=(--max-symcc-input-bytes "$MAX_SYMCC_INPUT_BYTES")
 			bash "$EQUAL_WALL_RUNNER" \
 				--target "$target" \
 				--arm "$arm" \

@@ -138,10 +138,10 @@ jq -e '
 }
 printf '[PASS] 2. --escalate-zero-gen-mode performs bounded single retry and records escalation telemetry\n'
 
-# 3. Multi-interval SYMCC_SYMBOLIC_RANGES lockfile validation on libpcap (20:24,40:) and libpng (24:29,33:)
+# 3. Multi-interval SYMCC_SYMBOLIC_RANGES lockfile validation on libpcap (4:8,16:24,32:) and libpng (24:29,33:)
 jq -e '
-	.targets.libpcap.selective_config.symcc_symbolic_ranges == "20:24,40:" and
-	.targets.libpcap.selective_config.unselected_prefix_bytes == 20 and
+	.targets.libpcap.selective_config.symcc_symbolic_ranges == "4:8,16:24,32:" and
+	.targets.libpcap.selective_config.unselected_prefix_bytes == 4 and
 	.targets.libpng.selective_config.symcc_symbolic_ranges == "24:29,33:" and
 	.targets.libpng.selective_config.unselected_prefix_bytes == 24
 ' "$LOCK_FILE" >/dev/null
@@ -163,9 +163,9 @@ EOF
 "$SYMCC_BIN" -O2 "$WORKDIR/scan.c" -o "$WORKDIR/scan_sym" >/dev/null 2>&1
 
 for pair in \
-	"libpcap|20:24,40:|20|experiments/benchmarks/seeds/libpcap/seed_01_eth_ipv4_udp_dns.pcap" \
-	"libpng|24:29,33:|24|experiments/benchmarks/seeds/libpng/seed_01_rgb_gama.png"; do
-	IFS='|' read -r tname ranges pfx seed_rel <<<"$pair"
+	"libpcap|4:8,16:24,32:|4|3|experiments/benchmarks/seeds/libpcap/seed_01_eth_ipv4_udp_dns.pcap" \
+	"libpng|24:29,33:|24|2|experiments/benchmarks/seeds/libpng/seed_01_rgb_gama.png"; do
+	IFS='|' read -r tname ranges pfx expected_intervals seed_rel <<<"$pair"
 	seed_path="$ROOT_DIR/$seed_rel"
 	out_d="$WORKDIR/out_${tname}"
 	st_f="$WORKDIR/stats_${tname}.json"
@@ -173,17 +173,19 @@ for pair in \
 	env LD_LIBRARY_PATH="$RELEASE_DIR" SYMCC_OUTPUT_DIR="$out_d" \
 		SYMCC_SYMBOLIC_RANGES="$ranges" SYMCC_SELECTIVE_STATS_FILE="$st_f" \
 		"$WORKDIR/scan_sym" <"$seed_path" >/dev/null 2>&1
-	jq -e '.parse_ok == true and (.resolved_intervals | length) == 2 and .symbolic_bytes > 0' "$st_f" >/dev/null
+	jq -e --argjson n "$expected_intervals" '.parse_ok == true and (.resolved_intervals | length) == $n and .symbolic_bytes > 0' "$st_f" >/dev/null
 	cands="$(find "$out_d" -maxdepth 1 -type f | wc -l)"
 	[ "$cands" -gt 0 ] || { printf 'ASSERT FAIL: %s emitted 0 candidates\n' "$tname" >&2; exit 1; }
-	# Confirm unselected prefix [0, pfx) AND unselected middle gap are 100% invariant on every candidate!
-	gap_start="$(jq -r '.resolved_intervals[0][1]' "$st_f")"
-	gap_end="$(jq -r '.resolved_intervals[1][0]' "$st_f")"
-	gap_len=$((gap_end - gap_start))
+	# Confirm unselected prefix [0, pfx) AND every unselected gap between intervals are 100% invariant!
 	for cf in "$out_d"/*; do
 		cmp -n "$pfx" -s "$seed_path" "$cf" || { printf 'ASSERT FAIL: %s framing prefix mutated in %s\n' "$tname" "$cf" >&2; exit 1; }
-		cmp -n "$gap_len" -i "${gap_start}:${gap_start}" -s "$seed_path" "$cf" || { printf 'ASSERT FAIL: %s framing gap [%s,%s) mutated in %s\n' "$tname" "$gap_start" "$gap_end" "$cf" >&2; exit 1; }
+		for ((gi = 0; gi < expected_intervals - 1; ++gi)); do
+			gap_start="$(jq -r --argjson i "$gi" '.resolved_intervals[$i][1]' "$st_f")"
+			gap_end="$(jq -r --argjson i "$((gi + 1))" '.resolved_intervals[$i][0]' "$st_f")"
+			gap_len=$((gap_end - gap_start))
+			cmp -n "$gap_len" -i "${gap_start}:${gap_start}" -s "$seed_path" "$cf" || { printf 'ASSERT FAIL: %s framing gap [%s,%s) mutated in %s\n' "$tname" "$gap_start" "$gap_end" "$cf" >&2; exit 1; }
+		done
 	done
 done
-printf '[PASS] 3. Multi-interval SYMCC_SYMBOLIC_RANGES for libpcap (20:24,40:) and libpng (24:29,33:) keep framing 100%% invariant\n'
+printf '[PASS] 3. Multi-interval SYMCC_SYMBOLIC_RANGES for libpcap (4:8,16:24,32:) and libpng (24:29,33:) keep framing 100%% invariant\n'
 printf 'PASS: aligned DST1 pre-checks, zero-gen escalation, and multi-interval RQ3 validation verified\n'

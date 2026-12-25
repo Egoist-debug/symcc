@@ -7,6 +7,7 @@ RELEASE_DIR="${RELEASE_DIR:-$(experiment_release_dir "$ROOT_DIR")}"
 LOCK_FILE="${LOCK_FILE:-$ROOT_DIR/experiments/benchmarks/benchmarks.lock.json}"
 DNSLABCTL_BIN="${DNSLABCTL_BIN:-$RELEASE_DIR/dnslabctl}"
 AFL_SHOWMAP_BIN="${AFL_SHOWMAP_BIN:-$(command -v afl-showmap || echo /usr/local/bin/afl-showmap)}"
+AFL_CMIN_BIN="${AFL_CMIN_BIN:-$(command -v afl-cmin || echo /usr/local/bin/afl-cmin)}"
 LLVM_PROFDATA_BIN="${LLVM_PROFDATA_BIN:-$(command -v llvm-profdata || echo /usr/lib/llvm-21/bin/llvm-profdata)}"
 LLVM_COV_BIN="${LLVM_COV_BIN:-$(command -v llvm-cov || echo /usr/lib/llvm-21/bin/llvm-cov)}"
 
@@ -16,6 +17,8 @@ VERIFY_CASES=0
 MAX_CASES_PER_ARM=10
 PORT_BASE=59100
 TIMEOUT_MS=2000
+COV_JOBS="${COV_JOBS:-4}"
+COV_CMIN_THRESHOLD="${COV_CMIN_THRESHOLD:-500}"
 
 usage() {
 	cat <<'EOF'
@@ -89,6 +92,213 @@ resolve_target_cov_bin() {
 	if [ -n "$cand" ] && [ -x "$cand" ]; then
 		printf '%s' "$cand"
 	fi
+}
+
+resolve_target_cov_ld() {
+	local target="$1"
+	if [ -n "${COV_LD_OVERRIDE:-}" ]; then
+		printf '%s' "$COV_LD_OVERRIDE"
+		return 0
+	fi
+	case "$target" in
+		bind9)
+			local base="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-cov/lib"
+			local out="" sub
+			for sub in dns isc isccc isccfg ns; do
+				if [ -d "$base/$sub/.libs" ]; then
+					out="${out:+$out:}$base/$sub/.libs"
+				fi
+			done
+			printf '%s' "$out"
+			;;
+		*) printf '' ;;
+	esac
+}
+
+resolve_target_cov_objects() {
+	local target="$1"
+	if [ -n "${COV_OBJECTS_OVERRIDE:-}" ]; then
+		local IFS=':'
+		local obj
+		for obj in $COV_OBJECTS_OVERRIDE; do
+			[ -n "$obj" ] && [ -f "$obj" ] && printf '%s\n' "$obj"
+		done
+		return 0
+	fi
+	case "$target" in
+		bind9)
+			local base="$ROOT_DIR/experiments/subjects/bind9/v9.20.22-cov/lib"
+			local obj
+			for obj in \
+				"$base/dns/.libs/libdns-9.20.22.so" \
+				"$base/ns/.libs/libns-9.20.22.so" \
+				"$base/isc/.libs/libisc-9.20.22.so" \
+				"$base/isccfg/.libs/libisccfg-9.20.22.so" \
+				"$base/isccc/.libs/libisccc-9.20.22.so"; do
+				[ -f "$obj" ] && printf '%s\n' "$obj"
+			done
+			;;
+	esac
+}
+
+target_needs_continuous_cov() {
+	local target="$1"
+	[ "$target" = "bind9" ] || [ "${COV_CONTINUOUS_OVERRIDE:-0}" = "1" ]
+}
+
+build_greybox_union_profdata() {
+	local suite="$1" target="$2" afl_bin="$3" afl_ld="$4" cov_bin="$5" cov_ld="$6" gb_dir="$7" gb_count="$8" out_profdata="$9"
+	[ -n "$cov_bin" ] && [ -x "$cov_bin" ] || return 1
+	[ "$gb_count" -gt 0 ] || return 1
+	if [ -s "$out_profdata" ]; then
+		log "[$suite][$target] reusing cached greybox union profdata: $out_profdata"
+		return 0
+	fi
+	mkdir -p "$(dirname "$out_profdata")"
+	local replay_dir="$gb_dir"
+	local cmin_dir="$WORK_DIR/${suite}_${target}_gb_cmin"
+	if [ "$gb_count" -gt "$COV_CMIN_THRESHOLD" ] && [ -x "$AFL_CMIN_BIN" ]; then
+		log "[$suite][$target] minimizing $gb_count greybox inputs via afl-cmin -e for llvm-cov baseline..."
+		rm -rf "$cmin_dir"
+		mkdir -p "$cmin_dir"
+		local -a cmin_env=(env)
+		[ -z "$afl_ld" ] || cmin_env+=(LD_LIBRARY_PATH="$afl_ld")
+		local -a cmin_cmd=("$AFL_CMIN_BIN" -e -m none -t "$TIMEOUT_MS" -i "$gb_dir" -o "$cmin_dir" --)
+		if [ "$target" = "bind9" ]; then
+			local fport="$PORT_BASE" lport=$((PORT_BASE + 1))
+			PORT_BASE=$((PORT_BASE + 2))
+			render_bind9_conf "$lport" "$fport" "$WORK_DIR/${suite}_${target}_cmin_named.conf"
+			cmin_env+=(NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$lport" NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80)
+			cmin_cmd+=("$afl_bin" -n 1 -g -c "$WORK_DIR/${suite}_${target}_cmin_named.conf" -A "resolver-afl-symcc:127.0.0.1:$fport")
+		else
+			cmin_cmd+=("$afl_bin")
+		fi
+		if "${cmin_env[@]}" "${cmin_cmd[@]}" >/dev/null 2>&1; then
+			local cmin_cnt
+			cmin_cnt="$(find "$cmin_dir" -maxdepth 1 -type f | wc -l)"
+			if [ "$cmin_cnt" -gt 0 ]; then
+				log "[$suite][$target] afl-cmin reduced greybox baseline $gb_count -> $cmin_cnt inputs"
+				replay_dir="$cmin_dir"
+			fi
+		fi
+	fi
+
+	local -a files=()
+	while IFS= read -r f; do
+		[ -f "$f" ] && files+=("$f")
+	done < <(find "$replay_dir" -maxdepth 1 -type f | sort)
+	local total="${#files[@]}"
+	[ "$total" -gt 0 ] || return 1
+
+	local workers="$COV_JOBS"
+	[ "$workers" -gt "$total" ] && workers="$total"
+	[ "$workers" -lt 1 ] && workers=1
+
+	local use_cont=0
+	target_needs_continuous_cov "$target" && use_cont=1
+
+	log "[$suite][$target] generating greybox union llvm-cov baseline across $total inputs ($workers workers)..."
+	local prof_work="$WORK_DIR/${suite}_${target}_gb_prof"
+	rm -rf "$prof_work"
+	mkdir -p "$prof_work"
+
+	local -a pids=()
+	local -a worker_profs=()
+	local w
+	for ((w = 0; w < workers; w++)); do
+		local wdir="$prof_work/w${w}"
+		local wprof="$prof_work/worker_${w}.profdata"
+		mkdir -p "$wdir"
+		worker_profs+=("$wprof")
+		local wfport=0 wlport=0 wconf=""
+		if [ "$target" = "bind9" ]; then
+			wfport="$PORT_BASE"
+			wlport=$((PORT_BASE + 1))
+			PORT_BASE=$((PORT_BASE + 2))
+			wconf="$prof_work/named_w${w}.conf"
+			render_bind9_conf "$wlport" "$wfport" "$wconf"
+		fi
+		(
+			set -euo pipefail
+			local idx batch_cnt=0
+			local pat="p_%p_%m.profraw"
+			[ "$use_cont" -eq 1 ] && pat="p_%p_%m_%c.profraw"
+			local merged_once=0
+			flush_chunk() {
+				local -a raws=()
+				local rf
+				for rf in "$wdir"/*.profraw; do
+					[ -s "$rf" ] && raws+=("$rf")
+				done
+				[ "${#raws[@]}" -gt 0 ] || { rm -f "$wdir"/*.profraw; return 0; }
+				local tmp_m="$wdir/chunk_merge.profdata"
+				if [ "$merged_once" -eq 1 ] && [ -s "$wprof" ]; then
+					"$LLVM_PROFDATA_BIN" merge -sparse -o "$tmp_m" "$wprof" "${raws[@]}" >/dev/null 2>&1 || true
+				else
+					"$LLVM_PROFDATA_BIN" merge -sparse -o "$tmp_m" "${raws[@]}" >/dev/null 2>&1 || true
+				fi
+				if [ -s "$tmp_m" ]; then
+					mv -f "$tmp_m" "$wprof"
+					merged_once=1
+				fi
+				rm -f "$wdir"/*.profraw
+			}
+			for ((idx = w; idx < total; idx += workers)); do
+				local inp="${files[$idx]}"
+				local -a c_env=(env LLVM_PROFILE_FILE="$wdir/$pat")
+				[ -z "$cov_ld" ] || c_env+=(LD_LIBRARY_PATH="$cov_ld")
+				local -a c_cmd=("$cov_bin")
+				if [ "$target" = "bind9" ]; then
+					c_env+=(NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$wlport" NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80)
+					c_cmd+=(-n 1 -g -c "$wconf" -A "resolver-afl-symcc:127.0.0.1:$wfport")
+				fi
+				timeout -k 2 5 "${c_env[@]}" "${c_cmd[@]}" <"$inp" >/dev/null 2>&1 || true
+				# Auto-detect continuous-profile fallback on first input if only 0-byte profraw created
+				if [ "$use_cont" -eq 0 ] && [ "$batch_cnt" -eq 0 ] && [ "$merged_once" -eq 0 ]; then
+					local has_nonempty=0 rf
+					for rf in "$wdir"/*.profraw; do
+						[ -s "$rf" ] && { has_nonempty=1; break; }
+					done
+					if [ "$has_nonempty" -eq 0 ]; then
+						rm -f "$wdir"/*.profraw
+						use_cont=1
+						pat="p_%p_%m_%c.profraw"
+						c_env=(env LLVM_PROFILE_FILE="$wdir/$pat")
+						[ -z "$cov_ld" ] || c_env+=(LD_LIBRARY_PATH="$cov_ld")
+						if [ "$target" = "bind9" ]; then
+							c_env+=(NAMED_RESOLVER_AFL_SYMCC_TARGET="127.0.0.1:$wlport" NAMED_RESOLVER_AFL_SYMCC_REPLY_TIMEOUT_MS=80)
+						fi
+						timeout -k 2 5 "${c_env[@]}" "${c_cmd[@]}" <"$inp" >/dev/null 2>&1 || true
+					fi
+				fi
+				batch_cnt=$((batch_cnt + 1))
+				if [ "$batch_cnt" -ge 64 ]; then
+					flush_chunk
+					batch_cnt=0
+				fi
+			done
+			flush_chunk
+		) &
+		pids+=("$!")
+	done
+	local pid
+	for pid in "${pids[@]}"; do
+		wait "$pid" || true
+	done
+	local -a valid_wprofs=()
+	local wp
+	for wp in "${worker_profs[@]}"; do
+		[ -s "$wp" ] && valid_wprofs+=("$wp")
+	done
+	if [ "${#valid_wprofs[@]}" -eq 0 ]; then
+		log "[$suite][$target] WARN: greybox union llvm-cov baseline produced no profdata"
+		return 1
+	fi
+	"$LLVM_PROFDATA_BIN" merge -sparse -o "$out_profdata.tmp" "${valid_wprofs[@]}" >/dev/null 2>&1 || return 1
+	mv -f "$out_profdata.tmp" "$out_profdata"
+	rm -rf "$prof_work" "$cmin_dir"
+	log "[$suite][$target] built greybox union profdata: $out_profdata"
+	return 0
 }
 
 render_bind9_conf() {
@@ -168,7 +378,7 @@ fi
 TARGET_ENTRIES_NDJSON="$WORK_DIR/target_entries.ndjson"
 : >"$TARGET_ENTRIES_NDJSON"
 TSV_OUT="$OUT_DIR/rq4_dossier.tsv"
-printf 'suite\ttarget\tarm\tclassification\texclusive_edge_count\tattributed_edge_count\tcase_input\tinput_sha256\torigin_provenance\tsemantic_bucket\tverified_exclusive\tverified_edge_count\tcovered_functions\n' >"$TSV_OUT"
+printf 'suite\ttarget\tarm\tclassification\texclusive_edge_count\tattributed_edge_count\tcase_input\tinput_sha256\torigin_provenance\tsemantic_bucket\tverified_exclusive\tverified_edge_count\tcovered_functions\tdifferential_functions\tdifferential_lines\tdifferential_branches\n' >"$TSV_OUT"
 
 for sspec in "${SUITE_DIRS[@]}"; do
 	suite="${sspec%%:*}"
@@ -182,11 +392,26 @@ for sspec in "${SUITE_DIRS[@]}"; do
 		[ -n "$afl_bin" ] && [ -x "$afl_bin" ] || { log "skipping $target: AFL binary missing"; continue; }
 		afl_ld="$(resolve_target_afl_ld "$target")"
 		cov_bin="$(resolve_target_cov_bin "$target")"
+		cov_ld="$(resolve_target_cov_ld "$target")"
+		mapfile -t cov_objects < <(resolve_target_cov_objects "$target")
 
-		# Cache 3-replay greybox union counts once per target when --verify-cases is enabled
+		# Check if any selective arm for this target has positive exclusive edges
+		target_has_positive_excl=0
+		for arm_spec in "selective_symcc_afl:selective" "selective_symcc_afl_mutator:selective_mutator"; do
+			tag="${arm_spec#*:}"
+			ef="$sdir/exclusive/${target}_${tag}_exclusive_vs_greybox.edges"
+			if [ -f "$ef" ] && [ "$(awk 'NF>0 {c++} END {print c+0}' "$ef")" -gt 0 ]; then
+				target_has_positive_excl=1
+				break
+			fi
+		done
+
+		# Stage greybox corpus union once per target when needed (--verify-cases or differential llvm-cov)
 		greybox_counts="$WORK_DIR/${suite}_${target}_greybox_counts.tsv"
 		greybox_ready=0
-		if [ "$VERIFY_CASES" -eq 1 ]; then
+		greybox_profdata="$OUT_DIR/greybox_cov_cache/${suite}_${target}_greybox_union.profdata"
+		greybox_profdata_ready=0
+		if [ "$target_has_positive_excl" -eq 1 ] && { [ "$VERIFY_CASES" -eq 1 ] || [ -n "$cov_bin" ]; }; then
 			gb_dir="$WORK_DIR/${suite}_${target}_greybox_union"
 			mkdir -p "$gb_dir"
 			gb_idx=0
@@ -204,12 +429,18 @@ for sspec in "${SUITE_DIRS[@]}"; do
 					done
 				done
 			done
-			if [ "$gb_idx" -gt 0 ]; then
-				run_showmap_3x_counts "$target" "$afl_bin" "$afl_ld" "dir" "$gb_dir" "$greybox_counts"
+			if [ "$VERIFY_CASES" -eq 1 ]; then
+				if [ "$gb_idx" -gt 0 ]; then
+					run_showmap_3x_counts "$target" "$afl_bin" "$afl_ld" "dir" "$gb_dir" "$greybox_counts"
+				else
+					: >"$greybox_counts"
+				fi
 				greybox_ready=1
-			else
-				: >"$greybox_counts"
-				greybox_ready=1
+			fi
+			if [ -n "$cov_bin" ] && [ "$gb_idx" -gt 0 ]; then
+				if build_greybox_union_profdata "$suite" "$target" "$afl_bin" "$afl_ld" "$cov_bin" "$cov_ld" "$gb_dir" "$gb_idx" "$greybox_profdata"; then
+					greybox_profdata_ready=1
+				fi
 			fi
 		fi
 
@@ -243,9 +474,13 @@ for sspec in "${SUITE_DIRS[@]}"; do
 						attributed_edge_count: 0,
 						verified_exclusive_edge_count: 0,
 						cov_status: "not_applicable",
+						greybox_baseline_status: "not_applicable",
+						merged_differential_functions: [],
+						merged_differential_lines: [],
+						merged_differential_branches: [],
 						cases: []
 					}' >>"$TARGET_ENTRIES_NDJSON"
-				printf '%s\t%s\t%s\tzero_exclusive_boundary\t0\t0\t_\t_\t_\t_\tfalse\t0\t_\n' \
+				printf '%s\t%s\t%s\tzero_exclusive_boundary\t0\t0\t_\t_\t_\t_\tfalse\t0\t_\t_\t_\t_\n' \
 					"$suite" "$target" "$arm" >>"$TSV_OUT"
 				continue
 			fi
@@ -282,6 +517,16 @@ for sspec in "${SUITE_DIRS[@]}"; do
 			)
 			[ -z "$afl_ld" ] || attr_args+=(--ld-library-path "$afl_ld")
 			[ -z "$cov_bin" ] || attr_args+=(--cov-bin "$cov_bin")
+			[ -z "$cov_ld" ] || attr_args+=(--cov-ld-library-path "$cov_ld")
+			for cobj in "${cov_objects[@]}"; do
+				[ -n "$cobj" ] && attr_args+=(--cov-object "$cobj")
+			done
+			if [ "$greybox_profdata_ready" -eq 1 ] && [ -s "$greybox_profdata" ]; then
+				attr_args+=(--greybox-profdata "$greybox_profdata")
+			fi
+			if target_needs_continuous_cov "$target"; then
+				attr_args+=(--cov-continuous-profile)
+			fi
 			if [ "$target" = "bind9" ]; then
 				local_fport="$PORT_BASE"
 				local_lport=$((PORT_BASE + 1))
@@ -301,6 +546,10 @@ for sspec in "${SUITE_DIRS[@]}"; do
 
 			attr_cnt="$(jq -r '.attributed_edge_count // 0' "$raw_dossier")"
 			cov_status="$(jq -r '.cov_status // "not_requested"' "$raw_dossier")"
+			gb_base_status="$(jq -r '.greybox_baseline_status // "not_provided"' "$raw_dossier")"
+			merged_diff_funcs="$(jq -c '.merged_differential_functions // []' "$raw_dossier")"
+			merged_diff_lines="$(jq -c '.merged_differential_lines // []' "$raw_dossier")"
+			merged_diff_branches="$(jq -c '.merged_differential_branches // []' "$raw_dossier")"
 
 			cases_ndjson="$WORK_DIR/${suite}_${target}_${arm}_cases.ndjson"
 			: >"$cases_ndjson"
@@ -316,6 +565,9 @@ for sspec in "${SUITE_DIRS[@]}"; do
 				c_bytes="$(jq -r '.input_bytes' <<<"$case_json")"
 				c_bucket="$(jq -r '.semantic_bucket // "unknown"' <<<"$case_json")"
 				c_funcs_csv="$(jq -r '(.covered_functions // []) | if length == 0 then "_" else join(",") end' <<<"$case_json")"
+				c_diff_funcs_csv="$(jq -r '(.differential_functions // []) | if length == 0 then "_" else join(",") end' <<<"$case_json")"
+				c_diff_lines_csv="$(jq -r '(.differential_lines // []) | if length == 0 then "_" else join(",") end' <<<"$case_json")"
+				c_diff_branches_csv="$(jq -r '(.differential_branches // []) | if length == 0 then "_" else join(",") end' <<<"$case_json")"
 				c_sha="$(sha256sum "$c_path" | awk '{print $1}')"
 				c_origin="$(classify_origin_provenance "$arm" "$c_name")"
 
@@ -376,15 +628,19 @@ for sspec in "${SUITE_DIRS[@]}"; do
 						semantic_bucket: $semantic_bucket,
 						claimed_exclusive_edges: ($raw.newly_covered_edges // []),
 						covered_functions: ($raw.covered_functions // []),
+						differential_functions: ($raw.differential_functions // []),
+						differential_lines: ($raw.differential_lines // []),
+						differential_branches: ($raw.differential_branches // []),
 						verified_exclusive: $verified_exclusive,
 						verification_status: $verification_status,
 						verified_exclusive_edges: $verified_exclusive_edges,
 						rejected_edges: $rejected_edges
 					}' >>"$cases_ndjson"
 
-				printf '%s\t%s\t%s\tpositive_exclusive\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+				printf '%s\t%s\t%s\tpositive_exclusive\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 					"$suite" "$target" "$arm" "$excl_cnt" "$attr_cnt" "$c_name" "$c_sha" \
-					"$c_origin" "$c_bucket" "$ver_bool" "$ver_edge_cnt" "$c_funcs_csv" >>"$TSV_OUT"
+					"$c_origin" "$c_bucket" "$ver_bool" "$ver_edge_cnt" "$c_funcs_csv" \
+					"$c_diff_funcs_csv" "$c_diff_lines_csv" "$c_diff_branches_csv" >>"$TSV_OUT"
 			done < <(jq -c '.minimal_set_cover[]' "$raw_dossier")
 
 			jq -n \
@@ -394,6 +650,10 @@ for sspec in "${SUITE_DIRS[@]}"; do
 				--arg edges_file "$edges_file" \
 				--arg raw_dossier "$raw_dossier" \
 				--arg cov_status "$cov_status" \
+				--arg greybox_baseline_status "$gb_base_status" \
+				--argjson merged_differential_functions "$merged_diff_funcs" \
+				--argjson merged_differential_lines "$merged_diff_lines" \
+				--argjson merged_differential_branches "$merged_diff_branches" \
 				--argjson exclusive_edge_count "$excl_cnt" \
 				--argjson attributed_edge_count "$attr_cnt" \
 				--argjson verified_exclusive_edge_count "$total_verified_edges" \
@@ -409,6 +669,10 @@ for sspec in "${SUITE_DIRS[@]}"; do
 					attributed_edge_count: $attributed_edge_count,
 					verified_exclusive_edge_count: $verified_exclusive_edge_count,
 					cov_status: $cov_status,
+					greybox_baseline_status: $greybox_baseline_status,
+					merged_differential_functions: $merged_differential_functions,
+					merged_differential_lines: $merged_differential_lines,
+					merged_differential_branches: $merged_differential_branches,
 					cases: $cases
 				}' >>"$TARGET_ENTRIES_NDJSON"
 		done
@@ -437,11 +701,11 @@ MD_OUT="$OUT_DIR/rq4_dossier.md"
 	printf -- '- Generated UTC: `%s`\n' "$(jq -r '.generated_utc' "$JSON_OUT")"
 	printf -- '- 3-Replay Verification (`--verify-cases`): `%s`\n\n' "$([ "$VERIFY_CASES" -eq 1 ] && echo enabled || echo disabled)"
 	printf '## Summary by Target & Arm\n\n'
-	printf '| Suite | Target | Arm | Classification | Exclusive Edges | Attributed | Verified (3/3 & 0/3) | llvm-cov |\n'
-	printf '| --- | --- | --- | --- | ---: | ---: | ---: | --- |\n'
-	jq -r '.entries[] | "| \(.suite) | \(.target) | `\(.arm)` | \(.classification) | \(.exclusive_edge_count) | \(.attributed_edge_count) | \(.verified_exclusive_edge_count) | \(.cov_status) |"' "$JSON_OUT"
+	printf '| Suite | Target | Arm | Classification | Exclusive Edges | Attributed | Verified (3/3 & 0/3) | llvm-cov | Diff Baseline | Diff Funcs / Lines / Branches |\n'
+	printf '| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |\n'
+	jq -r '.entries[] | "| \(.suite) | \(.target) | `\(.arm)` | \(.classification) | \(.exclusive_edge_count) | \(.attributed_edge_count) | \(.verified_exclusive_edge_count) | \(.cov_status) | \(.greybox_baseline_status // "n/a") | \((.merged_differential_functions // []) | length) / \((.merged_differential_lines // []) | length) / \((.merged_differential_branches // []) | length) |"' "$JSON_OUT"
 	printf '\n## Minimal Triggering Case Studies\n\n'
-	jq -r '.entries[] | select(.cases | length > 0) | "### \(.target) (`\(.arm)`)\n" + (.cases | map("- **`\(.input)`** (sha256: `\(.input_sha256[0:16])...`, \(.input_bytes)B, origin: `\(.origin_provenance)`, bucket: `\(.semantic_bucket)`, verified: `\(.verified_exclusive)`, edges: \(.claimed_exclusive_edges | length), funcs: `\(.covered_functions | join(", "))`)") | join("\n")) + "\n"' "$JSON_OUT"
+	jq -r '.entries[] | select(.cases | length > 0) | "### \(.target) (`\(.arm)`)\n" + (.cases | map("- **`\(.input)`** (sha256: `\(.input_sha256[0:16])...`, \(.input_bytes)B, origin: `\(.origin_provenance)`, bucket: `\(.semantic_bucket)`, verified: `\(.verified_exclusive)`, edges: \(.verified_exclusive_edges | length)/\(.claimed_exclusive_edges | length), diff_funcs(\(.differential_functions | length)): `\(.differential_functions[0:12] | join(", "))`, diff_lines(\(.differential_lines | length)): `\(.differential_lines[0:15] | join(", "))`, diff_branches(\(.differential_branches | length)): `\(.differential_branches[0:12] | join(", "))`)") | join("\n")) + "\n"' "$JSON_OUT"
 } >"$MD_OUT"
 
 log "Wrote RQ4 dossier:"

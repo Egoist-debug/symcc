@@ -32,6 +32,8 @@ PRODUCER_PROFILE=""
 TIMESERIES_MODE="offline"
 OPPORTUNISTIC_WORKER2="${OPPORTUNISTIC_WORKER2:-0}"
 OPPORTUNISTIC_IDLE_RESUME_MS="${OPPORTUNISTIC_IDLE_RESUME_MS:-2000}"
+OPPORTUNISTIC_MIN_ACTIVE_MS="${OPPORTUNISTIC_MIN_ACTIVE_MS:-0}"
+MAX_SYMCC_INPUT_BYTES="${MAX_SYMCC_INPUT_BYTES:-0}"
 MANIFEST_ONLY=0
 CPU_SET=""
 
@@ -52,6 +54,9 @@ Usage: scripts/run_equal_wall_benchmark.sh --target <name> --arm <arm> --wall-se
   --producer-profile <P>          legacy | optimized (default: optimized)
   --timeseries-mode <M>           offline | online (default: offline; zero in-run showmap interference)
   --opportunistic-worker2         Opt-in: share Worker 2 with a SIGSTOP/SIGCONT companion AFL secondary during SymCC idle
+  --opportunistic-min-active-ms <MS>
+                                  Optional minimum companion AFL active burst window in ms before pausing (default: 0)
+  --max-symcc-input-bytes <N>     Optional hard input-size cap in bytes for SymCC helper (default: 0 = unlimited)
   --cpu-set <CPU,CPU>             Two CPU IDs inherited by workers and coverage scoring
   --manifest-only                 Write the expected run manifest and exit
 EOF
@@ -73,6 +78,8 @@ while [ "$#" -gt 0 ]; do
 		--producer-profile) PRODUCER_PROFILE="$2"; shift 2 ;;
 		--timeseries-mode) TIMESERIES_MODE="$2"; shift 2 ;;
 		--opportunistic-worker2) OPPORTUNISTIC_WORKER2=1; shift ;;
+		--opportunistic-min-active-ms) OPPORTUNISTIC_MIN_ACTIVE_MS="$2"; shift 2 ;;
+		--max-symcc-input-bytes) MAX_SYMCC_INPUT_BYTES="$2"; shift 2 ;;
 		--cpu-set) CPU_SET="$2"; shift 2 ;;
 		--manifest-only) MANIFEST_ONLY=1; shift ;;
 		-h|--help) usage; exit 0 ;;
@@ -294,6 +301,8 @@ jq -n \
 	--arg campaign_controller_sha256 "$(sha256sum "$ROOT_DIR/scripts/run_server_24h_campaigns.sh" | awk '{print $1}')" \
 	--arg timeseries_mode "$TIMESERIES_MODE" \
 	--argjson opportunistic_worker2 "$OPPORTUNISTIC_WORKER2" \
+	--argjson opportunistic_min_active_ms "$OPPORTUNISTIC_MIN_ACTIVE_MS" \
+	--argjson max_symcc_input_bytes "$MAX_SYMCC_INPUT_BYTES" \
 	--arg target_source_commit "$(lock_get '.commit_sha')" \
 	--arg selective_mode "$SEL_MODE" \
 	--arg selective_ranges "$SEL_RANGES" \
@@ -311,6 +320,8 @@ jq -n \
 		sample_interval_sec: $sample_interval_sec,
 		timeseries_mode: $timeseries_mode,
 		opportunistic_worker2: ($opportunistic_worker2 == 1),
+		opportunistic_min_active_ms: $opportunistic_min_active_ms,
+		max_symcc_input_bytes: $max_symcc_input_bytes,
 		random_seed: $random_seed,
 		cpu_set: $cpu_set,
 		solver_timeout_ms: $solver_timeout_ms,
@@ -854,6 +865,9 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 	if [ "$PRODUCER_PROFILE" = "optimized" ]; then
 		helper_t_args+=(--fast-afl-bitmap --batch-filter-outputs --edge-only-filter --expand-symcc-queue)
 	fi
+	if [ "${MAX_SYMCC_INPUT_BYTES:-0}" -gt 0 ]; then
+		helper_t_args+=(--max-symcc-input-bytes "$MAX_SYMCC_INPUT_BYTES")
+	fi
 	if [ "$OPPORTUNISTIC_WORKER2" -eq 1 ]; then
 		(
 			[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
@@ -868,6 +882,9 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 		) &
 		COMPANION_PID=$!
 		helper_t_args+=(--opportunistic-secondary-pid "$COMPANION_PID" --idle-resume-ms "$OPPORTUNISTIC_IDLE_RESUME_MS")
+		if [ "${OPPORTUNISTIC_MIN_ACTIVE_MS:-0}" -gt 0 ]; then
+			helper_t_args+=(--opportunistic-min-active-ms "$OPPORTUNISTIC_MIN_ACTIVE_MS")
+		fi
 	fi
 	(
 		[ -z "$WORKER2_CG" ] || experiment_cpu_cgroup_attach "$WORKER2_CG" "$BASHPID" || true
@@ -1012,6 +1029,8 @@ SOLVER_QUERY_STATUS="not_applicable"
 SOLVER_OUTCOME_STATUS="not_applicable"
 INTERRUPTED_EXECUTIONS=0
 INTERRUPTED_WALL_SEC=0
+ZERO_SOLVER_QUERY_EXECUTIONS=0
+SOLVER_TIME_MISSING_EXECUTIONS=0
 HELPER_METRICS_FILE="$SYMCC_SYNC_DIR/metrics.json"
 HELPER_METRICS_PAYLOAD="null"
 if [ "$IS_HYBRID" -eq 1 ]; then
@@ -1025,6 +1044,8 @@ if [ "$IS_HYBRID" -eq 1 ]; then
 		HELPER_METRICS_PAYLOAD="$(jq -c . "$HELPER_METRICS_FILE")"
 		INTERRUPTED_EXECUTIONS="$(jq -r '.interrupted_executions // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
 		INTERRUPTED_WALL_SEC="$(jq -r '(.interrupted_time_ms // 0) / 1000' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
+		ZERO_SOLVER_QUERY_EXECUTIONS="$(jq -r '.zero_solver_query_executions // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
+		SOLVER_TIME_MISSING_EXECUTIONS="$(jq -r '.solver_time_missing_executions // 0' "$HELPER_METRICS_FILE" 2>/dev/null || echo 0)"
 		if [ "$(jq -r '.solver_query_count | type' "$HELPER_METRICS_FILE" 2>/dev/null || true)" = "number" ]; then
 			SOLVER_QUERY_COUNT="$(jq -r '.solver_query_count' "$HELPER_METRICS_FILE")"
 			SOLVER_QUERY_STATUS="complete"
@@ -1068,6 +1089,8 @@ jq -n \
 	--argjson solver_query_count "$SOLVER_QUERY_COUNT" \
 	--argjson interrupted_executions "$INTERRUPTED_EXECUTIONS" \
 	--argjson interrupted_wall_sec "$INTERRUPTED_WALL_SEC" \
+	--argjson zero_solver_query_executions "$ZERO_SOLVER_QUERY_EXECUTIONS" \
+	--argjson solver_time_missing_executions "$SOLVER_TIME_MISSING_EXECUTIONS" \
 	--arg solver_metrics_status "$SOLVER_METRICS_STATUS" \
 	--arg solver_query_status "$SOLVER_QUERY_STATUS" \
 	--arg solver_outcome_status "$SOLVER_OUTCOME_STATUS" \
@@ -1110,7 +1133,9 @@ jq -n \
 			solver_time_sec: $solver_time_sec,
 			solver_query_count: $solver_query_count,
 			interrupted_executions: $interrupted_executions,
-			interrupted_wall_sec: $interrupted_wall_sec
+			interrupted_wall_sec: $interrupted_wall_sec,
+			zero_solver_query_executions: $zero_solver_query_executions,
+			solver_time_missing_executions: $solver_time_missing_executions
 		},
 		metric_status: {
 			solver_time: $solver_metrics_status,

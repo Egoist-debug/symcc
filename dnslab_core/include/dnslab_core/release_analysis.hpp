@@ -54,6 +54,10 @@ struct Rq4AttributeOptions {
   std::filesystem::path CorpusDir;
   std::filesystem::path AflBin;
   std::optional<std::filesystem::path> CovBin;
+  std::optional<std::string> CovLdLibraryPath;
+  std::vector<std::filesystem::path> CovObjects;
+  std::optional<std::filesystem::path> GreyboxProfdata;
+  bool CovContinuousProfile = false;
   std::filesystem::path OutputDir;
   std::string AflShowmapBin = "afl-showmap";
   std::string LlvmProfdataBin = "llvm-profdata";

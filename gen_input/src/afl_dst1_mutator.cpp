@@ -146,8 +146,12 @@ struct AFLDST1MutatorState {
   explicit AFLDST1MutatorState(unsigned int Seed) : Rng(Seed) {}
 };
 
-constexpr std::array<uint16_t, 9> QUERY_TYPE_CHOICES = {
-    1, 2, 5, 6, 12, 15, 16, 28, 33,
+constexpr std::array<uint16_t, 14> QUERY_TYPE_CHOICES = {
+    1, 2, 5, 6, 12, 15, 16, 28, 33, 43, 46, 48, 52, 255,
+};
+
+constexpr std::array<uint16_t, 4> QUERY_CLASS_CHOICES = {
+    1, 3, 4, 255,
 };
 
 constexpr std::array<const char *, 6> QNAME_LABEL_CHOICES = {
@@ -211,6 +215,18 @@ uint16_t pickDifferentQueryType(uint16_t CurrentType, std::mt19937 &Rng) {
   }
 
   return CurrentType == 1 ? 28 : 1;
+}
+
+uint16_t pickDifferentQueryClass(uint16_t CurrentClass, std::mt19937 &Rng) {
+  std::uniform_int_distribution<size_t> Dist(0, QUERY_CLASS_CHOICES.size() - 1);
+  for (size_t Attempt = 0; Attempt < QUERY_CLASS_CHOICES.size(); ++Attempt) {
+    const uint16_t Candidate = QUERY_CLASS_CHOICES[Dist(Rng)];
+    if (Candidate != CurrentClass) {
+      return Candidate;
+    }
+  }
+
+  return CurrentClass == 1 ? 3 : 1;
 }
 
 uint8_t pickDifferentRcode(uint8_t CurrentRcode, std::mt19937 &Rng) {
@@ -806,7 +822,7 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
     return std::nullopt;
   }
 
-  std::uniform_int_distribution<int> OperationDist(0, 6);
+  std::uniform_int_distribution<int> OperationDist(0, 7);
   DST1Mutator::MutationRequest Request;
 
   switch (OperationDist(Rng)) {
@@ -1049,6 +1065,53 @@ buildMutationRequest(const DST1Mutator::Transcript &Transcript, std::mt19937 &Rn
     Request.Response = Mutation;
     return Request;
   }
+  case 6: { // post_check_query QTYPE / QCLASS / header-flag diversity operator
+    auto PostQuestion = parseSingleQuestion(Transcript.PostCheckQuery);
+    if (!PostQuestion) {
+      return std::nullopt;
+    }
+    const bool AllowDivergentPost = (getPostProcessMode() != PostProcessMode::Strict);
+    DST1Mutator::TranscriptMutation TranscriptMutation;
+    const uint16_t PostFlags = readBe16(Transcript.PostCheckQuery, 2);
+    const int SubOp = std::uniform_int_distribution<int>(0, AllowDivergentPost ? 3 : 2)(Rng);
+    if (SubOp == 0) {
+      // Independent post_check_query flags (RD/TC/CD/AD) — valid even in strict mode.
+      switch (std::uniform_int_distribution<int>(0, 3)(Rng)) {
+      case 0: TranscriptMutation.PostCheckRD = (PostFlags & DNS_FLAG_RD) == 0; break;
+      case 1: TranscriptMutation.PostCheckTC = (PostFlags & DNS_FLAG_TC) == 0; break;
+      case 2: TranscriptMutation.PostCheckCD = (PostFlags & DNS_FLAG_CD) == 0; break;
+      default: TranscriptMutation.PostCheckAD = (PostFlags & DNS_FLAG_AD) == 0; break;
+      }
+    } else if (SubOp == 1) {
+      // Coupled QCLASS diversity (IN/CH/HS/ANY) — valid in strict and campaign modes.
+      const uint16_t NewClass = pickDifferentQueryClass(Question->DnsClass, Rng);
+      DST1Mutator::QueryMutation QueryMutation;
+      QueryMutation.QCLASS = NewClass;
+      TranscriptMutation.PostCheckClass = NewClass;
+      Request.Query = QueryMutation;
+    } else if (SubOp == 2 && !AllowDivergentPost) {
+      // Strict-safe coupled DNSSEC/ANY QTYPE + post_check_query flag shift.
+      const uint16_t NewType = pickDifferentQueryType(Question->Type, Rng);
+      DST1Mutator::QueryMutation QueryMutation;
+      QueryMutation.QTYPE = NewType;
+      TranscriptMutation.PostCheckType = NewType;
+      TranscriptMutation.PostCheckAD = (PostFlags & DNS_FLAG_AD) == 0;
+      Request.Query = QueryMutation;
+    } else {
+      // Non-strict campaign mode: decoupled post_check_query QTYPE/QCLASS/flags probe.
+      TranscriptMutation.AllowPostCheckIdentityDivergence = true;
+      if (std::uniform_int_distribution<int>(0, 1)(Rng) == 0) {
+        TranscriptMutation.PostCheckType = pickDifferentQueryType(PostQuestion->Type, Rng);
+      } else {
+        TranscriptMutation.PostCheckClass = pickDifferentQueryClass(PostQuestion->DnsClass, Rng);
+      }
+      if (std::uniform_int_distribution<int>(0, 1)(Rng) == 0) {
+        TranscriptMutation.PostCheckCD = (PostFlags & DNS_FLAG_CD) == 0;
+      }
+    }
+    Request.Transcript = TranscriptMutation;
+    return Request;
+  }
   default: { // Multi-response growth or shrink
     constexpr size_t MAX_GROW_RESPONSES = 6;
     const bool CanGrow =
@@ -1124,16 +1187,27 @@ std::optional<std::vector<uint8_t>> mutateTranscript(
       continue;
     }
 
-    if (DonorInput != nullptr && DonorTranscript.has_value()) {
+    if (DonorInput != nullptr && DonorTranscript.has_value() &&
+        !(Request->Transcript.has_value() &&
+          Request->Transcript->AllowPostCheckIdentityDivergence)) {
       maybeAttachDonorFamily(*Request, *Transcript, *DonorTranscript, Rng);
     }
 
-    auto Mutated = (DonorInput != nullptr && DonorTranscript.has_value())
+    const bool AllowDivergent =
+        Request->Transcript.has_value() &&
+        Request->Transcript->AllowPostCheckIdentityDivergence;
+    auto Mutated = (DonorInput != nullptr && DonorTranscript.has_value() && !AllowDivergent)
                        ? DST1Mutator::mutate(Input, *Request, *DonorInput)
                        : DST1Mutator::mutate(Input, *Request);
     if (!Mutated || Mutated->empty() || Mutated->size() > MaxSize ||
-        !DST1Mutator::validatePoisonEligible(*Mutated).ok() ||
         *Mutated == Input) {
+      continue;
+    }
+    if (AllowDivergent) {
+      if (!DST1Mutator::validateWire(*Mutated).ok()) {
+        continue;
+      }
+    } else if (!DST1Mutator::validatePoisonEligible(*Mutated).ok()) {
       continue;
     }
 
@@ -1198,6 +1272,12 @@ extern "C" __attribute__((visibility("default"))) size_t afl_custom_fuzz(
   auto Mutated = geninput::mutateTranscript(
       Input, DonorParseable ? &DonorInput.value() : nullptr, MaxSize, State->Rng);
   if (Mutated) {
+    if (geninput::getPostProcessMode() != geninput::PostProcessMode::Strict &&
+        !geninput::DST1Mutator::validatePoisonEligible(*Mutated).ok() &&
+        geninput::DST1Mutator::validateWire(*Mutated).ok() &&
+        Mutated->size() <= MaxSize) {
+      return geninput::storeRawOutput(*State, *Mutated, OutBuf);
+    }
     return geninput::storeOutput(*State, *Mutated, MaxSize, OutBuf);
   }
 

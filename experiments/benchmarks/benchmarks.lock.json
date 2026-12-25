@@ -340,11 +340,11 @@
       "selective_config": {
         "strategy": "multi_interval_ranges",
         "symcc_selective_mode": "all",
-        "symcc_symbolic_ranges": "20:24,40:",
+        "symcc_symbolic_ranges": "4:8,16:24,32:",
         "full_control_mode": "all",
-        "unselected_prefix_bytes": 20,
+        "unselected_prefix_bytes": 4,
         "symcc_solver_timeout_ms": 500,
-        "notes": "20-byte pcap global magic/version/snaplen [0, 20) and 16-byte first packet record header [24, 40) stay concrete; linktype [20, 24) and L2/L3/L4 frame payload & BPF filter evaluation [40, EOF) are symbolized."
+        "notes": "Recalibrated via granularity sweep (superseding over-constrained 20:24,40: archived as sensitivity evidence): 4-byte PCAP magic [0, 4), inert thiszone/sigfigs [8, 16), and first-packet timestamps [24, 32) stay concrete; control-bearing version [4, 8), snaplen+linktype [16, 24), and incl_len/orig_len+frame payload [32, EOF) are symbolized."
       },
       "seed_dir": "experiments/benchmarks/seeds/libpcap",
       "seed_corpus_sha256": "d408b09faa23cd9c20fea2cacc05b58b7dfdf91090f07002d32ad35648ba6758",

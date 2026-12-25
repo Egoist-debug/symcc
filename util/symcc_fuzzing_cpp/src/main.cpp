@@ -476,6 +476,8 @@ struct CLI {
   std::size_t expand_yield_window = 16;
   pid_t opportunistic_secondary_pid = -1;
   std::uint64_t idle_resume_ms = 2000;
+  std::uint64_t opportunistic_min_active_ms = 0;
+  std::uint64_t max_symcc_input_bytes = 0;
   bool foreign_sync_only = false;
   std::optional<std::filesystem::path> symcc_dir_override;
 };
@@ -521,6 +523,10 @@ static void usage() {
       << "               Companion AFL secondary PID/PGID to resume (SIGCONT) during SymCC idle and pause (SIGSTOP) before SymCC runs\n"
       << "  --idle-resume-ms <MS>\n"
       << "               Continuous idle threshold in ms before resuming companion AFL secondary (default: 2000)\n"
+      << "  --opportunistic-min-active-ms <MS>\n"
+      << "               Minimum companion AFL active burst duration in ms before pausing for new SymCC work (default: 0)\n"
+      << "  --max-symcc-input-bytes <N>\n"
+      << "               Optional hard input-size cap in bytes; larger queue seeds are skipped cleanly without launching SymCC (default: 0 = unlimited)\n"
       << "  --foreign-sync-only\n"
       << "               Write validated candidates only to the SymCC queue (for AFL++ -F sync); do not write to AFL master/queue\n"
       << "  --symcc-dir <dir>\n"
@@ -591,6 +597,12 @@ static CLI parse_args(int argc, char** argv) {
       o.opportunistic_secondary_pid = static_cast<pid_t>(std::stol(argv[++i]));
     } else if (a == "--idle-resume-ms" && i + 1 < argc) {
       o.idle_resume_ms = static_cast<std::uint64_t>(std::max<long long>(0, std::stoll(argv[++i])));
+    } else if (a == "--opportunistic-min-active-ms" && i + 1 < argc) {
+      o.opportunistic_min_active_ms =
+          static_cast<std::uint64_t>(std::max<long long>(0, std::stoll(argv[++i])));
+    } else if (a == "--max-symcc-input-bytes" && i + 1 < argc) {
+      o.max_symcc_input_bytes =
+          static_cast<std::uint64_t>(std::max<long long>(0, std::stoll(argv[++i])));
     } else if (a == "--foreign-sync-only") {
       o.foreign_sync_only = true;
     } else if (a == "--symcc-dir" && i + 1 < argc) {
@@ -623,6 +635,7 @@ struct Stats {
   std::uint64_t ok_time_ms = 0;
   std::optional<std::uint64_t> solver_time_us;
   std::uint64_t solver_time_observations = 0;
+  std::uint64_t zero_solver_query_executions = 0;
   std::uint64_t solver_time_missing = 0;
   std::uint64_t solver_query_count = 0;
   std::uint64_t fail_count = 0;
@@ -639,6 +652,7 @@ struct Stats {
   std::uint64_t poison_ineligible_outputs = 0;
   std::uint64_t dst1_wire_ineligible_inputs = 0;
   std::uint64_t dst1_section_ineligible_inputs = 0;
+  std::uint64_t oversized_skipped_inputs = 0;
   std::uint64_t zero_gen_escalation_attempts = 0;
   std::uint64_t zero_gen_escalation_staged = 0;
   std::uint64_t symcc_queue_expansions = 0;
@@ -656,6 +670,8 @@ struct Stats {
       solver_time_us = solver_time_us ? (*solver_time_us + *r.solver_time_us)
                                       : r.solver_time_us;
       solver_time_observations += 1;
+    } else if (!r.killed && !r.interrupted && r.solver_query_count == 0) {
+      zero_solver_query_executions += 1;
     } else {
       solver_time_missing += 1;
     }
@@ -698,6 +714,8 @@ struct Stats {
     out << "poison_ineligible_outputs: " << poison_ineligible_outputs << "\n";
     out << "dst1_wire_ineligible_inputs: " << dst1_wire_ineligible_inputs << "\n";
     out << "dst1_section_ineligible_inputs: " << dst1_section_ineligible_inputs << "\n";
+    out << "oversized_skipped_inputs: " << oversized_skipped_inputs << "\n";
+    out << "zero_solver_query_executions: " << zero_solver_query_executions << "\n";
     out << "zero_gen_escalation_attempts: " << zero_gen_escalation_attempts << "\n";
     out << "zero_gen_escalation_staged: " << zero_gen_escalation_staged << "\n";
     out << "symcc_queue_expansions: " << symcc_queue_expansions << "\n";
@@ -730,6 +748,7 @@ struct Stats {
     }
     out << ",\n"
         << "  \"solver_time_observations\": " << solver_time_observations << ",\n"
+        << "  \"zero_solver_query_executions\": " << zero_solver_query_executions << ",\n"
         << "  \"solver_time_missing_executions\": " << solver_time_missing << ",\n"
         << "  \"solver_query_count\": " << solver_query_count << ",\n"
         << "  \"solver_outcome_status\": \"not_emitted_by_qsym_backend\",\n"
@@ -741,6 +760,7 @@ struct Stats {
         << "  \"staged_candidates\": " << staged_candidates << ",\n"
         << "  \"dst1_wire_ineligible_inputs\": " << dst1_wire_ineligible_inputs << ",\n"
         << "  \"dst1_section_ineligible_inputs\": " << dst1_section_ineligible_inputs << ",\n"
+        << "  \"oversized_skipped_inputs\": " << oversized_skipped_inputs << ",\n"
         << "  \"zero_gen_escalation_attempts\": " << zero_gen_escalation_attempts << ",\n"
         << "  \"zero_gen_escalation_staged\": " << zero_gen_escalation_staged << ",\n"
         << "  \"symcc_queue_expansions\": " << symcc_queue_expansions << ",\n"
@@ -803,6 +823,9 @@ class OpportunisticSecondaryController {
 
   bool enabled() const { return target_pid_ > 0; }
   bool is_running() const { return enabled() && running_; }
+  std::uint64_t current_active_elapsed_ms(std::uint64_t now) const {
+    return (enabled() && running_ && now >= active_since_ms_) ? (now - active_since_ms_) : 0;
+  }
   std::uint64_t total_active_ms() const { return total_active_ms_; }
   std::uint64_t resume_count() const { return resume_count_; }
   std::uint64_t pause_count() const { return pause_count_; }
@@ -2203,7 +2226,8 @@ int main(int argc, char** argv) {
       opp_secondary.pause_initial();
       log.info("Opportunistic Worker-2 core sharing enabled for companion PID=" +
                std::to_string(options.opportunistic_secondary_pid) +
-               " (idle_resume_ms=" + std::to_string(options.idle_resume_ms) + ")");
+               " (idle_resume_ms=" + std::to_string(options.idle_resume_ms) +
+               ", min_active_ms=" + std::to_string(options.opportunistic_min_active_ms) + ")");
     }
     std::uint64_t idle_since_ms = 0;
 
@@ -2264,22 +2288,23 @@ int main(int argc, char** argv) {
           std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
       } else {
-        idle_since_ms = 0;
-        if (opp_secondary.is_running()) {
-          if (opp_secondary.pause(now_ms())) {
-            log.info("New SymCC work ready: paused companion AFL worker PID=" +
-                     std::to_string(options.opportunistic_secondary_pid));
-          }
-        }
-        if (picked_high_value) {
-          state.stats.high_value_processed += 1;
-          log.info("Picked high-value request sample from " +
-                   frontier_source_name(frontier.snapshot.source) + " (tier=" +
-                   std::to_string(picked_semantic_tier) + "): " + next->string());
-        }
         const auto canonical_path_key = canonicalize_testcase_path(*next);
         std::map<std::string, std::string> initial_env_overrides;
         bool count_initial_as_escalation = false;
+
+        // Run size & DST1 eligibility pre-checks BEFORE pausing companion AFL so
+        // rejected inputs never trigger wasted SIGSTOP/idle stalls.
+        if (options.max_symcc_input_bytes > 0) {
+          std::error_code sz_ec;
+          const auto sz = std::filesystem::file_size(*next, sz_ec);
+          if (!sz_ec && sz > options.max_symcc_input_bytes) {
+            state.stats.oversized_skipped_inputs += 1;
+            log.info("Skipped oversized SymCC seed (" + std::to_string(sz) + "B > " +
+                     std::to_string(options.max_symcc_input_bytes) + "B): " + next->string());
+            record_processed_testcase(state, *next, picked_semantic_tier, false);
+            continue;
+          }
+        }
         if (options.require_poison_eligible) {
           const auto validation = validate_poison_eligible_file(*next);
           if (!validation.ok()) {
@@ -2322,6 +2347,31 @@ int main(int argc, char** argv) {
               }
             }
           }
+        }
+
+        // Coalesce bursty arrivals by honoring optional minimum companion active window.
+        if (opp_secondary.is_running() && options.opportunistic_min_active_ms > 0) {
+          const auto active_elapsed = opp_secondary.current_active_elapsed_ms(now_ms());
+          if (active_elapsed < options.opportunistic_min_active_ms) {
+            const auto wait_ms = std::min<std::uint64_t>(
+                100, options.opportunistic_min_active_ms - active_elapsed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            continue;
+          }
+        }
+
+        idle_since_ms = 0;
+        if (opp_secondary.is_running()) {
+          if (opp_secondary.pause(now_ms())) {
+            log.info("New SymCC work ready: paused companion AFL worker PID=" +
+                     std::to_string(options.opportunistic_secondary_pid));
+          }
+        }
+        if (picked_high_value) {
+          state.stats.high_value_processed += 1;
+          log.info("Picked high-value request sample from " +
+                   frontier_source_name(frontier.snapshot.source) + " (tier=" +
+                   std::to_string(picked_semantic_tier) + "): " + next->string());
         }
         bool consumed_retry_budget = false;
         if (!from_symcc_expansion) {

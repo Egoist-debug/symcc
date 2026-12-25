@@ -154,3 +154,111 @@ jq -e '
 }
 
 printf 'PASS: opportunistic Worker-2 idle resume, new-seed preemption, and deadlock-free shutdown verified\n'
+
+# Phase 2: Pre-pause filtering (oversized + DST1 wire ineligible cause ZERO SIGSTOP pauses)
+# and zero-query vs killed missing-SMT telemetry separation.
+BIN2="$TMP_ROOT/bin2"
+SEED2="$TMP_ROOT/seeds2"
+mkdir -p "$BIN2" "$SEED2"
+printf 'SEED0' >"$SEED2/seed0"
+cp "$BIN_DIR/target_afl" "$BIN2/target_afl"
+cp "$BIN_DIR/afl-showmap" "$BIN2/afl-showmap"
+
+cat >"$BIN2/target_symcc_telemetry" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+data="$(cat)"
+if [[ "$data" == *KILL_ME* ]]; then
+	exit 124
+fi
+# Clean zero-query exit (no [STAT] SMT line emitted)
+exit 0
+EOF
+cat >"$BIN2/afl-fuzz-phase2" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+output=""; instance=""
+while [ "\$#" -gt 0 ]; do
+	case "\$1" in
+		-o) output="\$2"; shift 2 ;;
+		-M|-S) instance="\$2"; shift 2 ;;
+		--) break ;;
+		*) shift ;;
+	esac
+done
+mkdir -p "\$output/\$instance/queue"
+printf 'ZERO_QUERY_SEED' >"\$output/\$instance/queue/id:000000,orig:seed0"
+printf 'KILL_ME_SEED' >"\$output/\$instance/queue/id:000001,src:000000,+cov"
+cat >"\$output/\$instance/fuzzer_stats" <<STATS
+command_line : $BIN2/afl-fuzz-phase2 -i $SEED2 -o \$output -- $BIN2/target_afl
+execs_done : 30
+corpus_imported : 0
+STATS
+if [ "\$instance" = "master" ]; then
+	# Wait for SymCC to process the 2 seeds and enter idle -> companion resumes,
+	# then drop an oversized seed (> 64 bytes) which MUST NOT pause companion.
+	sleep 2.2
+	head -c 128 /dev/zero | tr '\0' 'A' >"\$output/\$instance/queue/id:000002,src:000000,op:havoc"
+	sleep 2.0
+else
+	trap 'exit 0' TERM INT
+	while true; do sleep 0.1; done
+fi
+EOF
+chmod +x "$BIN2/target_symcc_telemetry" "$BIN2/afl-fuzz-phase2"
+
+LOCK2="$TMP_ROOT/benchmarks2.lock.json"
+jq -n \
+	--arg seed_dir "${SEED2#"$ROOT_DIR"/}" \
+	--arg afl "${BIN2#"$ROOT_DIR"/}/target_afl" \
+	--arg symcc "${BIN2#"$ROOT_DIR"/}/target_symcc_telemetry" \
+	'{
+		targets: {
+			"libpng": {
+				commit_sha: "test-commit",
+				seed_dir: $seed_dir,
+				selective_config: {symcc_symbolic_ranges:"33:"},
+				build_recipes: {
+					afl: {binary_relpath:$afl, ld_library_paths_rel:[]},
+					cmplog: {binary_relpath:$afl, ld_library_paths_rel:[]},
+					symcc: {binary_relpath:$symcc, ld_library_paths_rel:[]}
+				}
+			}
+		}
+	}' >"$LOCK2"
+
+RUN2_DIR="$TMP_ROOT/run2"
+OPPORTUNISTIC_IDLE_RESUME_MS=400 \
+LOCK_FILE="$LOCK2" \
+HELPER_BIN="$HELPER_BIN" \
+AFL_FUZZ_BIN="$BIN2/afl-fuzz-phase2" \
+AFL_SHOWMAP_BIN="$BIN2/afl-showmap" \
+timeout -k 5 30 bash "$ROOT_DIR/scripts/run_equal_wall_benchmark.sh" \
+	--target libpng \
+	--arm selective_symcc_afl \
+	--opportunistic-worker2 \
+	--opportunistic-min-active-ms 300 \
+	--max-symcc-input-bytes 64 \
+	--wall-sec 5 \
+	--repeat-index 1 \
+	--seed 1337 \
+	--cpu-set "$CPU_SET" \
+	--output-dir "$RUN2_DIR"
+
+jq -e '
+	.status == "ok" and
+	.helper_metrics.oversized_skipped_inputs == 1 and
+	.helper_metrics.opportunistic_resume_count >= 1 and
+	.helper_metrics.opportunistic_pause_count == 0 and
+	.helper_metrics.zero_solver_query_executions == 1 and
+	.helper_metrics.solver_time_missing_executions == 1 and
+	.metrics.zero_solver_query_executions == 1 and
+	.metrics.solver_time_missing_executions == 1
+' "$RUN2_DIR/run_result.json" >/dev/null || {
+	printf 'ASSERT FAIL: phase 2 pre-pause filtering / oversized cap / telemetry split failed\n' >&2
+	cat "$RUN2_DIR/run_result.json" >&2
+	cat "$RUN2_DIR/helper.log" >&2
+	exit 1
+}
+
+printf 'PASS: pre-pause oversized filtering (0 pauses), burst min-active window, and zero-query vs missing SMT telemetry verified\n'

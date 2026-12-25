@@ -138,4 +138,100 @@ jq -e '
 }
 
 grep -q 'zero_exclusive_boundary' "$DOSSIER_MD"
-printf 'PASS: RQ4 exclusive deep-branch dossier pipeline (positive, combined arm, flaky rejection, zero-exclusive boundary) verified\n'
+
+# Phase 2 test: isolated --cov-ld-library-path, --cov-object, and greybox-union differential subtraction
+FAKE_COV_OBJ="$TMP_ROOT/libdns-mock.so"
+printf 'mock_so' >"$FAKE_COV_OBJ"
+cat >"$TMP_ROOT/mock_cov_bin" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${LD_LIBRARY_PATH:-}" != "/isolated/cov/lib" ]; then
+	echo "WRONG_COV_LD=${LD_LIBRARY_PATH:-}" >&2
+	exit 91
+fi
+inp="$(cat)"
+printf '%s\n' "$inp" >"$LLVM_PROFILE_FILE"
+EOF
+chmod +x "$TMP_ROOT/mock_cov_bin"
+
+cat >"$TMP_ROOT/mock_profdata" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""; inputs=()
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		merge|-sparse) shift ;;
+		-o) out="$2"; shift 2 ;;
+		*) inputs+=("$1"); shift ;;
+	esac
+done
+cat "${inputs[@]}" >"$out"
+EOF
+chmod +x "$TMP_ROOT/mock_profdata"
+
+cat >"$TMP_ROOT/mock_llvm_cov" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+has_obj=0; prof=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--skip-branches) exit 92 ;;
+		-object) [[ "$2" == *libdns-mock.so ]] && has_obj=1; shift 2 ;;
+		-instr-profile=*) prof="${1#-instr-profile=}"; shift ;;
+		*) shift ;;
+	esac
+done
+[ "$has_obj" -eq 1 ] || exit 93
+content="$(cat "$prof")"
+if grep -q 'SEL_DIRECT_EXCL' <<<"$content"; then
+	cat <<'JSON'
+{"data":[{"files":[{"filename":"/src/dns/qpcache.c","segments":[[10,1,3,true,true,false],[88,1,1,true,true,false]],"branches":[]}],"functions":[{"branches":[[88,5,88,20,1,0,0,0,4]],"count":1,"filenames":["/src/dns/qpcache.c"],"name":"qpcache_exclusive_fn"},{"branches":[[10,5,10,20,0,3,0,0,4]],"count":3,"filenames":["/src/dns/qpcache.c"],"name":"shared_gb_fn"}]}]}
+JSON
+elif grep -q 'SEL_MUT_EXCL' <<<"$content"; then
+	cat <<'JSON'
+{"data":[{"files":[{"filename":"/src/dns/qpcache.c","segments":[[10,1,3,true,true,false],[99,1,1,true,true,false]],"branches":[]}],"functions":[{"branches":[[99,5,99,20,1,0,0,0,4]],"count":1,"filenames":["/src/dns/qpcache.c"],"name":"qpcache_mut_fn"},{"branches":[[10,5,10,20,0,3,0,0,4]],"count":3,"filenames":["/src/dns/qpcache.c"],"name":"shared_gb_fn"}]}]}
+JSON
+else
+	cat <<'JSON'
+{"data":[{"files":[{"filename":"/src/dns/qpcache.c","segments":[[10,1,5,true,true,false],[88,1,0,true,true,false],[99,1,0,true,true,false]],"branches":[]}],"functions":[{"branches":[[10,5,10,20,0,5,0,0,4]],"count":5,"filenames":["/src/dns/qpcache.c"],"name":"shared_gb_fn"}]}]}
+JSON
+fi
+EOF
+chmod +x "$TMP_ROOT/mock_llvm_cov"
+
+printf '0\n' >"$FLAKY_STATE"
+LOCK_FILE="$LOCK_PATH" \
+AFL_SHOWMAP_BIN="$TMP_ROOT/mock_showmap" \
+COV_BIN_OVERRIDE="$TMP_ROOT/mock_cov_bin" \
+COV_LD_OVERRIDE="/isolated/cov/lib" \
+COV_OBJECTS_OVERRIDE="$FAKE_COV_OBJ" \
+LLVM_PROFDATA_BIN="$TMP_ROOT/mock_profdata" \
+LLVM_COV_BIN="$TMP_ROOT/mock_llvm_cov" \
+COV_JOBS=1 \
+bash "$ROOT_DIR/scripts/run_rq4_dossier.sh" \
+	--campaign-root "$TMP_ROOT/campaign" \
+	--output-dir "$TMP_ROOT/dossier_diff_out" \
+	--verify-cases
+
+DIFF_JSON="$TMP_ROOT/dossier_diff_out/rq4_dossier.json"
+jq -e '
+	(.entries[] | select(.target=="unbound" and .arm=="selective_symcc_afl") |
+		.cov_status == "llvm_cov_ok" and
+		.greybox_baseline_status == "applied" and
+		(.merged_differential_functions == ["qpcache.c:qpcache_exclusive_fn"]) and
+		(.merged_differential_lines == ["qpcache.c:88"]) and
+		(.merged_differential_branches == ["qpcache.c:88:5:T"]) and
+		(.cases[0].differential_functions == ["qpcache.c:qpcache_exclusive_fn"]) and
+		(.cases[0].differential_lines == ["qpcache.c:88"])) and
+	(.entries[] | select(.target=="unbound" and .arm=="selective_symcc_afl_mutator") |
+		.cov_status == "llvm_cov_ok" and
+		.greybox_baseline_status == "applied" and
+		(.merged_differential_functions == ["qpcache.c:qpcache_mut_fn"]) and
+		(.merged_differential_lines == ["qpcache.c:99"]))
+' "$DIFF_JSON" >/dev/null || {
+	printf 'FAIL: RQ4 differential llvm-cov assertions failed\n' >&2
+	cat "$DIFF_JSON" >&2
+	exit 1
+}
+
+printf 'PASS: RQ4 exclusive deep-branch dossier pipeline (positive, combined arm, flaky rejection, isolated cov libs, differential subtraction, zero-exclusive boundary) verified\n'

@@ -61,6 +61,7 @@ public:
     std::optional<bool> RD;
     std::optional<bool> TC;
     std::optional<bool> CD;
+    std::optional<bool> AD;
     std::optional<uint16_t> QCLASS;
   };
 
@@ -84,6 +85,11 @@ public:
     std::optional<std::string> PostCheckName;
     std::optional<uint16_t> PostCheckType;
     std::optional<uint16_t> PostCheckClass;
+    std::optional<bool> PostCheckRD;
+    std::optional<bool> PostCheckTC;
+    std::optional<bool> PostCheckCD;
+    std::optional<bool> PostCheckAD;
+    bool AllowPostCheckIdentityDivergence = false;
   };
 
   struct MutationRequest {

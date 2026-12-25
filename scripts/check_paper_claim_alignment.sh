@@ -165,7 +165,49 @@ check_tsv_parity "$PAPER_DIR/data/rq2_summary.tsv" "$CAMPAIGN_ROOT/rq2/summary.t
 check_tsv_parity "$PAPER_DIR/data/rq2_delta_vs_baseline.tsv" "$CAMPAIGN_ROOT/rq2/delta_vs_baseline.tsv" "rq2_delta"
 check_tsv_parity "$PAPER_DIR/data/rq3_summary.tsv" "$CAMPAIGN_ROOT/rq3/summary.tsv" "rq3_summary"
 check_tsv_parity "$PAPER_DIR/data/rq3_delta_vs_baseline.tsv" "$CAMPAIGN_ROOT/rq3/delta_vs_baseline.tsv" "rq3_delta"
-check_tsv_parity "$PAPER_DIR/data/rq4_dossier.tsv" "$CAMPAIGN_ROOT/rq4_dossier/rq4_dossier.tsv" "rq4_dossier"
+
+# 5. Validate differential RQ4 dossier (prefer rq4_dossier_diff/ over rq4_dossier/)
+RQ4_DIR=""
+if [ -s "$CAMPAIGN_ROOT/rq4_dossier_diff/rq4_dossier.json" ]; then
+	RQ4_DIR="$CAMPAIGN_ROOT/rq4_dossier_diff"
+elif [ -s "$CAMPAIGN_ROOT/rq4_dossier/rq4_dossier.json" ]; then
+	RQ4_DIR="$CAMPAIGN_ROOT/rq4_dossier"
+fi
+if [ -n "$RQ4_DIR" ]; then
+	RQ4_JSON="$RQ4_DIR/rq4_dossier.json"
+	record_checksum "$RQ4_JSON" "rq4_dossier_json"
+	check_tsv_parity "$PAPER_DIR/data/rq4_dossier.tsv" "$RQ4_DIR/rq4_dossier.tsv" "rq4_dossier"
+	while IFS= read -r bad_entry; do
+		[ -n "$bad_entry" ] || continue
+		add_violation "rq4_cov_incomplete" "$RQ4_JSON" 0 "Positive RQ4 entry lacks llvm_cov_ok / differential baseline: $bad_entry"
+	done < <(jq -r '.entries[] | select(.classification == "positive_exclusive") | select(.cov_status != "llvm_cov_ok" or (.greybox_baseline_status // "") != "applied") | "\(.suite)/\(.target)/\(.arm) (cov_status=\(.cov_status), baseline=\(.greybox_baseline_status // "missing"))"' "$RQ4_JSON")
+fi
+
+# 6. Validate P1a layer ablation artifact when present
+P1A_JSON="$CAMPAIGN_ROOT/p1a_layer_ablation/p1a_layer_ablation.json"
+if [ -s "$P1A_JSON" ]; then
+	record_checksum "$P1A_JSON" "p1a_layer_ablation"
+	check_tsv_parity "$PAPER_DIR/data/p1a_layer_ablation.tsv" "$CAMPAIGN_ROOT/p1a_layer_ablation/p1a_layer_ablation.tsv" "p1a_layer_ablation"
+	if ! jq -e '
+		.schema_version == "p1a-layer-ablation/v1" and
+		((.summary | map(.config)) == ["Baseline", "+L1", "+L1+L2", "+L1+L2+L3"])
+	' "$P1A_JSON" >/dev/null 2>&1; then
+		add_violation "p1a_ablation_schema_mismatch" "$P1A_JSON" 0 "P1a layer ablation JSON missing required 4-layer sequence (Baseline, +L1, +L1+L2, +L1+L2+L3)"
+	fi
+fi
+
+# 7. Validate CVE TTT lineage summary when present
+CVE_JSON="$CAMPAIGN_ROOT/cve_ttt/cve_ttt_summary.json"
+if [ -s "$CVE_JSON" ]; then
+	record_checksum "$CVE_JSON" "cve_ttt_summary"
+	check_tsv_parity "$PAPER_DIR/data/cve_ttt_summary.tsv" "$CAMPAIGN_ROOT/cve_ttt/cve_ttt_summary.tsv" "cve_ttt_summary"
+	if ! jq -e '
+		.schema_version == "cve-ttt-summary/v1" and
+		([.groups[] | has("direct_symcc_count") and has("symcc_derived_count") and has("afl_native_only_count")] | all)
+	' "$CVE_JSON" >/dev/null 2>&1; then
+		add_violation "cve_ttt_lineage_missing" "$CVE_JSON" 0 "CVE TTT summary JSON missing lineage count fields (direct_symcc_count / symcc_derived_count / afl_native_only_count)"
+	fi
+fi
 
 mkdir -p "$(dirname "$REPORT_OUT")"
 jq -n \

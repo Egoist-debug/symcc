@@ -15,16 +15,22 @@ JOBS="${JOBS:-$(nproc)}"
 VERIFY_ONLY=0
 REBUILD=0
 WITH_COV=0
+AUTO_CONCRETIZE_NONLINEAR=0
+ACTIVE_AUTO_CONCRETIZE_REPORT=""
 TARGETS_CSV="zlib,libpng,c-ares,libpcap,dnsmasq,unbound,bind9"
+MODES_CSV=""
 
 usage() {
 	cat <<'EOF'
 Usage: scripts/build_structured_benchmarks.sh [options]
   --verify-only         Skip builds; verify commits, patch SHA-256 & clean apply, seed SHA-256, binaries, and dynamic linkage.
   --targets <csv>       Comma-separated subset of targets (default: zlib,libpng,c-ares,libpcap,dnsmasq,unbound,bind9).
+  --modes <csv>         Optional comma-separated subset of build modes (e.g. symcc or afl,cmplog,symcc,cov).
   --jobs <N>            Parallel build jobs (default: nproc).
   --rebuild             Force clean rebuild of selected targets.
   --with-cov            Opt-in: also build separate LLVM source-based coverage (*-cov) binaries for RQ4 attribution without altering locked campaign ELFs.
+  --auto-concretize-nonlinear
+                        Opt-in: compile SymCC targets with SYMCC_AUTO_CONCRETIZE_NONLINEAR=1 and emit per-target *_auto_concretize_report.tsv audit artifacts.
 
 SymCC targets use the original concrete fallback for unsupported IR by default.
 Use SYMCC_STRICT_IR=1 for direct compiler diagnostics and compiler regression tests.
@@ -36,7 +42,9 @@ while [ "$#" -gt 0 ]; do
 		--verify-only) VERIFY_ONLY=1; shift ;;
 		--rebuild) REBUILD=1; shift ;;
 		--with-cov) WITH_COV=1; shift ;;
+		--auto-concretize-nonlinear) AUTO_CONCRETIZE_NONLINEAR=1; shift ;;
 		--targets) TARGETS_CSV="$2"; shift 2 ;;
+		--modes) MODES_CSV="$2"; shift 2 ;;
 		--jobs) JOBS="$2"; shift 2 ;;
 		-h|--help) usage; exit 0 ;;
 		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -210,14 +218,37 @@ run_in_mode_env() {
 	case "$mode" in
 		afl) env -u AFL_LLVM_CMPLOG -u SYMCC_NO_SYMBOLIC_INPUT "$@" ;;
 		cmplog) env -u SYMCC_NO_SYMBOLIC_INPUT AFL_LLVM_CMPLOG=1 "$@" ;;
-		symcc) env -u AFL_LLVM_CMPLOG -u SYMCC_STRICT_IR SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_OUTPUT_DIR=/tmp "$@" ;;
+		symcc)
+			if [ "$AUTO_CONCRETIZE_NONLINEAR" -eq 1 ]; then
+				local -a l1_env=(SYMCC_AUTO_CONCRETIZE_NONLINEAR=1)
+				[ -z "$ACTIVE_AUTO_CONCRETIZE_REPORT" ] || l1_env+=(SYMCC_AUTO_CONCRETIZE_REPORT="$ACTIVE_AUTO_CONCRETIZE_REPORT")
+				env -u AFL_LLVM_CMPLOG -u SYMCC_STRICT_IR SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_OUTPUT_DIR=/tmp "${l1_env[@]}" "$@"
+			else
+				env -u AFL_LLVM_CMPLOG -u SYMCC_STRICT_IR -u SYMCC_AUTO_CONCRETIZE_NONLINEAR -u SYMCC_AUTO_CONCRETIZE_REPORT SYMCC_NO_SYMBOLIC_INPUT=1 SYMCC_OUTPUT_DIR=/tmp "$@"
+			fi
+			;;
 		cov) env -u AFL_LLVM_CMPLOG -u SYMCC_NO_SYMBOLIC_INPUT -u SYMCC_STRICT_IR "$@" ;;
 		*) die "unknown mode: $mode" ;;
 	esac
 }
 
+prepare_l1_report_for_target() {
+	local mode="$1" report_path="$2"
+	ACTIVE_AUTO_CONCRETIZE_REPORT=""
+	if [ "$mode" = "symcc" ] && [ "$AUTO_CONCRETIZE_NONLINEAR" -eq 1 ]; then
+		mkdir -p "$(dirname "$report_path")"
+		rm -f "$report_path"
+		ACTIVE_AUTO_CONCRETIZE_REPORT="$report_path"
+		log "[l1-auto-concretize] report -> $report_path"
+	fi
+}
+
 active_modes_for_target() {
 	local target="$1"
+	if [ -n "$MODES_CSV" ]; then
+		printf '%s\n' "${MODES_CSV//,/ }"
+		return 0
+	fi
 	printf 'afl cmplog symcc'
 	if [ "$WITH_COV" -eq 1 ]; then
 		case "$target" in
@@ -256,6 +287,7 @@ build_zlib() {
 			continue
 		fi
 		log "[zlib][$mode] building..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/zlib/v1.3.1-symcc_auto_concretize_report.tsv"
 		materialize_pristine_tree "$src_dir" "$work"
 		apply_target_patches zlib "$work"
 		local cc cflags ldflags
@@ -292,6 +324,7 @@ build_libpng() {
 			continue
 		fi
 		log "[libpng][$mode] building..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/libpng/v1.6.45-symcc_auto_concretize_report.tsv"
 		rm -rf "$work"
 		mkdir -p "$work"
 		local eff_src
@@ -327,7 +360,9 @@ build_c_ares() {
 	local src_dir="$ROOT_DIR/$(lock_get c-ares '.source_relpath')"
 	local out_root="$ROOT_DIR/experiments/subjects/c-ares/v1.34.4-build"
 	mkdir -p "$out_root"
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target c-ares)"
+	for mode in "${modes[@]}"; do
 		local bin="$out_root/c-ares-$mode"
 		local work="$out_root/$mode"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
@@ -335,6 +370,7 @@ build_c_ares() {
 			continue
 		fi
 		log "[c-ares][$mode] building..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/c-ares/v1.34.4-symcc_auto_concretize_report.tsv"
 		rm -rf "$work"
 		mkdir -p "$work"
 		local eff_src
@@ -378,6 +414,7 @@ build_libpcap() {
 			continue
 		fi
 		log "[libpcap][$mode] building..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/libpcap/libpcap-1.10.5-symcc_auto_concretize_report.tsv"
 		rm -rf "$work"
 		mkdir -p "$work"
 		local eff_src
@@ -424,7 +461,9 @@ build_dnsmasq() {
 		poll.c rrfilter.c edns0.c arp.c crypto.c dump.c ubus.c
 		metrics.c domain-match.c nftset.c
 	)
-	for mode in afl cmplog symcc; do
+	local modes
+	read -r -a modes <<<"$(active_modes_for_target dnsmasq)"
+	for mode in "${modes[@]}"; do
 		local bin="$out_root/dnsmasq-$mode"
 		local work="$out_root/$mode"
 		if [ "$REBUILD" -eq 0 ] && [ -x "$bin" ]; then
@@ -432,6 +471,7 @@ build_dnsmasq() {
 			continue
 		fi
 		log "[dnsmasq][$mode] building..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/dnsmasq/v2.92-symcc_auto_concretize_report.tsv"
 		rm -rf "$work"
 		mkdir -p "$work"
 		local eff_src
@@ -474,6 +514,7 @@ build_unbound() {
 			continue
 		fi
 		log "[unbound][$mode] building in $tree ..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/unbound/release-1.24.2-symcc_auto_concretize_report.tsv"
 		materialize_pristine_tree "$src_dir" "$tree"
 		apply_target_patches unbound "$tree"
 
@@ -509,6 +550,7 @@ build_bind9() {
 			continue
 		fi
 		log "[bind9][$mode] building in $tree ..."
+		prepare_l1_report_for_target "$mode" "$ROOT_DIR/experiments/subjects/bind9/v9.20.22-symcc_auto_concretize_report.tsv"
 		materialize_pristine_tree "$src_dir" "$tree"
 		apply_target_patches bind9 "$tree"
 		local -a allowlist_env=()
@@ -540,7 +582,7 @@ EOF
 			elif [ "$mode" = "cov" ]; then
 				run_in_mode_env "$mode" env \
 					CC="$COV_CC_BIN" CXX="$COV_CXX_BIN" \
-					CFLAGS='-O1 -g -fprofile-instr-generate -fcoverage-mapping' \
+					CFLAGS='-O1 -g -fprofile-instr-generate -fcoverage-mapping -mllvm -runtime-counter-relocation' \
 					LDFLAGS='-fprofile-instr-generate -fcoverage-mapping' \
 					CPPFLAGS='-DENABLE_AFL' \
 					./configure --without-libxml2 --without-json-c --without-libidn2 --without-lmdb >/dev/null

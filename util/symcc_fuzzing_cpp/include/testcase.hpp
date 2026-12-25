@@ -28,6 +28,7 @@ struct TestcaseScore {
   bool not_foreign_sync = true;   // Fresh native AFL seeds outrank sync:foreign* re-imports
   bool compact_size = true;       // Inputs <= 4096 B outrank oversized blobs
   bool new_coverage = false;
+  bool preferred_compact = true;  // Compact <= 1024 B seeds solve faster on complex parsers/resolvers
   bool derived_from_seed = false;
   long long neg_file_size = -(1LL << 62);
   std::string base_name;
@@ -38,6 +39,7 @@ struct TestcaseScore {
     if (not_foreign_sync != o.not_foreign_sync) return not_foreign_sync < o.not_foreign_sync;
     if (compact_size != o.compact_size) return compact_size < o.compact_size;
     if (new_coverage != o.new_coverage) return new_coverage < o.new_coverage;
+    if (preferred_compact != o.preferred_compact) return preferred_compact < o.preferred_compact;
     if (derived_from_seed != o.derived_from_seed) return derived_from_seed < o.derived_from_seed;
     if (neg_file_size != o.neg_file_size) return neg_file_size < o.neg_file_size;
     return base_name < o.base_name;

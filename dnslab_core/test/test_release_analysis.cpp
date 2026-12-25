@@ -223,11 +223,154 @@ void testRq4Attribute() {
   std::filesystem::remove_all(TmpDir);
 }
 
+void testRq4AttributeDifferentialAndIsolatedCov() {
+  const auto TmpDir = std::filesystem::temp_directory_path() /
+                      "dnslab_test_rq4_attribute_diff";
+  std::filesystem::remove_all(TmpDir);
+  const auto CorpusDir = TmpDir / "corpus";
+  const auto BinDir = TmpDir / "bin";
+  const auto OutDir = TmpDir / "out";
+  std::filesystem::create_directories(CorpusDir);
+  std::filesystem::create_directories(BinDir);
+
+  const auto ValidDst1 = buildValidDst1();
+  {
+    std::ofstream Out(CorpusDir / "case_excl.bin", std::ios::binary);
+    Out.write(reinterpret_cast<const char *>(ValidDst1.data()),
+              static_cast<std::streamsize>(ValidDst1.size()));
+  }
+  {
+    std::ofstream Edges(TmpDir / "exclusive_edges.txt");
+    Edges << "000901\n";
+  }
+  const auto FakeSo = BinDir / "libdns-9.20.22.so";
+  writeExecutable(FakeSo, "#!/usr/bin/env bash\nexit 0\n");
+  const auto GbProfdata = TmpDir / "greybox_union.profdata";
+  {
+    std::ofstream Out(GbProfdata);
+    Out << "gb_profdata";
+  }
+
+  const auto MockAfl = BinDir / "mock_afl";
+  const auto MockCov = BinDir / "mock_cov";
+  const auto MockShowmap = BinDir / "mock_showmap";
+  const auto MockProfdata = BinDir / "mock_profdata";
+  const auto MockLlvmCov = BinDir / "mock_llvm_cov";
+  writeExecutable(MockAfl, "#!/usr/bin/env bash\nexit 0\n");
+  // Verify LD_LIBRARY_PATH isolation AND %c fallback (write 0-byte on non-%c, real data on %c)
+  writeExecutable(MockCov,
+                  "#!/usr/bin/env bash\n"
+                  "if [ \"${LD_LIBRARY_PATH:-}\" != '/isolated/cov/libs' ]; then exit 42; fi\n"
+                  "if [[ \"$LLVM_PROFILE_FILE\" != *'%c'* ]]; then\n"
+                  "  : >\"$LLVM_PROFILE_FILE\"\n"
+                  "  exit 0\n"
+                  "fi\n"
+                  "printf 'cov_data' >\"$LLVM_PROFILE_FILE\"\n");
+  writeExecutable(MockShowmap,
+                  "#!/usr/bin/env bash\n"
+                  "if [ \"${LD_LIBRARY_PATH:-}\" != '/afl/only/libs' ]; then exit 43; fi\n"
+                  "in_dir=''; out_dir=''\n"
+                  "while [ \"$#\" -gt 0 ]; do\n"
+                  "  case \"$1\" in\n"
+                  "    -i) in_dir=\"$2\"; shift 2 ;;\n"
+                  "    -o) out_dir=\"$2\"; shift 2 ;;\n"
+                  "    --) break ;;\n"
+                  "    *) shift ;;\n"
+                  "  esac\n"
+                  "done\n"
+                  "printf '000901:1\\n' >\"$out_dir/case_excl.bin\"\n");
+  writeExecutable(MockProfdata,
+                  "#!/usr/bin/env bash\n"
+                  "out=''\n"
+                  "while [ \"$#\" -gt 0 ]; do\n"
+                  "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; else shift; fi\n"
+                  "done\n"
+                  "printf 'merged_case' >\"$out\"\n");
+  // Verify --skip-branches is NOT passed and -object libdns-9.20.22.so IS passed.
+  writeExecutable(
+      MockLlvmCov,
+      "#!/usr/bin/env bash\n"
+      "has_obj=0; prof=''\n"
+      "while [ \"$#\" -gt 0 ]; do\n"
+      "  case \"$1\" in\n"
+      "    --skip-branches) exit 44 ;;\n"
+      "    -object) if [[ \"$2\" == *libdns-9.20.22.so ]]; then has_obj=1; fi; shift 2 ;;\n"
+      "    -instr-profile=*) prof=\"${1#-instr-profile=}\"; shift ;;\n"
+      "    *) shift ;;\n"
+      "  esac\n"
+      "done\n"
+      "if [ \"$has_obj\" -ne 1 ]; then exit 45; fi\n"
+      "if [[ \"$prof\" == *greybox_union.profdata ]]; then\n"
+      "  cat <<'JSON'\n"
+      "{\"data\":[{\"files\":[{\"filename\":\"/src/lib/dns/rbtdb.c\",\"segments\":[[10,1,5,true,true,false],[20,1,0,true,true,false]],\"branches\":[]}],\"functions\":[{\"branches\":[[15,5,15,20,0,5,0,0,4]],\"count\":5,\"filenames\":[\"/src/lib/dns/rbtdb.c\"],\"name\":\"shared_fn\"}]}]}\n"
+      "JSON\n"
+      "else\n"
+      "  cat <<'JSON'\n"
+      "{\"data\":[{\"files\":[{\"filename\":\"/src/lib/dns/rbtdb.c\",\"segments\":[[10,1,6,true,true,false],[20,1,1,true,true,false]],\"branches\":[]}],\"functions\":[{\"branches\":[[15,5,15,20,1,5,0,0,4]],\"count\":6,\"filenames\":[\"/src/lib/dns/rbtdb.c\"],\"name\":\"shared_fn\"},{\"branches\":[[42,3,42,18,1,0,0,0,4]],\"count\":1,\"filenames\":[\"/src/lib/dns/qpcache.c\"],\"name\":\"rare_qpcache_fn\"}]}]}\n"
+      "JSON\n"
+      "fi\n");
+
+  dnslab::Rq4AttributeOptions Opts;
+  Opts.EdgesFile = TmpDir / "exclusive_edges.txt";
+  Opts.CorpusDir = CorpusDir;
+  Opts.AflBin = MockAfl;
+  Opts.CovBin = MockCov;
+  Opts.CovLdLibraryPath = "/isolated/cov/libs";
+  Opts.CovObjects = {FakeSo};
+  Opts.GreyboxProfdata = GbProfdata;
+  Opts.Environment["LD_LIBRARY_PATH"] = "/afl/only/libs";
+  Opts.OutputDir = OutDir;
+  Opts.AflShowmapBin = MockShowmap.string();
+  Opts.LlvmProfdataBin = MockProfdata.string();
+  Opts.LlvmCovBin = MockLlvmCov.string();
+
+  const int Rc = dnslab::runRq4Attribute(Opts);
+  REQUIRE(Rc == 0);
+  const auto Dossier =
+      dnslab::json::loadRequiredJsonObject(OutDir / "rq4_dossier.json");
+  REQUIRE(dnslab::json::getNonEmptyString(
+              dnslab::json::findField(Dossier, "cov_status")) == "llvm_cov_ok");
+  REQUIRE(dnslab::json::getNonEmptyString(
+              dnslab::json::findField(Dossier, "greybox_baseline_status")) ==
+          "applied");
+
+  const auto &DiffFuncs = std::get<dnslab::json::Value::Array>(
+      Dossier.at("merged_differential_functions").storage());
+  REQUIRE(DiffFuncs.size() == 1);
+  REQUIRE(std::get<std::string>(DiffFuncs[0].storage()) ==
+          "qpcache.c:rare_qpcache_fn");
+
+  const auto &DiffLines = std::get<dnslab::json::Value::Array>(
+      Dossier.at("merged_differential_lines").storage());
+  REQUIRE(DiffLines.size() == 1);
+  REQUIRE(std::get<std::string>(DiffLines[0].storage()) == "rbtdb.c:20");
+
+  const auto &DiffBranches = std::get<dnslab::json::Value::Array>(
+      Dossier.at("merged_differential_branches").storage());
+  REQUIRE(DiffBranches.size() == 2);
+  REQUIRE(std::get<std::string>(DiffBranches[0].storage()) ==
+          "qpcache.c:42:3:T");
+  REQUIRE(std::get<std::string>(DiffBranches[1].storage()) == "rbtdb.c:15:5:T");
+
+  const auto &Cover = std::get<dnslab::json::Value::Array>(
+      Dossier.at("minimal_set_cover").storage());
+  REQUIRE(Cover.size() == 1);
+  const auto &C0 = std::get<dnslab::json::Value::Object>(Cover[0].storage());
+  const auto &C0DiffFuncs = std::get<dnslab::json::Value::Array>(
+      C0.at("differential_functions").storage());
+  REQUIRE(C0DiffFuncs.size() == 1);
+  REQUIRE(std::get<std::string>(C0DiffFuncs[0].storage()) ==
+          "qpcache.c:rare_qpcache_fn");
+
+  std::filesystem::remove_all(TmpDir);
+}
+
 } // namespace
 
 int main() {
   testBackfillHelperMetrics();
   testRq4Attribute();
+  testRq4AttributeDifferentialAndIsolatedCov();
   std::cout << "ALL_RELEASE_ANALYSIS_PASS\n";
   return 0;
 }

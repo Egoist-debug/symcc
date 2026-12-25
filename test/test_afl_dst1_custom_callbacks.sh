@@ -639,6 +639,51 @@ void testRichMutationOperators(const MutatorApi &api) {
   require(sawCompressionPtr, "afl_custom_fuzz 未触发压缩指针注入算子");
   require(sawMultiRespGrowth, "afl_custom_fuzz 未触发多响应增长算子");
   std::cout << "PASS rich_rr_rdata_compression_multiresponse_operators" << std::endl;
+
+  // Verify post_check_query QTYPE/QCLASS/flag diversity in strict & passthrough modes.
+  bool sawStrictPostFlag = false;
+  bool sawStrictClassChange = false;
+  for (size_t i = 0; i < 400; ++i) {
+    auto mutated = callFuzz(api, session.state, base, nullptr, 8192);
+    require(DST1Mutator::validatePoisonEligible(mutated).ok(),
+            "strict 模式 post_check_query 变异必须满足 validatePoisonEligible");
+    auto parsed = DST1Mutator::parse(mutated);
+    require(parsed.has_value(), "strict 模式候选解析失败");
+    if (readBe16(parsed->PostCheckQuery, 2) != readBe16(baseParsed->PostCheckQuery, 2)) {
+      sawStrictPostFlag = true;
+    }
+    auto pq = parseSingleQuestion(parsed->PostCheckQuery);
+    require(pq.has_value(), "strict 模式 post_check_query 必须保持合法 DNS 问题段");
+    if (pq->dnsClass != 1) {
+      sawStrictClassChange = true;
+    }
+  }
+  require(sawStrictPostFlag, "strict 模式未触发 post_check_query 标志位变异");
+  require(sawStrictClassChange, "strict 模式未触发 QCLASS 变异");
+
+  require(setenv("DST1_POST_PROCESS_MODE", "passthrough", 1) == 0,
+          "无法设置 DST1_POST_PROCESS_MODE=passthrough");
+  bool sawDecoupledPostDivergence = false;
+  for (size_t i = 0; i < 400; ++i) {
+    auto mutated = callFuzz(api, session.state, base, nullptr, 8192);
+    require(DST1Mutator::validateWire(mutated).ok(),
+            "passthrough 模式候选必须保持 DST1 wire 合法");
+    auto parsed = DST1Mutator::parse(mutated);
+    require(parsed.has_value(), "passthrough 模式候选解析失败");
+    auto cq = parseSingleQuestion(parsed->ClientQuery);
+    auto pq = parseSingleQuestion(parsed->PostCheckQuery);
+    require(cq.has_value() && pq.has_value(),
+            "passthrough 模式 post_check_query 必须保持合法 DNS 问题段");
+    if (cq->type != pq->type || cq->dnsClass != pq->dnsClass) {
+      sawDecoupledPostDivergence = true;
+      break;
+    }
+  }
+  require(unsetenv("DST1_POST_PROCESS_MODE") == 0,
+          "无法清理 DST1_POST_PROCESS_MODE");
+  require(sawDecoupledPostDivergence,
+          "passthrough 模式未触发解耦 post_check_query QTYPE/QCLASS 变异");
+  std::cout << "PASS post_check_query_diversity_operators" << std::endl;
 }
 
 void testTrim(const MutatorApi &api) {
@@ -765,6 +810,7 @@ assert_file_contains "$LOG_FILE" 'PASS post_process_invalid_rejected'
 assert_file_contains "$LOG_FILE" 'PASS post_process_mutator_only_filter'
 assert_file_contains "$LOG_FILE" 'PASS post_process_modes_wire_and_passthrough'
 assert_file_contains "$LOG_FILE" 'PASS rich_rr_rdata_compression_multiresponse_operators'
+assert_file_contains "$LOG_FILE" 'PASS post_check_query_diversity_operators'
 assert_file_contains "$LOG_FILE" 'PASS trim_preserves_parseability'
 assert_file_contains "$LOG_FILE" 'PASS trim_makes_forward_progress'
 assert_file_contains "$LOG_FILE" 'PASS max_size_never_truncates'

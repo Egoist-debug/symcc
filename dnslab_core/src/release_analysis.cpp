@@ -397,8 +397,203 @@ std::optional<std::int64_t> parseJsonInt64Token(std::string_view S, size_t &Pos)
   return Val;
 }
 
+std::optional<bool> parseJsonBoolToken(std::string_view S, size_t &Pos) {
+  skipJsonWs(S, Pos);
+  if (Pos + 4 <= S.size() && S.substr(Pos, 4) == "true") {
+    Pos += 4;
+    return true;
+  }
+  if (Pos + 5 <= S.size() && S.substr(Pos, 5) == "false") {
+    Pos += 5;
+    return false;
+  }
+  return std::nullopt;
+}
+
+struct LlvmCovSnapshot {
+  std::set<std::string> Functions;
+  std::set<std::string> Lines;
+  std::set<std::string> Branches;
+};
+
+struct RawLlvmBranch {
+  std::int64_t LineStart = 0;
+  std::int64_t ColStart = 0;
+  std::int64_t TrueCount = 0;
+  std::int64_t FalseCount = 0;
+  std::int64_t FileId = 0;
+};
+
+void parseLlvmCovBranchesArray(std::string_view S, size_t &Pos,
+                               std::vector<RawLlvmBranch> &Out) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '[') {
+    (void)skipJsonValueStreaming(S, Pos);
+    return;
+  }
+  ++Pos;
+  while (Pos < S.size()) {
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] == ']') {
+      if (Pos < S.size()) {
+        ++Pos;
+      }
+      return;
+    }
+    if (S[Pos] == ',') {
+      ++Pos;
+      continue;
+    }
+    if (S[Pos] != '[') {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    ++Pos;
+    std::int64_t Vals[7] = {0, 0, 0, 0, 0, 0, 0};
+    int Idx = 0;
+    while (Pos < S.size()) {
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] == ']') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+        break;
+      }
+      if (S[Pos] == ',') {
+        ++Pos;
+        continue;
+      }
+      if (Idx < 7) {
+        if (auto V = parseJsonInt64Token(S, Pos)) {
+          Vals[Idx] = *V;
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else {
+        (void)skipJsonValueStreaming(S, Pos);
+      }
+      ++Idx;
+    }
+    if (Idx >= 6 && (Vals[4] > 0 || Vals[5] > 0)) {
+      RawLlvmBranch B;
+      B.LineStart = Vals[0];
+      B.ColStart = Vals[1];
+      B.TrueCount = Vals[4];
+      B.FalseCount = Vals[5];
+      B.FileId = (Idx >= 7) ? Vals[6] : 0;
+      Out.push_back(B);
+    }
+  }
+}
+
+void parseLlvmCovSegmentsArray(std::string_view S, size_t &Pos,
+                               std::vector<std::int64_t> &ExecLines) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '[') {
+    (void)skipJsonValueStreaming(S, Pos);
+    return;
+  }
+  ++Pos;
+  while (Pos < S.size()) {
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] == ']') {
+      if (Pos < S.size()) {
+        ++Pos;
+      }
+      return;
+    }
+    if (S[Pos] == ',') {
+      ++Pos;
+      continue;
+    }
+    if (S[Pos] != '[') {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    ++Pos;
+    std::int64_t Line = 0;
+    std::int64_t Count = 0;
+    bool HasCount = false;
+    bool IsGap = false;
+    int Idx = 0;
+    while (Pos < S.size()) {
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] == ']') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+        break;
+      }
+      if (S[Pos] == ',') {
+        ++Pos;
+        continue;
+      }
+      if (Idx == 0) {
+        if (auto V = parseJsonInt64Token(S, Pos)) {
+          Line = *V;
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else if (Idx == 2) {
+        if (auto V = parseJsonInt64Token(S, Pos)) {
+          Count = *V;
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else if (Idx == 3) {
+        if (auto B = parseJsonBoolToken(S, Pos)) {
+          HasCount = *B;
+        } else if (auto V = parseJsonInt64Token(S, Pos)) {
+          HasCount = (*V != 0);
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else if (Idx == 5) {
+        if (auto B = parseJsonBoolToken(S, Pos)) {
+          IsGap = *B;
+        } else if (auto V = parseJsonInt64Token(S, Pos)) {
+          IsGap = (*V != 0);
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
+        }
+      } else {
+        (void)skipJsonValueStreaming(S, Pos);
+      }
+      ++Idx;
+    }
+    if (Idx >= 4 && HasCount && Count > 0 && !IsGap && Line > 0) {
+      ExecLines.push_back(Line);
+    }
+  }
+}
+
+void emitBranchesToSet(const std::vector<RawLlvmBranch> &RawBranches,
+                       const std::vector<std::string> &Filenames,
+                       const std::string &FallbackFile,
+                       std::set<std::string> &Branches) {
+  for (const auto &B : RawBranches) {
+    std::string FilePath = FallbackFile;
+    if (B.FileId >= 0 && static_cast<size_t>(B.FileId) < Filenames.size()) {
+      FilePath = Filenames[static_cast<size_t>(B.FileId)];
+    } else if (!Filenames.empty()) {
+      FilePath = Filenames.front();
+    }
+    const std::string FileBase =
+        FilePath.empty() ? "unknown"
+                         : std::filesystem::path(FilePath).filename().string();
+    if (B.TrueCount > 0) {
+      Branches.insert(FileBase + ":" + std::to_string(B.LineStart) + ":" +
+                      std::to_string(B.ColStart) + ":T");
+    }
+    if (B.FalseCount > 0) {
+      Branches.insert(FileBase + ":" + std::to_string(B.LineStart) + ":" +
+                      std::to_string(B.ColStart) + ":F");
+    }
+  }
+}
+
 void parseLlvmCovFunctionsArray(std::string_view S, size_t &Pos,
-                                std::set<std::string> &Functions) {
+                                LlvmCovSnapshot &Snapshot) {
   skipJsonWs(S, Pos);
   if (Pos >= S.size() || S[Pos] != '[') {
     (void)skipJsonValueStreaming(S, Pos);
@@ -425,7 +620,8 @@ void parseLlvmCovFunctionsArray(std::string_view S, size_t &Pos,
     std::int64_t Count = 0;
     bool HasCount = false;
     std::string Name;
-    std::string FirstFile;
+    std::vector<std::string> Filenames;
+    std::vector<RawLlvmBranch> RawBranches;
     std::string Key;
     while (Pos < S.size()) {
       skipJsonWs(S, Pos);
@@ -459,39 +655,133 @@ void parseLlvmCovFunctionsArray(std::string_view S, size_t &Pos,
       } else if (Key == "filenames") {
         skipJsonWs(S, Pos);
         if (Pos < S.size() && S[Pos] == '[') {
-          size_t ArrPos = Pos + 1;
-          skipJsonWs(S, ArrPos);
-          if (ArrPos < S.size() && S[ArrPos] == '"') {
-            (void)parseJsonStringToken(S, ArrPos, FirstFile);
+          ++Pos;
+          while (Pos < S.size()) {
+            skipJsonWs(S, Pos);
+            if (Pos >= S.size() || S[Pos] == ']') {
+              if (Pos < S.size()) {
+                ++Pos;
+              }
+              break;
+            }
+            if (S[Pos] == ',') {
+              ++Pos;
+              continue;
+            }
+            std::string FnPath;
+            if (parseJsonStringToken(S, Pos, FnPath)) {
+              Filenames.push_back(std::move(FnPath));
+            } else {
+              (void)skipJsonValueStreaming(S, Pos);
+            }
           }
+        } else {
+          (void)skipJsonValueStreaming(S, Pos);
         }
-        (void)skipJsonValueStreaming(S, Pos);
+      } else if (Key == "branches") {
+        parseLlvmCovBranchesArray(S, Pos, RawBranches);
       } else {
         (void)skipJsonValueStreaming(S, Pos);
       }
     }
     if (HasCount && Count > 0 && !Name.empty()) {
       std::string Label = Name;
-      if (!FirstFile.empty()) {
-        Label = std::filesystem::path(FirstFile).filename().string() + ":" + Name;
+      if (!Filenames.empty() && !Filenames.front().empty()) {
+        Label = std::filesystem::path(Filenames.front()).filename().string() +
+                ":" + Name;
       }
-      Functions.insert(std::move(Label));
+      Snapshot.Functions.insert(std::move(Label));
+    }
+    if (!RawBranches.empty()) {
+      emitBranchesToSet(RawBranches, Filenames,
+                        Filenames.empty() ? std::string() : Filenames.front(),
+                        Snapshot.Branches);
     }
   }
 }
 
-} // namespace
+void parseLlvmCovFilesArray(std::string_view S, size_t &Pos,
+                            LlvmCovSnapshot &Snapshot) {
+  skipJsonWs(S, Pos);
+  if (Pos >= S.size() || S[Pos] != '[') {
+    (void)skipJsonValueStreaming(S, Pos);
+    return;
+  }
+  ++Pos;
+  while (Pos < S.size()) {
+    skipJsonWs(S, Pos);
+    if (Pos >= S.size() || S[Pos] == ']') {
+      if (Pos < S.size()) {
+        ++Pos;
+      }
+      return;
+    }
+    if (S[Pos] == ',') {
+      ++Pos;
+      continue;
+    }
+    if (S[Pos] != '{') {
+      (void)skipJsonValueStreaming(S, Pos);
+      continue;
+    }
+    ++Pos;
+    std::string Filename;
+    std::vector<std::int64_t> ExecLines;
+    std::vector<RawLlvmBranch> FileBranches;
+    std::string Key;
+    while (Pos < S.size()) {
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] == '}') {
+        if (Pos < S.size()) {
+          ++Pos;
+        }
+        break;
+      }
+      if (S[Pos] == ',') {
+        ++Pos;
+        continue;
+      }
+      if (!parseJsonStringToken(S, Pos, Key)) {
+        break;
+      }
+      skipJsonWs(S, Pos);
+      if (Pos >= S.size() || S[Pos] != ':') {
+        break;
+      }
+      ++Pos;
+      if (Key == "filename") {
+        (void)parseJsonStringToken(S, Pos, Filename);
+      } else if (Key == "segments") {
+        parseLlvmCovSegmentsArray(S, Pos, ExecLines);
+      } else if (Key == "branches") {
+        parseLlvmCovBranchesArray(S, Pos, FileBranches);
+      } else {
+        (void)skipJsonValueStreaming(S, Pos);
+      }
+    }
+    if (!Filename.empty()) {
+      const std::string FileBase =
+          std::filesystem::path(Filename).filename().string();
+      for (const auto L : ExecLines) {
+        Snapshot.Lines.insert(FileBase + ":" + std::to_string(L));
+      }
+      if (!FileBranches.empty()) {
+        emitBranchesToSet(FileBranches, {Filename}, Filename,
+                          Snapshot.Branches);
+      }
+    }
+  }
+}
 
-std::vector<std::string> parseCoveredFunctionsFromLlvmCovJson(
-    const std::string &JsonText) {
+LlvmCovSnapshot parseLlvmCovSnapshotFromJson(const std::string &JsonText) {
   // Streaming O(1)-memory parser over llvm-cov export JSON. Avoids allocating
   // gigabytes of DOM nodes for macro expansions/regions/segments on large ELFs.
-  std::set<std::string> Functions;
+  LlvmCovSnapshot Snapshot;
   const std::string_view S(JsonText);
   size_t Pos = 0;
   skipJsonWs(S, Pos);
   if (Pos >= S.size() || S[Pos] != '{') {
-    return {};
+    return Snapshot;
   }
   ++Pos;
   std::string Key;
@@ -561,15 +851,65 @@ std::vector<std::string> parseCoveredFunctionsFromLlvmCovJson(
         }
         ++Pos;
         if (EntryKey == "functions") {
-          parseLlvmCovFunctionsArray(S, Pos, Functions);
+          parseLlvmCovFunctionsArray(S, Pos, Snapshot);
+        } else if (EntryKey == "files") {
+          parseLlvmCovFilesArray(S, Pos, Snapshot);
         } else {
           (void)skipJsonValueStreaming(S, Pos);
         }
       }
     }
   }
-  return std::vector<std::string>(Functions.begin(), Functions.end());
+  return Snapshot;
 }
+
+std::vector<std::string> subtractStringSets(const std::set<std::string> &A,
+                                            const std::set<std::string> &B) {
+  std::vector<std::string> Out;
+  for (const auto &Item : A) {
+    if (B.count(Item) == 0) {
+      Out.push_back(Item);
+    }
+  }
+  return Out;
+}
+
+std::vector<std::string>
+buildLlvmCovExportArgs(const Rq4AttributeOptions &Options,
+                       const std::filesystem::path &ProfdataPath) {
+  std::vector<std::string> Args = {Options.LlvmCovBin, "export",
+                                   "--skip-expansions",
+                                   Options.CovBin->string()};
+  for (const auto &Obj : Options.CovObjects) {
+    if (std::filesystem::exists(Obj)) {
+      Args.push_back("-object");
+      Args.push_back(Obj.string());
+    }
+  }
+  Args.push_back("-instr-profile=" + ProfdataPath.string());
+  return Args;
+}
+
+std::vector<std::filesystem::path>
+collectNonEmptyProfraws(const std::filesystem::path &Dir) {
+  std::vector<std::filesystem::path> Out;
+  if (!std::filesystem::is_directory(Dir)) {
+    return Out;
+  }
+  for (const auto &Entry : std::filesystem::directory_iterator(Dir)) {
+    if (!Entry.is_regular_file()) {
+      continue;
+    }
+    const auto Path = Entry.path();
+    if (Path.extension() == ".profraw" && Entry.file_size() > 0) {
+      Out.push_back(Path);
+    }
+  }
+  std::sort(Out.begin(), Out.end());
+  return Out;
+}
+
+} // namespace
 
 std::string joinStrings(const std::vector<std::string> &Items,
                         const std::string &Sep) {
@@ -806,6 +1146,9 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
     std::set<std::string> CoveredExclusiveEdges;
     Dst1SemanticSummary Semantic;
     std::vector<std::string> CoveredFunctions;
+    std::vector<std::string> DifferentialFunctions;
+    std::vector<std::string> DifferentialLines;
+    std::vector<std::string> DifferentialBranches;
   };
 
   std::vector<CorpusEntry> Corpus;
@@ -960,50 +1303,114 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
     MinimalCover.push_back(std::move(Pick));
   }
 
-  // Optional llvm-cov function/line mapping for minimal set-cover inputs.
+  // Optional llvm-cov function/line/branch mapping and differential subtraction
+  // for minimal set-cover inputs.
   std::string CovStatus = "not_requested";
+  std::string GreyboxBaselineStatus = "not_provided";
+  bool GreyboxBaselineApplied = false;
+  LlvmCovSnapshot GreyboxSnapshot;
   std::vector<std::string> MergedCoveredFunctions;
+  std::vector<std::string> MergedDifferentialFunctions;
+  std::vector<std::string> MergedDifferentialLines;
+  std::vector<std::string> MergedDifferentialBranches;
+
   if (Options.CovBin.has_value()) {
     if (!std::filesystem::exists(*Options.CovBin)) {
       CovStatus = "cov_bin_missing";
     } else if (MinimalCover.empty()) {
       CovStatus = "no_triggering_inputs";
     } else {
+      if (Options.GreyboxProfdata.has_value()) {
+        if (!std::filesystem::is_regular_file(*Options.GreyboxProfdata)) {
+          GreyboxBaselineStatus = "greybox_profdata_missing";
+        } else {
+          ProcessRequest GbExp;
+          GbExp.Arguments =
+              buildLlvmCovExportArgs(Options, *Options.GreyboxProfdata);
+          const auto GbRes = runProcess(GbExp);
+          if (GbRes.ExitCode == 0 && !GbRes.StdoutText.empty()) {
+            try {
+              GreyboxSnapshot = parseLlvmCovSnapshotFromJson(GbRes.StdoutText);
+              GreyboxBaselineApplied = true;
+              GreyboxBaselineStatus = "applied";
+            } catch (const std::exception &) {
+              GreyboxBaselineStatus = "greybox_export_parse_error";
+            }
+          } else {
+            GreyboxBaselineStatus = "greybox_export_failed";
+          }
+        }
+      }
+
       const auto ProfDir = WorkDir / "prof";
       std::filesystem::create_directories(ProfDir);
-      std::vector<std::filesystem::path> ProfrawFiles;
+      auto CovEnv = Options.Environment;
+      if (Options.CovLdLibraryPath.has_value()) {
+        CovEnv["LD_LIBRARY_PATH"] = *Options.CovLdLibraryPath;
+      }
+
+      std::vector<std::filesystem::path> AllProfrawFiles;
+      const size_t PerCaseExportLimit = std::min<size_t>(MinimalCover.size(), 32);
       for (size_t K = 0; K < MinimalCover.size(); ++K) {
         const size_t Idx = MinimalCover[K].CorpusIndex;
-        const auto Profraw = ProfDir / ("p_" + std::to_string(K) + ".profraw");
-        ProcessRequest CovReq;
-        CovReq.Arguments = {Options.CovBin->string()};
-        CovReq.Arguments.insert(CovReq.Arguments.end(),
-                                Options.TargetArgs.begin(),
-                                Options.TargetArgs.end());
-        CovReq.Environment = Options.Environment;
-        CovReq.Environment["LLVM_PROFILE_FILE"] = Profraw.string();
-        CovReq.StdinFile = Corpus[Idx].Path;
-        (void)runProcess(CovReq);
-        if (std::filesystem::is_regular_file(Profraw)) {
-          ProfrawFiles.push_back(Profraw);
-          if (MinimalCover.size() <= 32) {
+        const auto CaseProfDir = ProfDir / ("case_" + std::to_string(K));
+        std::filesystem::create_directories(CaseProfDir);
+
+        auto RunCovWithPattern = [&](const std::string &PatternName) {
+          ProcessRequest CovReq;
+          CovReq.Arguments = {Options.CovBin->string()};
+          CovReq.Arguments.insert(CovReq.Arguments.end(),
+                                  Options.TargetArgs.begin(),
+                                  Options.TargetArgs.end());
+          CovReq.Environment = CovEnv;
+          CovReq.Environment["LLVM_PROFILE_FILE"] =
+              (CaseProfDir / PatternName).string();
+          CovReq.StdinFile = Corpus[Idx].Path;
+          (void)runProcess(CovReq);
+          return collectNonEmptyProfraws(CaseProfDir);
+        };
+
+        auto CaseProfraws = RunCovWithPattern(
+            Options.CovContinuousProfile ? "p_%p_%m_%c.profraw"
+                                         : "p_%p_%m.profraw");
+        if (CaseProfraws.empty() && !Options.CovContinuousProfile) {
+          std::error_code RmEc;
+          std::filesystem::remove_all(CaseProfDir, RmEc);
+          std::filesystem::create_directories(CaseProfDir);
+          CaseProfraws = RunCovWithPattern("p_%p_%m_%c.profraw");
+        }
+
+        if (!CaseProfraws.empty()) {
+          AllProfrawFiles.insert(AllProfrawFiles.end(), CaseProfraws.begin(),
+                                 CaseProfraws.end());
+          if (K < PerCaseExportLimit) {
             const auto SingleData =
                 ProfDir / ("p_" + std::to_string(K) + ".profdata");
             ProcessRequest MergeOne;
             MergeOne.Arguments = {Options.LlvmProfdataBin, "merge", "-sparse",
-                                  "-o", SingleData.string(), Profraw.string()};
+                                  "-o", SingleData.string()};
+            for (const auto &PF : CaseProfraws) {
+              MergeOne.Arguments.push_back(PF.string());
+            }
             const auto MRes = runProcess(MergeOne);
             if (MRes.ExitCode == 0 && std::filesystem::is_regular_file(SingleData)) {
               ProcessRequest ExpOne;
-              ExpOne.Arguments = {Options.LlvmCovBin, "export",
-                                  "--skip-expansions", "--skip-branches",
-                                  Options.CovBin->string(),
-                                  "-instr-profile=" + SingleData.string()};
+              ExpOne.Arguments = buildLlvmCovExportArgs(Options, SingleData);
               const auto ERes = runProcess(ExpOne);
               if (ERes.ExitCode == 0 && !ERes.StdoutText.empty()) {
                 try {
-                  Corpus[Idx].CoveredFunctions =
-                      parseCoveredFunctionsFromLlvmCovJson(ERes.StdoutText);
+                  const auto CaseSnap =
+                      parseLlvmCovSnapshotFromJson(ERes.StdoutText);
+                  Corpus[Idx].CoveredFunctions.assign(CaseSnap.Functions.begin(),
+                                                      CaseSnap.Functions.end());
+                  if (GreyboxBaselineApplied) {
+                    Corpus[Idx].DifferentialFunctions = subtractStringSets(
+                        CaseSnap.Functions, GreyboxSnapshot.Functions);
+                    Corpus[Idx].DifferentialLines = subtractStringSets(
+                        CaseSnap.Lines, GreyboxSnapshot.Lines);
+                    Corpus[Idx].DifferentialBranches = subtractStringSets(
+                        CaseSnap.Branches, GreyboxSnapshot.Branches);
+                  }
                 } catch (const std::exception &) {
                 }
               }
@@ -1011,14 +1418,14 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
           }
         }
       }
-      if (ProfrawFiles.empty()) {
+      if (AllProfrawFiles.empty()) {
         CovStatus = "no_profraw_generated";
       } else {
         const auto MergedData = ProfDir / "merged.profdata";
         ProcessRequest MergeAll;
         MergeAll.Arguments = {Options.LlvmProfdataBin, "merge", "-sparse", "-o",
                               MergedData.string()};
-        for (const auto &PF : ProfrawFiles) {
+        for (const auto &PF : AllProfrawFiles) {
           MergeAll.Arguments.push_back(PF.string());
         }
         const auto MRes = runProcess(MergeAll);
@@ -1026,17 +1433,24 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
           CovStatus = "llvm_profdata_failed";
         } else {
           ProcessRequest ExpAll;
-          ExpAll.Arguments = {Options.LlvmCovBin, "export",
-                              "--skip-expansions", "--skip-branches",
-                              Options.CovBin->string(),
-                              "-instr-profile=" + MergedData.string()};
+          ExpAll.Arguments = buildLlvmCovExportArgs(Options, MergedData);
           const auto ERes = runProcess(ExpAll);
           if (ERes.ExitCode != 0 || ERes.StdoutText.empty()) {
             CovStatus = "llvm_cov_failed";
           } else {
             try {
-              MergedCoveredFunctions =
-                  parseCoveredFunctionsFromLlvmCovJson(ERes.StdoutText);
+              const auto MergedSnap =
+                  parseLlvmCovSnapshotFromJson(ERes.StdoutText);
+              MergedCoveredFunctions.assign(MergedSnap.Functions.begin(),
+                                            MergedSnap.Functions.end());
+              if (GreyboxBaselineApplied) {
+                MergedDifferentialFunctions = subtractStringSets(
+                    MergedSnap.Functions, GreyboxSnapshot.Functions);
+                MergedDifferentialLines = subtractStringSets(
+                    MergedSnap.Lines, GreyboxSnapshot.Lines);
+                MergedDifferentialBranches = subtractStringSets(
+                    MergedSnap.Branches, GreyboxSnapshot.Branches);
+              }
               CovStatus = "llvm_cov_ok";
             } catch (const std::exception &) {
               CovStatus = "llvm_cov_parse_error";
@@ -1052,7 +1466,16 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
   json::Value::Array EdgeRows;
   std::ostringstream Tsv;
   Tsv << "edge_id\tcovered\ttriggering_input\tinput_bytes\tcovering_inputs\t"
-         "semantic_bucket\tdst1_responses\tdst1_rr_count\tcovered_functions\n";
+         "semantic_bucket\tdst1_responses\tdst1_rr_count\tcovered_functions\t"
+         "differential_functions\tdifferential_lines\tdifferential_branches\n";
+
+  auto vecToJsonArr = [](const std::vector<std::string> &Vec) {
+    json::Value::Array Arr;
+    for (const auto &Item : Vec) {
+      Arr.emplace_back(Item);
+    }
+    return Arr;
+  };
 
   std::int64_t CoveredEdgeCount = 0;
   for (const auto &EdgeId : ExclusiveEdges) {
@@ -1067,7 +1490,10 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
       Row["semantic_bucket"] = "uncovered";
       Row["dst1_summary"] = json::Value();
       Row["covered_functions"] = json::array();
-      Tsv << EdgeId << "\tfalse\t_\t0\t0\tuncovered\t0\t0\t_\n";
+      Row["differential_functions"] = json::array();
+      Row["differential_lines"] = json::array();
+      Row["differential_branches"] = json::array();
+      Tsv << EdgeId << "\tfalse\t_\t0\t0\tuncovered\t0\t0\t_\t_\t_\t_\n";
     } else {
       ++CoveredEdgeCount;
       // Corpus is pre-sorted by (Size asc, Name asc), so index 0 is the minimal triggering input.
@@ -1082,11 +1508,10 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
           static_cast<std::int64_t>(Found->second.size());
       Row["semantic_bucket"] = Inp.Semantic.Bucket;
       Row["dst1_summary"] = dst1SummaryToJson(Inp.Semantic);
-      json::Value::Array FuncArr;
-      for (const auto &Fn : Inp.CoveredFunctions) {
-        FuncArr.emplace_back(Fn);
-      }
-      Row["covered_functions"] = std::move(FuncArr);
+      Row["covered_functions"] = vecToJsonArr(Inp.CoveredFunctions);
+      Row["differential_functions"] = vecToJsonArr(Inp.DifferentialFunctions);
+      Row["differential_lines"] = vecToJsonArr(Inp.DifferentialLines);
+      Row["differential_branches"] = vecToJsonArr(Inp.DifferentialBranches);
       Tsv << EdgeId << "\ttrue\t" << Inp.Name << "\t" << Inp.Size << "\t"
           << Found->second.size() << "\t" << Inp.Semantic.Bucket << "\t"
           << Inp.Semantic.ResponseCount << "\t" << Inp.Semantic.TotalRrCount
@@ -1094,6 +1519,18 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
           << (Inp.CoveredFunctions.empty()
                   ? "_"
                   : joinStrings(Inp.CoveredFunctions, ","))
+          << "\t"
+          << (Inp.DifferentialFunctions.empty()
+                  ? "_"
+                  : joinStrings(Inp.DifferentialFunctions, ","))
+          << "\t"
+          << (Inp.DifferentialLines.empty()
+                  ? "_"
+                  : joinStrings(Inp.DifferentialLines, ","))
+          << "\t"
+          << (Inp.DifferentialBranches.empty()
+                  ? "_"
+                  : joinStrings(Inp.DifferentialBranches, ","))
           << "\n";
     }
     EdgeRows.emplace_back(std::move(Row));
@@ -1115,22 +1552,16 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
     Item["newly_covered_edges"] = std::move(EdgesArr);
     Item["semantic_bucket"] = Inp.Semantic.Bucket;
     Item["dst1_summary"] = dst1SummaryToJson(Inp.Semantic);
-    json::Value::Array FuncArr;
-    for (const auto &Fn : Inp.CoveredFunctions) {
-      FuncArr.emplace_back(Fn);
-    }
-    Item["covered_functions"] = std::move(FuncArr);
+    Item["covered_functions"] = vecToJsonArr(Inp.CoveredFunctions);
+    Item["differential_functions"] = vecToJsonArr(Inp.DifferentialFunctions);
+    Item["differential_lines"] = vecToJsonArr(Inp.DifferentialLines);
+    Item["differential_branches"] = vecToJsonArr(Inp.DifferentialBranches);
     SetCoverArr.emplace_back(std::move(Item));
   }
 
   json::Value::Object BucketObj;
   for (const auto &[K, V] : SemanticBucketCounts) {
     BucketObj[K] = V;
-  }
-
-  json::Value::Array MergedFuncsArr;
-  for (const auto &Fn : MergedCoveredFunctions) {
-    MergedFuncsArr.emplace_back(Fn);
   }
 
   json::Value::Object Dossier;
@@ -1140,6 +1571,7 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
   Dossier["corpus_dir"] = std::filesystem::weakly_canonical(Options.CorpusDir).string();
   Dossier["afl_bin"] = Options.AflBin.string();
   Dossier["cov_status"] = CovStatus;
+  Dossier["greybox_baseline_status"] = GreyboxBaselineStatus;
   Dossier["exclusive_edge_count"] =
       static_cast<std::int64_t>(ExclusiveEdges.size());
   Dossier["attributed_edge_count"] = CoveredEdgeCount;
@@ -1147,7 +1579,12 @@ int runRq4Attribute(const Rq4AttributeOptions &Options) {
   Dossier["minimal_set_cover_size"] =
       static_cast<std::int64_t>(MinimalCover.size());
   Dossier["semantic_bucket_counts"] = std::move(BucketObj);
-  Dossier["merged_covered_functions"] = std::move(MergedFuncsArr);
+  Dossier["merged_covered_functions"] = vecToJsonArr(MergedCoveredFunctions);
+  Dossier["merged_differential_functions"] =
+      vecToJsonArr(MergedDifferentialFunctions);
+  Dossier["merged_differential_lines"] = vecToJsonArr(MergedDifferentialLines);
+  Dossier["merged_differential_branches"] =
+      vecToJsonArr(MergedDifferentialBranches);
   Dossier["minimal_set_cover"] = std::move(SetCoverArr);
   Dossier["edge_attributions"] = std::move(EdgeRows);
 

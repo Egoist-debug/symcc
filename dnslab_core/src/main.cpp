@@ -2285,19 +2285,30 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
     std::string CorpusDir;
     std::string AflBin;
     std::string CovBin;
+    std::string CovLdLibraryPath;
+    std::vector<std::string> CovObjects;
+    std::string GreyboxProfdata;
     std::string OutputDir;
     std::string TargetArgsCsv;
     std::string LdLibraryPath;
     std::vector<std::string> ExtraEnv;
     return parseCliSubcommand(
         "rq4-attribute",
-        "将 Selective 独有边归因到最小触发样本、LLVM 源码函数与 DNS 语义桶",
+        "将 Selective 独有边归因到最小触发样本、LLVM 源码函数/行/分支与 DNS 语义桶",
         Args,
         [&](CLI::App &App) {
           App.add_option("--edges", EdgesFile, "独有边列表文件")->required();
           App.add_option("--corpus-dir", CorpusDir, "语料目录")->required();
           App.add_option("--afl-bin", AflBin, "AFL 目标二进制")->required();
           App.add_option("--cov-bin", CovBin, "可选 LLVM 覆盖率插桩二进制");
+          App.add_option("--cov-ld-library-path", CovLdLibraryPath,
+                         "可选覆盖率二进制专用 LD_LIBRARY_PATH（与 AFL 隔离）");
+          App.add_option("--cov-object", CovObjects,
+                         "可选附加覆盖率共享库/对象文件（可重复，传给 llvm-cov -object）");
+          App.add_option("--greybox-profdata", GreyboxProfdata,
+                         "可选灰盒并集 .profdata（用于计算 cov(case) \\ cov(greybox) 差异化归因）");
+          App.add_flag("--cov-continuous-profile", Opts.CovContinuousProfile,
+                       "强制覆盖率运行使用 LLVM 连续刷盘模式 (%p_%m_%c.profraw)");
           App.add_option("--output-dir", OutputDir, "输出目录")->required();
           App.add_option("--afl-showmap", Opts.AflShowmapBin,
                          "afl-showmap 可执行文件路径");
@@ -2319,6 +2330,17 @@ int dispatchCommand(const MainCommandContext &Context, const std::string &Comman
           Opts.AflBin = AflBin;
           if (!CovBin.empty()) {
             Opts.CovBin = std::filesystem::path(CovBin);
+          }
+          if (!CovLdLibraryPath.empty()) {
+            Opts.CovLdLibraryPath = CovLdLibraryPath;
+          }
+          for (const auto &Obj : CovObjects) {
+            if (!Obj.empty()) {
+              Opts.CovObjects.emplace_back(Obj);
+            }
+          }
+          if (!GreyboxProfdata.empty()) {
+            Opts.GreyboxProfdata = std::filesystem::path(GreyboxProfdata);
           }
           Opts.OutputDir = OutputDir;
           if (!TargetArgsCsv.empty()) {

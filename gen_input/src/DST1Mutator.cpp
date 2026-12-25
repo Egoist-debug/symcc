@@ -14,6 +14,7 @@ constexpr uint16_t DNS_FLAG_AA = 0x0400;
 constexpr uint16_t DNS_FLAG_TC = 0x0200;
 constexpr uint16_t DNS_FLAG_RD = 0x0100;
 constexpr uint16_t DNS_FLAG_RA = 0x0080;
+constexpr uint16_t DNS_FLAG_AD = 0x0020;
 constexpr uint16_t DNS_FLAG_CD = 0x0010;
 
 uint16_t readBe16(const std::vector<uint8_t> &Input, size_t Offset) {
@@ -896,7 +897,7 @@ applyQuestionMutation(const std::vector<uint8_t> &Packet,
 
   std::vector<uint8_t> Updated = Packet;
 
-  if (Mutation.RD || Mutation.TC || Mutation.CD) {
+  if (Mutation.RD || Mutation.TC || Mutation.CD || Mutation.AD) {
     uint16_t Flags = readBe16(Updated, 2);
     if (Mutation.RD.has_value()) {
       Flags = Mutation.RD.value() ? static_cast<uint16_t>(Flags | DNS_FLAG_RD)
@@ -909,6 +910,10 @@ applyQuestionMutation(const std::vector<uint8_t> &Packet,
     if (Mutation.CD.has_value()) {
       Flags = Mutation.CD.value() ? static_cast<uint16_t>(Flags | DNS_FLAG_CD)
                                   : static_cast<uint16_t>(Flags & ~DNS_FLAG_CD);
+    }
+    if (Mutation.AD.has_value()) {
+      Flags = Mutation.AD.value() ? static_cast<uint16_t>(Flags | DNS_FLAG_AD)
+                                  : static_cast<uint16_t>(Flags & ~DNS_FLAG_AD);
     }
     writeBe16(Updated, 2, Flags);
   }
@@ -1462,11 +1467,19 @@ mutateTranscriptImpl(const std::vector<uint8_t> &Input,
 
     if (Mutation.PostCheckName.has_value() ||
         Mutation.PostCheckType.has_value() ||
-        Mutation.PostCheckClass.has_value()) {
+        Mutation.PostCheckClass.has_value() ||
+        Mutation.PostCheckRD.has_value() ||
+        Mutation.PostCheckTC.has_value() ||
+        Mutation.PostCheckCD.has_value() ||
+        Mutation.PostCheckAD.has_value()) {
       DST1Mutator::QueryMutation PostMutation;
       PostMutation.QNAME = Mutation.PostCheckName;
       PostMutation.QTYPE = Mutation.PostCheckType;
       PostMutation.QCLASS = Mutation.PostCheckClass;
+      PostMutation.RD = Mutation.PostCheckRD;
+      PostMutation.TC = Mutation.PostCheckTC;
+      PostMutation.CD = Mutation.PostCheckCD;
+      PostMutation.AD = Mutation.PostCheckAD;
       auto UpdatedPost = applyQuestionMutation(Parsed->PostCheckQuery, PostMutation);
       if (!UpdatedPost) {
         return std::nullopt;
@@ -1479,7 +1492,16 @@ mutateTranscriptImpl(const std::vector<uint8_t> &Input,
     return std::nullopt;
   }
 
-  if (!checkPostQueryIdentity(Parsed->ClientQuery, Parsed->PostCheckQuery)) {
+  const bool AllowPostDivergence =
+      Request.Transcript.has_value() &&
+      Request.Transcript->AllowPostCheckIdentityDivergence;
+  if (AllowPostDivergence) {
+    ParsedQuestionInfo PostInfo;
+    bool InvalidPostPtr = false;
+    if (!isCompleteDnsQuery(Parsed->PostCheckQuery, PostInfo, InvalidPostPtr)) {
+      return std::nullopt;
+    }
+  } else if (!checkPostQueryIdentity(Parsed->ClientQuery, Parsed->PostCheckQuery)) {
     return std::nullopt;
   }
 
