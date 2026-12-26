@@ -29,6 +29,7 @@ INCLUDE_PRODUCER_ABLATION=0
 INCLUDE_COMBINED_MUTATOR_ARM=0
 RQ2_TARGETS_CSV="bind9,unbound"
 RQ3_TARGETS_CSV="c-ares,libpcap,libpng,zlib"
+ARMS_OVERRIDE_CSV=""
 SMOKE_PREGATE_REPORT="${SMOKE_PREGATE_REPORT:-$ROOT_DIR/experiments/benchmarks/smoke_pregate_report.json}"
 
 usage() {
@@ -57,6 +58,7 @@ Usage: scripts/run_server_24h_campaigns.sh --suite <rq2|rq3> [options]
   --include-combined-mutator-arm  Add the combined selective_symcc_afl_mutator 6th arm to RQ2
   --include-third-party           Execute ready third-party container baselines (SymQEMU / ResolverFuzz / ResolFuzz)
   --include-producer-ablation     Add Full/Selective legacy-profile arms for a paired 2x2 producer ablation
+  --arms <csv>                    Optional explicit comma-separated subset of arms to run and aggregate
   --reuse-completed               Skip (target, arm, repeat) runs with existing run_result.json
 EOF
 }
@@ -80,6 +82,7 @@ while [ "$#" -gt 0 ]; do
 		--include-combined-mutator-arm) INCLUDE_COMBINED_MUTATOR_ARM=1; shift ;;
 		--include-third-party) INCLUDE_THIRD_PARTY=1; shift ;;
 		--include-producer-ablation) INCLUDE_PRODUCER_ABLATION=1; shift ;;
+		--arms) ARMS_OVERRIDE_CSV="$2"; shift 2 ;;
 		--reuse-completed) REUSE_COMPLETED=1; shift ;;
 		-h|--help) usage; exit 0 ;;
 		*) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -190,6 +193,9 @@ fi
 
 if [ "$INCLUDE_PRODUCER_ABLATION" -eq 1 ]; then
 	ARMS+=(full_symcc_afl_legacy selective_symcc_afl_legacy)
+fi
+if [ -n "$ARMS_OVERRIDE_CSV" ]; then
+	IFS=',' read -r -a ARMS <<< "$ARMS_OVERRIDE_CSV"
 fi
 
 # 2. Launch 2-core equal-wall matrix with bounded parallelism (each slot uses 2 cores + disjoint ports)

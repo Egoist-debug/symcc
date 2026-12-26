@@ -2200,7 +2200,8 @@ int runEqualWallAggregate(const std::filesystem::path &ManifestJsonPath,
     for (const auto &[LegacyArm, OptimizedArm] :
          {std::pair<std::string, std::string>{"full_symcc_afl_legacy",
                                               "full_symcc_afl"},
-          {"selective_symcc_afl_legacy", "selective_symcc_afl"}}) {
+          {"selective_symcc_afl_legacy", "selective_symcc_afl"},
+          {"full_symcc_afl_legacy", "selective_symcc_afl_legacy"}}) {
       if (Groups.count({Target, LegacyArm}) != 0U &&
           Groups.count({Target, OptimizedArm}) != 0U) {
         Pairs.insert({LegacyArm, OptimizedArm});
