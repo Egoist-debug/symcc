@@ -272,6 +272,14 @@ for target in "${TARGETS[@]}"; do
 				rm -rf "$expected_dir"
 				continue
 			fi
+			if [ "$REUSE_COMPLETED" -eq 1 ] && [ "${REUSE_COMPATIBLE_MANIFEST:-0}" -eq 1 ] &&
+				experiment_compatible_run_manifest_matches "$run_dir" "$res_json" "$expected_dir/run_manifest.json"; then
+				prior_rev="$(jq -r '.source_revision // "unknown"' "$run_dir/run_manifest.json")"
+				prior_cpu="$(jq -r '.cpu_set // "unknown"' "$run_dir/run_manifest.json")"
+				log "reusing compatible completed run (identical binaries/runner/config; prior source_revision=$prior_rev cpu_set=$prior_cpu): $res_json"
+				rm -rf "$expected_dir"
+				continue
+			fi
 			if [ "$REUSE_COMPLETED" -eq 1 ] && [ "${REUSE_PURE_AFL_BASELINES:-0}" -eq 1 ] &&
 				experiment_pure_afl_baseline_matches "$run_dir" "$res_json" "$expected_dir/run_manifest.json"; then
 				prior_rev="$(jq -r '.source_revision // "unknown"' "$run_dir/run_manifest.json")"

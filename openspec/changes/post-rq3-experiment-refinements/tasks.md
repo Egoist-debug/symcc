@@ -28,7 +28,7 @@
 ## 5. Controlled Ablations & n = 5 Statistical Power Scaling (P2)
 
 - [x] 5.1 Implement and run a Bash+`jq` P1a layer-by-layer microbenchmark ablation script (`scripts/run_p1a_layer_ablation.sh`, zero Python) measuring `Baseline` -> `+L1` -> `+L1+L2` -> `+L1+L2+L3` across Unbound's 15 locked calibration seeds (5 curated + 10 archived hangs) under identical 500ms/4s/20s bounds; verify output JSON/TSV records per-layer timeout counts, mean/median/max wall time, solver time, and candidate counts.
-- [ ] 5.2 Run the paired `2×2` BIND9 producer-profile ablation (`--include-producer-ablation`, isolating `Full`/`Selective` × `legacy`/`optimized`) and verify `dnslabctl equal-wall-aggregate` emits complete `2×2` cells with Mann–Whitney U, $\hat{A}_{12}$, and paired sign-flip statistics.
+- [x] 5.2 Run the paired `2×2` BIND9 producer-profile ablation (`--include-producer-ablation`, isolating `Full`/`Selective` × `legacy`/`optimized`) and verify `dnslabctl equal-wall-aggregate` emits complete `2×2` cells with Mann–Whitney U, $\hat{A}_{12}$, and paired sign-flip statistics.
 - [ ] 5.3 Scale core RQ2 arms (`afl_dst1_mutator`, `selective_symcc_afl_mutator`, `selective_symcc_afl`, `full_symcc_afl`, `afl_cmplog` on BIND9 and Unbound, incorporating Task 2/3 scheduling & mutator improvements in a cleanly tagged post-RQ3 campaign root) and `libpng` RQ3 (`afl_cmplog`, `selective_symcc_afl`, `full_symcc_afl`) to `n = 5` repeats, and verify `dnslabctl equal-wall-aggregate` unlocks exact two-sided `mann_whitney_min_p_two_sided < 0.05` and regenerates verified differential RQ4 dossiers for the upgraded runs.
 
 ## 6. Manuscript Synchronization & Submission Alignment Gate (P3)

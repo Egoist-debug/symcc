@@ -147,4 +147,37 @@ jq -e '
 	exit 1
 }
 
-printf 'PASS: canonical run fingerprints, solver budgets, combined arm provenance, and producer-profile switches\n'
+# Verify compatible manifest reuse across homogeneous CPU slots and non-runtime commits
+COMPAT_DIR="$TMP_ROOT/compat-run"
+mkdir -p "$COMPAT_DIR"
+CLEAN_SHA="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+jq --arg clean "$CLEAN_SHA" \
+	'.working_tree_diff_sha256 = $clean | .cpu_set = "2,3" | .source_revision = "0000000000000000000000000000000000000001" | .manifest_library_sha256 = "old-lib" | .campaign_controller_sha256 = "old-ctrl"' \
+	"$TMP_ROOT/combined_budget/run_manifest.json" >"$COMPAT_DIR/run_manifest.json"
+COMPAT_FP="$(jq -r '.fingerprint' "$COMPAT_DIR/run_manifest.json")"
+jq -n --arg fp "$COMPAT_FP" '{status:"ok",run_fingerprint:$fp}' >"$COMPAT_DIR/run_result.json"
+jq --arg clean "$CLEAN_SHA" '.working_tree_diff_sha256 = $clean | .cpu_set = "0,1"' \
+	"$TMP_ROOT/combined_budget/run_manifest.json" >"$TMP_ROOT/compat_expected.json"
+
+experiment_compatible_run_manifest_matches "$COMPAT_DIR" "$COMPAT_DIR/run_result.json" "$TMP_ROOT/compat_expected.json" || {
+	printf 'ASSERT FAIL: compatible clean run differing only in cpu_set/source_revision was rejected\n' >&2
+	exit 1
+}
+jq '.max_symcc_input_bytes = 9999' "$TMP_ROOT/compat_expected.json" >"$TMP_ROOT/compat_bad_cap.json"
+! experiment_compatible_run_manifest_matches "$COMPAT_DIR" "$COMPAT_DIR/run_result.json" "$TMP_ROOT/compat_bad_cap.json" || {
+	printf 'ASSERT FAIL: compatible reuse accepted mismatched max_symcc_input_bytes\n' >&2
+	exit 1
+}
+jq '.binaries.symcc_sha256 = "tampered"' "$TMP_ROOT/compat_expected.json" >"$TMP_ROOT/compat_bad_bin.json"
+! experiment_compatible_run_manifest_matches "$COMPAT_DIR" "$COMPAT_DIR/run_result.json" "$TMP_ROOT/compat_bad_bin.json" || {
+	printf 'ASSERT FAIL: compatible reuse accepted mismatched binary sha256\n' >&2
+	exit 1
+}
+jq '.working_tree_diff_sha256 = "dirty"' "$COMPAT_DIR/run_manifest.json" >"$COMPAT_DIR/run_manifest.dirty.json"
+mv "$COMPAT_DIR/run_manifest.dirty.json" "$COMPAT_DIR/run_manifest.json"
+! experiment_compatible_run_manifest_matches "$COMPAT_DIR" "$COMPAT_DIR/run_result.json" "$TMP_ROOT/compat_expected.json" || {
+	printf 'ASSERT FAIL: compatible reuse accepted dirty prior working tree\n' >&2
+	exit 1
+}
+
+printf 'PASS: canonical run fingerprints, solver budgets, combined arm provenance, compatible reuse, and producer-profile switches\n'
