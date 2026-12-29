@@ -84,7 +84,119 @@ done
     exit 1
 }
 
-# --- Test B: Layer 3 dependency fan-in guard + per-site timeout circuit breaker ---
+# --- Test B: Layer 3 high-dep split (pure-linear isolated optimistic solve vs non-linear skip) ---
+cat >"$TMP_DIR/l3_high_dep_split.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    uint8_t buf[48] = {0};
+    if (read(STDIN_FILENO, buf, sizeof(buf)) < 48) return 0;
+
+    /* 1. Pure-linear high-dep (>16 bytes, mixScore == 0):
+     *    Must be solved via isolated optimistic solving WITHOUT being merged
+     *    into dep_forest_. */
+    uint32_t sum = 0;
+    for (int i = 0; i < 20; ++i) {
+        sum += buf[i];
+    }
+    if (sum == 0x55U) {
+        puts("LINEAR_HIGH_DEP_HIT");
+    }
+
+    /* 2. Constrain all other bytes in buf[0..19] to 0.
+     *    If (sum != 0x55) had been merged into dep_forest_, then solving
+     *    (buf[10] == 0x55) with full context would become UNSAT and could not
+     *    produce a non-optimistic candidate. */
+    for (int i = 0; i < 20; ++i) {
+        if (i != 10 && buf[i] != 0) {
+            return 0;
+        }
+    }
+    if (buf[10] == 0x55U) {
+        puts("DOWNSTREAM_NON_POLLUTED");
+    }
+
+    /* 3. Non-linear high-dep (>16 bytes, mixScore > 0):
+     *    Must be completely skipped (skipped_high_dep_constraints == 1). */
+    volatile uint32_t nl = 0x12345678U;
+    for (int i = 20; i < 40; ++i) {
+        nl = (nl * 33U) ^ buf[i];
+    }
+    if (nl == 0xdeadbeefU) {
+        puts("NONLINEAR_HIGH_DEP_HIT");
+    }
+
+    uint16_t magic = ((uint16_t)buf[44] << 8) | buf[45];
+    if (magic == 0x4242U) {
+        puts("DOWNSTREAM_OK");
+    }
+    return 0;
+}
+EOF
+
+SYMCC_AUTO_CONCRETIZE_NONLINEAR=0 \
+"$SYMCC_BIN" -O2 "$TMP_DIR/l3_high_dep_split.c" -Wl,-rpath,"$RELEASE_DIR" -o "$TMP_DIR/l3_split_bin"
+
+mkdir -p "$TMP_DIR/l3_split_out"
+dd if=/dev/zero bs=48 count=1 2>/dev/null >"$TMP_DIR/seed48.bin"
+
+env -u SYMCC_INPUT_FILE \
+SYMCC_OUTPUT_DIR="$TMP_DIR/l3_split_out" \
+SYMCC_SOLVER_TIMEOUT_MS=500 \
+SYMCC_SITE_TIMEOUT_LIMIT=2 \
+SYMCC_MAX_CONSTRAINT_DEPS=16 \
+SYMCC_SELECTIVE_STATS_FILE="$TMP_DIR/l3_split_stats.json" \
+"$TMP_DIR/l3_split_bin" <"$TMP_DIR/seed48.bin" >/dev/null 2>&1
+
+jq -e '
+    .skipped_high_dep_constraints == 1 and
+    .testcases >= 3
+' "$TMP_DIR/l3_split_stats.json" >/dev/null || {
+    printf 'FAIL: Layer 3 high-dep linear/non-linear split stats mismatch\n' >&2
+    cat "$TMP_DIR/l3_split_stats.json" >&2
+    exit 1
+}
+
+found_linear_high_dep_opt=0
+found_non_polluted_full=0
+found_split_downstream=0
+for cand in "$TMP_DIR/l3_split_out"/*; do
+    [ -f "$cand" ] || continue
+    out="$(SYMCC_NO_SYMBOLIC_INPUT=1 "$TMP_DIR/l3_split_bin" <"$cand" 2>/dev/null || true)"
+    case "$(basename "$cand")" in
+        *-optimistic)
+            if printf '%s\n' "$out" | grep -q 'LINEAR_HIGH_DEP_HIT'; then
+                found_linear_high_dep_opt=1
+            fi
+            ;;
+        *)
+            if printf '%s\n' "$out" | grep -q 'DOWNSTREAM_NON_POLLUTED'; then
+                found_non_polluted_full=1
+            fi
+            ;;
+    esac
+    if printf '%s\n' "$out" | grep -q 'DOWNSTREAM_OK'; then
+        found_split_downstream=1
+    fi
+done
+[ "$found_linear_high_dep_opt" -eq 1 ] || {
+    printf 'FAIL: Layer 3 did not solve pure-linear high-dep constraint via isolated optimistic solve\n' >&2
+    ls -la "$TMP_DIR/l3_split_out" >&2
+    exit 1
+}
+[ "$found_non_polluted_full" -eq 1 ] || {
+    printf 'FAIL: Pure-linear high-dep constraint polluted dep_forest_ and broke full solving on buf[10]\n' >&2
+    ls -la "$TMP_DIR/l3_split_out" >&2
+    exit 1
+}
+[ "$found_split_downstream" -eq 1 ] || {
+    printf 'FAIL: Layer 3 high-dep split failed to solve downstream branch 0x4242\n' >&2
+    exit 1
+}
+
+# --- Test C: Layer 3 per-site timeout circuit breaker + non-linear high-dep skip ---
 cat >"$TMP_DIR/l3_circuit_breaker.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
@@ -94,11 +206,11 @@ int main(void) {
     uint8_t buf[48] = {0};
     if (read(STDIN_FILENO, buf, sizeof(buf)) < 48) return 0;
 
-    uint32_t sum = 0;
+    volatile uint32_t nl = 0x12345678U;
     for (int i = 0; i < 40; ++i) {
-        sum += buf[i];
+        nl = (nl * 33U) ^ buf[i];
     }
-    if (sum == 0x999U) {
+    if (nl == 0x999U) {
         puts("HIGH_DEP_HIT");
     }
 
@@ -128,7 +240,6 @@ SYMCC_AUTO_CONCRETIZE_NONLINEAR=0 \
 "$SYMCC_BIN" -O2 "$TMP_DIR/l3_circuit_breaker.c" -Wl,-rpath,"$RELEASE_DIR" -o "$TMP_DIR/l3_bin"
 
 mkdir -p "$TMP_DIR/l3_out"
-dd if=/dev/zero bs=48 count=1 2>/dev/null >"$TMP_DIR/seed48.bin"
 
 env -u SYMCC_INPUT_FILE \
 SYMCC_OUTPUT_DIR="$TMP_DIR/l3_out" \
@@ -163,4 +274,4 @@ done
     exit 1
 }
 
-printf 'PASS: Layer 2 runtime complexity auto-concretization and Layer 3 site circuit breaker + dep fan-in guard verified\n'
+printf 'PASS: Layer 2 runtime complexity auto-concretization and Layer 3 high-dep linear/non-linear split + site circuit breaker verified\n'
