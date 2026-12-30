@@ -142,4 +142,72 @@ jq -e '.trigger_lineage == "symcc_derived" and .symcc_ancestor_count >= 1' <<<"$
 lin_native="$(bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" --trace-lineage "$LIN_RUN" "$LIN_RUN/afl_out/master/queue/id:000010,src:000001,op:havoc,rep:4")"
 jq -e '.trigger_lineage == "afl_native_only" and .symcc_ancestor_count == 0' <<<"$lin_native" >/dev/null || { echo "FAIL native: $lin_native" >&2; exit 1; }
 
-printf 'PASS: CVE TTT manifest validation, right-censored survival summary, and 3-way lineage attribution verified\n'
+# 7. Exercise raw_dns_wire arm selection and per-binary shared-library paths.
+mkdir -p "$TMP_ROOT/lib/afl" "$TMP_ROOT/lib/cmplog" "$TMP_ROOT/lib/symcc" "$TMP_ROOT/lib/release"
+cat >"$TMP_ROOT/bin/mock_afl_fuzz" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+role=""
+out_dir=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		-M|-S) role="$2"; shift 2 ;;
+		-o) out_dir="$2"; shift 2 ;;
+		*) shift ;;
+	esac
+done
+printf 'role=%s ld=%s args=%s\n' "$role" "${LD_LIBRARY_PATH:-}" "${args[*]}" >>"$AFL_TEST_LOG"
+mkdir -p "$out_dir/$role"
+: >"$out_dir/$role/fuzzer_stats"
+if [ "$role" = "master" ] && [ "${MOCK_WAIT_FOR_HELPER:-0}" -eq 1 ]; then
+	for ((attempt = 0; attempt < 200; attempt++)); do
+		[ -s "$HELPER_TEST_LOG" ] && break
+		sleep 0.05
+	done
+fi
+EOF
+cat >"$TMP_ROOT/bin/mock_helper" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ld=%s target_ld=%s args=%s\n' "${LD_LIBRARY_PATH:-}" "${SYMCC_TARGET_LD_LIBRARY_PATH:-}" "$*" >>"$HELPER_TEST_LOG"
+EOF
+chmod +x "$TMP_ROOT/bin/mock_afl_fuzz" "$TMP_ROOT/bin/mock_helper"
+
+jq --arg libroot "$TMP_ROOT/lib" '.defects.cve_demo.is_dns_target = true
+  | .defects.cve_demo.input_format = "raw_dns_wire"
+  | .defects.cve_demo.oracle_ld_library_paths_rel = ["build"]
+  | .defects.cve_demo.binaries = {afl:"/bin/true", cmplog:"/bin/true", symcc:"/bin/true"}
+  | .defects.cve_demo.binaries_ld_library_paths_rel = {
+      afl:[$libroot + "/afl"], cmplog:[$libroot + "/cmplog"], symcc:[$libroot + "/symcc"]
+    }' \
+	"$TMP_ROOT/good.lock.json" >"$TMP_ROOT/raw_dns.lock.json"
+
+run_raw_dns() {
+	local name="$1" arms_arg="${2:-}" wall_sec="${3:-0}" wait_for_helper="${4:-0}"
+	local -a arms_option=()
+	[ -z "$arms_arg" ] || arms_option=(--arms "$arms_arg")
+	AFL_TEST_LOG="$TMP_ROOT/afl-test.log" HELPER_TEST_LOG="$TMP_ROOT/helper-test.log" \
+	AFL_FUZZ_BIN="$TMP_ROOT/bin/mock_afl_fuzz" HELPER_BIN="$TMP_ROOT/bin/mock_helper" \
+	RELEASE_DIR="$TMP_ROOT/lib/release" MOCK_WAIT_FOR_HELPER="$wait_for_helper" \
+		bash "$ROOT_DIR/scripts/run_cve_ttt_benchmark.sh" \
+		--lock-file "$TMP_ROOT/raw_dns.lock.json" --wall-sec "$wall_sec" --repeats 1 \
+		--output-dir "$TMP_ROOT/$name" "${arms_option[@]}" >/dev/null
+}
+
+run_raw_dns raw_dns_default
+[ "$(find "$TMP_ROOT/raw_dns_default/runs/cve_demo" -name ttt_result.json | wc -l)" -eq 4 ]
+[ ! -d "$TMP_ROOT/raw_dns_default/runs/cve_demo/afl_dst1_mutator" ]
+grep -F "role=master ld=$TMP_ROOT/lib/afl args=" "$TMP_ROOT/afl-test.log" >/dev/null
+
+: >"$TMP_ROOT/afl-test.log"
+run_raw_dns raw_dns_cmplog afl_cmplog
+grep -F "role=master ld=$TMP_ROOT/lib/cmplog args=" "$TMP_ROOT/afl-test.log" >/dev/null
+grep -F "role=master" "$TMP_ROOT/afl-test.log" | grep -F -- "-c 0" >/dev/null
+
+: >"$TMP_ROOT/helper-test.log"
+run_raw_dns raw_dns_symcc selective_symcc_afl 5 1
+grep -F "ld=$TMP_ROOT/lib/afl target_ld=$TMP_ROOT/lib/symcc:$TMP_ROOT/lib/release" \
+	"$TMP_ROOT/helper-test.log" >/dev/null
+
+printf 'PASS: CVE TTT manifest validation, right-censored survival summary, raw_dns_wire arm selection, shared-library isolation, and 3-way lineage attribution verified\n'

@@ -15,6 +15,7 @@ SUMMARIZE_ONLY=0
 REUSE_COMPLETED=0
 PARALLEL_SLOTS=1
 DEFECT_IDS_CSV=""
+ARMS_CSV=""
 WALL_SEC=3600
 REPEATS=5
 SOLVER_TIMEOUT_MS=500
@@ -35,6 +36,7 @@ usage() {
 Usage: scripts/run_cve_ttt_benchmark.sh [options]
   --lock-file <path>              Path to cve_defects.lock.json (default: experiments/benchmarks/cve_defects.lock.json)
   --defects <csv>                 Comma-separated defect IDs (default: all in lockfile)
+  --arms <csv>                    Optional comma-separated arm filter (default: all arms for defect input_format)
   --verify-only                   Validate 40-char commit SHA, seed SHA-256, PoC trigger, and clean initial seeds (fail-closed)
   --summarize-only                Summarize existing runs under --output-dir into cve_ttt_summary.{json,tsv}
   --trace-lineage <run_dir> <file>
@@ -59,6 +61,7 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--lock-file) CVE_LOCK_FILE="$2"; shift 2 ;;
 		--defects) DEFECT_IDS_CSV="$2"; shift 2 ;;
+		--arms) ARMS_CSV="$2"; shift 2 ;;
 		--verify-only) VERIFY_ONLY=1; shift ;;
 		--summarize-only) SUMMARIZE_ONLY=1; shift ;;
 		--trace-lineage) TRACE_LINEAGE_RUN_DIR="$2"; TRACE_LINEAGE_FILE="$3"; shift 3 ;;
@@ -88,11 +91,42 @@ command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 
 resolve_path() {
 	local p="$1"
-	if [[ "$p" = /* ]]; then
+	if [ "$p" = "@RELEASE_DIR@" ]; then
+		printf '%s' "$RELEASE_DIR"
+	elif [[ "$p" = /* ]]; then
 		printf '%s' "$p"
 	else
 		printf '%s' "$ROOT_DIR/$p"
 	fi
+}
+
+resolve_ld_csv() {
+	local raw_csv="$1" out="" p resolved
+	if [ -z "$raw_csv" ]; then
+		return 0
+	fi
+	local IFS_SAVE="$IFS"
+	IFS=':'
+	for p in $raw_csv; do
+		[ -n "$p" ] || continue
+		resolved="$(resolve_path "$p")"
+		out="${out:+$out:}$resolved"
+	done
+	IFS="$IFS_SAVE"
+	printf '%s' "$out"
+}
+
+defect_uses_dst1_mutator() {
+	local did="$1" input_fmt is_dns
+	input_fmt="$(jq -r --arg d "$did" '.defects[$d].input_format // ""' "$CVE_LOCK_FILE")"
+	is_dns="$(jq -r --arg d "$did" '.defects[$d].is_dns_target // false' "$CVE_LOCK_FILE")"
+	if [ "$input_fmt" = "dst1_transcript" ]; then
+		return 0
+	fi
+	if [ -z "$input_fmt" ] && [ "$is_dns" = "true" ]; then
+		return 0
+	fi
+	return 1
 }
 
 check_trigger_oracle() {
@@ -367,15 +401,7 @@ verify_defect_entry() {
 	got_poc_sha="$(sha256sum "$poc_path" | awk '{print $1}')"
 	[ "$got_poc_sha" = "$expected_poc_sha" ] || die "[$did] poc_sha256 mismatch: got $got_poc_sha, expected $expected_poc_sha"
 
-	if [ -n "$oracle_ld_csv" ]; then
-		local IFS_SAVE="$IFS" p
-		IFS=':'
-		for p in $oracle_ld_csv; do
-			[ -n "$p" ] || continue
-			oracle_ld="${oracle_ld:+$oracle_ld:}$(resolve_path "$p")"
-		done
-		IFS="$IFS_SAVE"
-	fi
+	oracle_ld="$(resolve_ld_csv "$oracle_ld_csv")"
 
 	# 1) Known PoC MUST trigger the predicate
 	if ! check_trigger_oracle "$oracle_bin" "$oracle_ld" "$pred_type" "$pred_regex" "$poc_path"; then
@@ -423,31 +449,39 @@ run_single_ttt() {
 	rm -rf "$run_dir"
 	mkdir -p "$run_dir/afl_out" "$run_dir/symcc_sync/queue"
 
-	local afl_bin cmplog_bin symcc_bin oracle_bin seed_dir pred_type pred_regex sel_mode sel_ranges is_dns_target oracle_ld_csv oracle_ld=""
+	local afl_bin cmplog_bin symcc_bin oracle_bin seed_dir pred_type pred_regex sel_mode sel_ranges
+	local oracle_ld_csv oracle_ld="" afl_ld_csv cmplog_ld_csv symcc_ld_csv afl_ld="" cmplog_ld="" symcc_ld=""
 	afl_bin="$(resolve_path "$(jq -er --arg d "$did" '.defects[$d].binaries.afl' "$CVE_LOCK_FILE")")"
 	cmplog_bin="$(resolve_path "$(jq -er --arg d "$did" '.defects[$d].binaries.cmplog' "$CVE_LOCK_FILE")")"
 	symcc_bin="$(resolve_path "$(jq -er --arg d "$did" '.defects[$d].binaries.symcc' "$CVE_LOCK_FILE")")"
 	oracle_bin="$(resolve_path "$(jq -er --arg d "$did" '.defects[$d].oracle_binary_relpath' "$CVE_LOCK_FILE")")"
 	oracle_ld_csv="$(jq -r --arg d "$did" '(.defects[$d].oracle_ld_library_paths_rel // []) | join(":")' "$CVE_LOCK_FILE")"
+	afl_ld_csv="$(jq -r --arg d "$did" '(.defects[$d].binaries_ld_library_paths_rel.afl // []) | join(":")' "$CVE_LOCK_FILE")"
+	cmplog_ld_csv="$(jq -r --arg d "$did" '(.defects[$d].binaries_ld_library_paths_rel.cmplog // []) | join(":")' "$CVE_LOCK_FILE")"
+	symcc_ld_csv="$(jq -r --arg d "$did" '(.defects[$d].binaries_ld_library_paths_rel.symcc // []) | join(":")' "$CVE_LOCK_FILE")"
 	seed_dir="$(resolve_path "$(jq -er --arg d "$did" '.defects[$d].seed_dir' "$CVE_LOCK_FILE")")"
 	pred_type="$(jq -er --arg d "$did" '.defects[$d].trigger_predicate.type' "$CVE_LOCK_FILE")"
 	pred_regex="$(jq -r --arg d "$did" '.defects[$d].trigger_predicate.regex // ""' "$CVE_LOCK_FILE")"
 	sel_mode="$(jq -r --arg d "$did" '.defects[$d].selective_config.symcc_selective_mode // "all"' "$CVE_LOCK_FILE")"
 	sel_ranges="$(jq -r --arg d "$did" '.defects[$d].selective_config.symcc_symbolic_ranges // ""' "$CVE_LOCK_FILE")"
-	is_dns_target="$(jq -r --arg d "$did" '.defects[$d].is_dns_target // false' "$CVE_LOCK_FILE")"
 
-	if [ -n "$oracle_ld_csv" ]; then
-		local IFS_SAVE="$IFS" p
-		IFS=':'
-		for p in $oracle_ld_csv; do
-			[ -n "$p" ] || continue
-			oracle_ld="${oracle_ld:+$oracle_ld:}$(resolve_path "$p")"
-		done
-		IFS="$IFS_SAVE"
+	oracle_ld="$(resolve_ld_csv "$oracle_ld_csv")"
+	afl_ld="$(resolve_ld_csv "$afl_ld_csv")"
+	cmplog_ld="$(resolve_ld_csv "$cmplog_ld_csv")"
+	symcc_ld="$(resolve_ld_csv "$symcc_ld_csv")"
+	if [ -n "$symcc_ld" ] && [[ ":$symcc_ld:" != *":$RELEASE_DIR:"* ]]; then
+		symcc_ld="$symcc_ld:$RELEASE_DIR"
+	fi
+
+	local use_dst1=0
+	if defect_uses_dst1_mutator "$did"; then
+		use_dst1=1
 	fi
 
 	local rseed=$((1337 + rep * 101))
 	local is_hybrid=0
+	local master_afl_bin="$afl_bin" master_afl_ld="$afl_ld"
+	local secondary_afl_bin="$afl_bin" secondary_afl_ld="$afl_ld"
 	local -a mut_env=() cmplog_args=() foreign_args=() sync_env=() helper_env=(SYMCC_SOLVER_TIMEOUT_MS="$SOLVER_TIMEOUT_MS" SYMCC_RANDOM_SEED="$rseed")
 	[ -n "$MAX_TOTAL_SOLVER_TIME_MS" ] && helper_env+=(SYMCC_MAX_TOTAL_SOLVER_TIME_MS="$MAX_TOTAL_SOLVER_TIME_MS")
 	[ -n "$SYMCC_RUN_TIMEOUT_SEC_VAL" ] && helper_env+=(SYMCC_RUN_TIMEOUT_SEC="$SYMCC_RUN_TIMEOUT_SEC_VAL")
@@ -458,7 +492,17 @@ run_single_ttt() {
 
 	case "$arm" in
 		afl_pp) ;;
-		afl_cmplog) cmplog_args=(-c "$cmplog_bin") ;;
+		afl_cmplog)
+			if [ -n "$cmplog_ld" ]; then
+				# Shared-library targets (e.g. BIND9): use -c 0 on master with cmplog LD_LIBRARY_PATH
+				# to keep libdns/libisc CmpLog instrumentation consistent without cross-polluting secondary.
+				master_afl_bin="$cmplog_bin"
+				master_afl_ld="$cmplog_ld"
+				cmplog_args=(-c 0)
+			else
+				cmplog_args=(-c "$cmplog_bin")
+			fi
+			;;
 		afl_dst1_mutator) mut_env=(AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_LIB" DST1_POST_PROCESS_MODE=passthrough) ;;
 		full_symcc_afl)
 			is_hybrid=1
@@ -490,9 +534,10 @@ run_single_ttt() {
 	(
 		exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
 			AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+			${master_afl_ld:+LD_LIBRARY_PATH="$master_afl_ld"} \
 			"${mut_env[@]}" "${sync_env[@]}" \
 			taskset -c "$run_cpu_set" "$AFL_FUZZ_BIN" -M master "${cmplog_args[@]}" "${foreign_args[@]}" \
-			-V "$WALL_SEC" -s "$rseed" -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$afl_bin" \
+			-V "$WALL_SEC" -s "$rseed" -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$master_afl_bin" \
 			>"$run_dir/master.log" 2>&1
 	) &
 	m_pid=$!
@@ -506,15 +551,16 @@ run_single_ttt() {
 
 	if [ "$is_hybrid" -eq 1 ]; then
 		local -a extra_helper_args=()
-		[ "$is_dns_target" = "true" ] && extra_helper_args+=(--require-dst1-wire)
+		[ "$use_dst1" -eq 1 ] && extra_helper_args+=(--require-dst1-wire)
 		[ "${MAX_SYMCC_INPUT_BYTES:-0}" -gt 0 ] && extra_helper_args+=(--max-symcc-input-bytes "$MAX_SYMCC_INPUT_BYTES")
 		if [ "$OPPORTUNISTIC_WORKER2" -eq 1 ]; then
 			(
 				exec setsid env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
 					AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+					${secondary_afl_ld:+LD_LIBRARY_PATH="$secondary_afl_ld"} \
 					"${mut_env[@]}" \
 					taskset -c "$run_cpu_set" "$AFL_FUZZ_BIN" -S secondary \
-					-V "$WALL_SEC" -s $((rseed + 1)) -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$afl_bin" \
+					-V "$WALL_SEC" -s $((rseed + 1)) -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$secondary_afl_bin" \
 					>"$run_dir/secondary.log" 2>&1
 			) &
 			comp_pid=$!
@@ -525,6 +571,8 @@ run_single_ttt() {
 			exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE -u DST1_POST_PROCESS_MODE \
 				-u SYMCC_SELECTIVE_MODE -u SYMCC_SYMBOLIC_RANGES -u SYMCC_MAX_TOTAL_SOLVER_TIME_MS -u SYMCC_RUN_TIMEOUT_SEC \
 				-u SYMCC_MAX_EXPR_MIX_SCORE -u SYMCC_MAX_EXPR_DEPTH -u SYMCC_SITE_TIMEOUT_LIMIT -u SYMCC_MAX_CONSTRAINT_DEPS \
+				${secondary_afl_ld:+LD_LIBRARY_PATH="$secondary_afl_ld"} \
+				${symcc_ld:+SYMCC_TARGET_LD_LIBRARY_PATH="$symcc_ld"} \
 				"${helper_env[@]}" \
 				taskset -c "$run_cpu_set" "$HELPER_BIN" -o "$run_dir" -n "afl_out" -a master -v \
 				--foreign-sync-only --symcc-dir "$run_dir/symcc_sync" \
@@ -536,9 +584,10 @@ run_single_ttt() {
 		(
 			exec env -u AFL_CUSTOM_MUTATOR_LIBRARY -u AFL_CUSTOM_MUTATOR_ONLY -u AFL_PYTHON_MODULE \
 				AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_AUTORESUME=0 AFL_OLD_CHILD_SYNC=1 \
+				${secondary_afl_ld:+LD_LIBRARY_PATH="$secondary_afl_ld"} \
 				"${mut_env[@]}" \
 				taskset -c "$run_cpu_set" "$AFL_FUZZ_BIN" -S secondary \
-				-V "$WALL_SEC" -s $((rseed + 1)) -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$afl_bin" \
+				-V "$WALL_SEC" -s $((rseed + 1)) -i "$seed_dir" -o "$run_dir/afl_out" -m none -t 2000 -- "$secondary_afl_bin" \
 				>"$run_dir/secondary.log" 2>&1
 		) &
 		w2_pid=$!
@@ -676,10 +725,12 @@ wait_for_ttt_slot() {
 }
 
 for did in "${DEFECT_IDS[@]}"; do
-	is_dns="$(jq -r --arg d "$did" '.defects[$d].is_dns_target // false' "$CVE_LOCK_FILE")"
-	arms=(afl_pp afl_cmplog full_symcc_afl selective_symcc_afl)
-	if [ "$is_dns" = "true" ]; then
+	if [ -n "$ARMS_CSV" ]; then
+		IFS=',' read -r -a arms <<<"$ARMS_CSV"
+	elif defect_uses_dst1_mutator "$did"; then
 		arms=(afl_pp afl_cmplog afl_dst1_mutator full_symcc_afl selective_symcc_afl selective_symcc_afl_mutator)
+	else
+		arms=(afl_pp afl_cmplog full_symcc_afl selective_symcc_afl)
 	fi
 	for arm in "${arms[@]}"; do
 		for rep in $(seq 1 "$REPEATS"); do
