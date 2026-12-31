@@ -32,6 +32,55 @@
         "regex": "AddressSanitizer: global-buffer-overflow.*png_image_read_composite|png_sRGB_base"
       },
       "notes": "Real historical out-of-bounds read past global png_sRGB_base in png_image_read_composite (libpng <= 1.6.51, fixed in 1.6.52) triggered by palette PNGs with partial tRNS transparency and gAMA metadata; harness uses standard OSS-Fuzz PNG_CRC_QUIET_USE + PNG_IGNORE_ADLER32 bypass."
+    },
+    "CVE-2025-40775-bind9": {
+      "cve_id": "CVE-2025-40775",
+      "target_family": "bind9",
+      "tag": "v9.20.8",
+      "commit_sha": "6400fd6c05506b7c67b9384ac659ba3af553e4ba",
+      "repo_url": "https://gitlab.isc.org/isc-projects/bind9.git",
+      "is_dns_target": true,
+      "input_format": "raw_dns_wire",
+      "harness": "experiments/benchmarks/harnesses/bind9_cve_2025_40775_fuzz.c + experiments/benchmarks/harnesses/stdin_driver_main.c",
+      "build_recipe": "scripts/build_bind9_cve_2025_40775.sh --modes asan,afl,cmplog,symcc (isolated BIND9 v9.20.8 libisc/libdns shared builds with -Wl,-rpath and per-arm LD_LIBRARY_PATH)",
+      "seed_dir": "experiments/benchmarks/seeds/bind9_cve_2025_40775",
+      "seed_corpus_sha256": "2fa7ccbdc19bb05b2fbc4be8a475e4ef068be6283cc8969581e04b501db19bff",
+      "poc_path": "experiments/benchmarks/pocs/cve_2025_40775_bind9.dns",
+      "poc_sha256": "69a51684750cd9689faaae98d33779620c3611c3b978c6224002cca932ce745e",
+      "oracle_binary_relpath": "experiments/subjects/cve_defects/cve_2025_40775_bind9/bind9-cve-asan",
+      "oracle_ld_library_paths_rel": [
+        "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-asan/lib/dns/.libs",
+        "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-asan/lib/isc/.libs"
+      ],
+      "binaries": {
+        "afl": "experiments/subjects/cve_defects/cve_2025_40775_bind9/bind9-cve-afl",
+        "cmplog": "experiments/subjects/cve_defects/cve_2025_40775_bind9/bind9-cve-cmplog",
+        "symcc": "experiments/subjects/cve_defects/cve_2025_40775_bind9/bind9-cve-symcc"
+      },
+      "binaries_ld_library_paths_rel": {
+        "afl": [
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-afl/lib/dns/.libs",
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-afl/lib/isc/.libs"
+        ],
+        "cmplog": [
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-cmplog/lib/dns/.libs",
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-cmplog/lib/isc/.libs"
+        ],
+        "symcc": [
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-symcc/lib/dns/.libs",
+          "experiments/subjects/cve_defects/cve_2025_40775_bind9/v9.20.8-symcc/lib/isc/.libs",
+          "@RELEASE_DIR@"
+        ]
+      },
+      "selective_config": {
+        "symcc_selective_mode": "all",
+        "symcc_symbolic_ranges": "12:"
+      },
+      "trigger_predicate": {
+        "type": "crash_signal",
+        "regex": "dns/name\\.h:713: REQUIRE\\("
+      },
+      "notes": "CVE-2025-40775 is ISC's remotely triggerable BIND assertion failure caused by a TSIG record with an invalid algorithm name. The offline raw-DNS PoC reproduces the same assertion in v9.20.8 and exits cleanly on the patched v9.20.22 harness."
     }
   }
 }
